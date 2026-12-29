@@ -180,3 +180,8 @@ auth_priv:      .res 32       ; user private key (copied from ssh_key_d)
 ; version exchange (vs_buf) cannot clobber it.
 .export qc_pre
 qc_pre:         .res 32
+
+; --- known-host table cursor (hostkeys.s) ------------------------------------
+; Slot index (0..KH_SLOTS-1) of the REU bank-3 record being checked/stored.
+.export kh_slot
+kh_slot:        .res 1

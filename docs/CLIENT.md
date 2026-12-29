@@ -47,7 +47,7 @@ with `-D BUILD40` / `-D BUILD80` (`src/render.s`, `src/c64ssh.s`,
 | `src/ssh_net.s` | UCI Network target driver: IDENTIFY, OPEN_TCP, READ_SOCKET, WRITE_SOCKET, CLOSE_SOCKET, GET_RANDOM, timeouts |
 | `src/hwcheck.s` | C64U prerequisites: `$D031` turbo-register readback (`print_turbo_hint`, shown on the login form and the 80-col chooser) and REU bank-2 STASH/FETCH probe (`check_prereqs`, result code 12); 80-col-only `print_menu` profile chooser |
 | `src/reu_cache.s` | Versioned P-256 comb-table cache in REU bank 2; full-table SHA-256 validation and header store (`comb_cache_valid`, `comb_cache_store`) |
-| `src/hostkeys.s` | Known-host memory in REU bank 3 (`KH_REC` 92 bytes): `kh_check` (KH_NONE / KH_MATCH / KH_CHANGED), `kh_store`, and `kh_prompt` (the TOFU prompt, `(known host)`, `WARNING: host key changed!`); code and strings live in the `CLIENT_HIGH2` segment (HIGH) |
+| `src/hostkeys.s` | Known-host table in REU bank 3: 16 slots × 128 B (`KH_SLOTS`, `KH_REC` 92 bytes used per record); `kh_check` (KH_NONE / KH_MATCH / KH_CHANGED), `kh_store`, and `kh_prompt` (the TOFU prompt, `(known host)`, `WARNING: host key changed!`). `kh_prompt`/`kh_check`/`kh_dma` and strings live in `CLIENT_HIGH2` (HIGH); `kh_store` is in `CODE` (BANK) so both builds fit their HIGH areas |
 | `src/amber.s` | UCI Control target palette: `GET_PALETTE`, `SET_PALETTE_COLOR` (colour 7 → `FF B0 00`), restore / `RESET_PALETTE` (80-column build only) |
 | `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes, scrolling, DEC graphics, UTF-8 → Latin-1 |
 | `src/render.s` | VIC-II hires bitmap renderer, conditional per build: `-D BUILD40` keeps only the 8×8 glyph path with per-cell fg/bg (`r_expand40`/`r_draw40`, `font8`); `-D BUILD80` keeps only the 4×8 glyph path with one theme (`r_expand4`/`r_draw80`/`r_xtab`, `font4`). Dirty-row incremental redraw; writes the bitmap character-major as the VIC fetches it (8 contiguous bytes per cell, `bitmap + row*320 + col*8 + py`; `r_cell_ptr`/`r_blit8`) |
@@ -98,8 +98,8 @@ End of each area and bytes left free (from `build/c64ssh40.map` /
 | Area | Range | 40-col build ends / free | 80-col build ends / free |
 |---|---|---|---|
 | LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FAF` / 80 B | `$1FD3` / 44 B |
-| HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9BB3` / 76 B (`font8` 1 KB linked; `font4` absent) | `$99B3` / 588 B (`font4` 512 B linked; `font8` absent) |
-| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CBAC` / 1107 B | `$CE7C` / 387 B |
+| HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9B95` / 106 B (`font8` 1 KB linked; `font4` absent) | `$9995` / 618 B (`font4` 512 B linked; `font8` absent) |
+| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CC28` / 983 B | `$CEF8` / 263 B |
 | BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / 1208 B | `$FF29` / 208 B |
 
 BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
@@ -236,7 +236,7 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    empty at the start of every connection: bytes left unread by an aborted
    attempt — TOFU reject, auth failure, disconnect, timeout — can never be
    replayed as the next connection's server banner or packets) → **version
-   exchange** (`SSH-2.0-C64U_SSH_0.4.1`) → **`kex_phase`**: send KEXINIT
+   exchange** (`SSH-2.0-C64U_SSH_0.4.2`) → **`kex_phase`**: send KEXINIT
    (`curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com`;
    host key `ecdsa-sha2-nistp256`; cipher `chacha20-poly1305@openssh.com`;
    MAC `hmac-sha2-256`; compression `none`), receive server KEXINIT, send
@@ -317,11 +317,14 @@ Three changes fixed the "hanging on authentication" report:
    `transport_reset` (in `ssh_transport.s`) zeroes `tx_enc`, `rx_enc`,
    `rx_need`, `rx_have`, `rx_total`, `tr_err`, `tx_seq[0..3]`, `rx_seq[0..3]`;
    `run_connection` calls it just before `net_open`.
-3. **Known-host memory in REU bank 3** (`src/hostkeys.s`). The window after
+3. **Known-host table in REU bank 3** (`src/hostkeys.s`). The window after
    the `Host key:` prompt appears is only a few seconds on a 20 s server
    (~4.5 s), so a human `Y` is tight on the first connect. After `Y` the
-   client stores a 92-byte record in REU bank 3 offset 0 (banks 0–2 belong to
-   c64-nist-curves):
+   client stores a record for that host:port. REU bank 3 holds `KH_SLOTS` =
+   **16** fixed 128-byte slots (slot `i` at bank 3 offset `i*128`,
+   i.e. `$030000 + i*128`; banks 0–2 belong to c64-nist-curves). A slot whose
+   magic/version/digest do not validate is empty. Record layout (92 bytes of
+   each 128-byte slot):
 
    | Offset | Size | Field |
    |---|---|---|
@@ -333,19 +336,22 @@ Three changes fixed the "hanging on authentication" report:
    | +28 | 32 | SHA-256 of the host key blob `K_S` (`hostkey_hash`) |
    | +60 | 32 | SHA-256 over bytes +0..+59 (rejects partial/garbage REU) |
 
-   `kh_check` returns `KH_NONE` (no valid record for this host:port),
-   `KH_MATCH` (same key → ` (known host)`, no prompt, no key press),
-   `KH_CHANGED` (same host:port, different key → `WARNING: host key changed!`
-   then the prompt). The record is written with the REU STASH command
-   (`$90`) only on `Y`; `rx_pkt` is the 92-byte DMA staging buffer (dead at
-   that point; `resp_buf` is not safe because it can hold already-buffered
-   packets). REU contents survive C64U resets and PRG reloads, so on a real
-   device the second connection to the same server skips the prompt entirely
-   — verified on hardware against `server.local:22` (first connect: prompt at
-   ~15.5 s after TCP connect, `Y` at ~15.6 s, password auth at ~16 s;
-   second connect: `SHA256:… (known host)` and straight to auth). If the
-   server's grace time is still too short for the first-accept flow, raise it
-   on the server (`LoginGraceTime 120` in `sshd_config`, then reload sshd).
+   `kh_check` scans the 16 slots and returns `KH_NONE` (no valid record for
+   this host:port), `KH_MATCH` (same key → ` (known host)`, no prompt, no key
+   press), `KH_CHANGED` (same host:port, different key → `WARNING: host key
+   changed!` then the prompt). `kh_store` (on `Y`, REU STASH `$90`) updates
+   the slot for this host:port in place, else uses the first empty slot, else
+   overwrites slot 0 when all 16 are valid — so accepting host keys for other
+   servers (several machines, tests) does not displace an already-remembered
+   server. `rx_pkt` is the 92-byte DMA staging buffer (dead at that point;
+   `resp_buf` is not safe because it can hold already-buffered packets).
+   REU contents survive C64U resets and PRG reloads, so on a real device the
+   second connection to the same server skips the prompt entirely — verified
+   on hardware against `server.local:22` (first connect: prompt at ~15.5 s
+   after TCP connect, `Y` at ~15.6 s, password auth at ~16 s; second connect:
+   `SHA256:… (known host)` and straight to auth). If the server's grace time
+   is still too short for the first-accept flow, raise it on the server
+   (`LoginGraceTime 120` in `sshd_config`, then reload sshd).
 
 ### Protocol details verified against OpenSSH 10.5
 
@@ -491,17 +497,18 @@ again: the REU probe runs on every connection attempt.
 
 Host-key trust is trust-on-first-use: the fingerprint is shown the first time
 and must be compared out of band (e.g. `ssh-keygen -lf
-/etc/ssh/ssh_host_ecdsa_key.pub`). One accepted key is remembered in REU
-bank 3 (per host:port); there is no `known_hosts` file — clearing the record
-means running the client on a device with REU bank 3 cleared (or overwriting
-REU bank 3), after which the prompt returns.
+/etc/ssh/ssh_host_ecdsa_key.pub`). Accepted keys are remembered in a
+16-slot table in REU bank 3 (per host:port); there is no `known_hosts` file
+— clearing the table means running the client on a device with REU bank 3
+cleared (or overwriting REU bank 3), after which the prompt returns.
 
 ## 8. Known limitations
 
 - No rekeying (`SSH_MSG_KEXINIT` during a session shows "Rekey not
-  supported"), no compression (`none`). Known-host memory holds a single
-  `(host, port, key)` record in REU bank 3 (not a `known_hosts` list); REU
-  contents are lost if the device's REU is disabled/cleared.
+  supported"), no compression (`none`). Known-host memory is a 16-slot table
+  of `(host, port, key)` records in REU bank 3 (not a `known_hosts` list;
+  slot 0 is evicted when all 16 slots are full); REU contents are lost if
+  the device's REU is disabled/cleared.
 - Servers with a very short `LoginGraceTime` need a quick `Y` on the first
   connect (the ~15.5 s handshake leaves only a few seconds); the remembered
   host key removes that race on later connects.
@@ -587,13 +594,16 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   connections served, one completed session).
   **Known-host memory layer** (stdlib `MockSshd`, no sshd needed): attempt 1
   reaches the TOFU prompt, accepts `y` and ends on `Authentication failed.`
-  (the record is now in REU bank 3); attempt 2 to the same host:port from the
-  login form (same PRG, no reload) must **not** prompt and must reach
-  authentication (`auth_requests == 2`); attempt 3 to a different port
-  (Port field edited on the form) is a new host:port and must prompt again.
-  Attempt 2 is also the regression test for `transport_reset` (without it
-  the second connection would encrypt its KEXINIT with the first connection's
-  keys and die with `Protocol error / link lost.`).
+  (the record is now in a REU bank-3 slot); attempt 2 to the same host:port
+  from the login form (same PRG, no reload) must **not** prompt and must
+  reach authentication (`auth_requests == 2`); attempt 3 to a different port
+  (Port field edited on the form) is a new host:port and must prompt again
+  (accepting it stores a second slot); attempt 4 switches the Port back to
+  the first server and must still skip the prompt (`auth_requests == 3`),
+  proving the table holds several records and a new host does not displace
+  the old one. Attempt 2 is also the regression test for `transport_reset`
+  (without it the second connection would encrypt its KEXINIT with the first
+  connection's keys and die with `Protocol error / link lost.`).
   **Profiles layer** (no server): boots each build with the mock UCI device.
   `c64ssh40`: boots in 40 columns straight into the login form with **no
   display-profile chooser** and no settings block (no `Select display
@@ -636,6 +646,12 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
     at 26.87 s; second connect: `SHA256:<redacted>… (known host)` → auth with no
     prompt. The remembered fingerprint matches `ssh-keyscan -t ecdsa
     server.local` (`SHA256:<redacted>`).
+  * multi-slot table (0.4.2): after accepting a new local sshd
+    (`workstation.local:50655`) with `Y`, connecting to that server again and to
+    `server.local:22` again both printed ` (known host)` with no prompt —
+    accepting the new host did not displace the already-remembered `.190`
+    record (REU bank 3 holds 16 slots), and the local sshd logged `Failed
+    password` for both local connections (inside its 20 s grace).
 - `tests/test_crypto.py` — SHA-256, X25519, ECDSA verification, full KEX
   transcript/H/KDF, RFC 6979 signing and `USERAUTH_REQUEST` against a
   pure-Python oracle.

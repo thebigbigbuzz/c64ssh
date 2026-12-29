@@ -1685,7 +1685,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.1 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.2 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -2236,11 +2236,13 @@ def test_known_host() -> None:
     same host:port with the same key from the login form (same PRG, no
     reload) skips the prompt and goes straight to authentication.  That keeps
     the handshake inside a server's short LoginGraceTime (the KEX already
-    takes ~15 s on a 64 MHz C64).  The mock server accepts two connections on
-    the same port with the same host key and rejects the password, so the
+    takes ~15 s on a 64 MHz C64).  The mock server accepts three connections
+    on the same port with the same host key and rejects the password, so the
     second attempt proves the prompt was skipped only if it reaches
     USERAUTH (auth_requests == 2) with no key pressed.  A third attempt to a
-    different port is a new host:port and must prompt again.
+    different port is a new host:port and must prompt again; accepting it
+    stores a second slot, so a fourth attempt back on the first port must
+    still skip the prompt (REU bank 3 is a 16-slot table, not one record).
 
     Together with attempt 2 this is also the regression test for the
     per-connection transport reset: after attempt 1 reached NEWKEYS,
@@ -2249,7 +2251,7 @@ def test_known_host() -> None:
     'Protocol error / link lost.'."""
     work = Path(tempfile.mkdtemp(prefix="c64known_"))
     mock = MockSshd(user="alice", password="s3cret!", accept=False,
-                    connections=2)
+                    connections=3)
     mock2 = MockSshd(user="alice", password="s3cret!", accept=False,
                      connections=1)
     emu: EmuRun | None = None
@@ -2263,7 +2265,8 @@ def test_known_host() -> None:
             capture_output=True, text=True, check=True)
         prg, lbl = build_client(cfg, work / "build")
 
-        emu = EmuRun(prg, lbl)
+        bank3 = work / "bank3.reu"
+        emu = EmuRun(prg, lbl, reu_save=(0x030000, 0x0800, bank3))
         emu.wait_for(LOGIN_FORM, timeout=60)
         _ui_set_login(emu, "alice", "s3cret!")
         emu.wait_for("Trust this host key?", timeout=240)
@@ -2305,11 +2308,52 @@ def test_known_host() -> None:
         emu.wait_for("Authentication failed.", timeout=240)
         assert len(mock2.auth_requests) == 1, mock2.auth_requests
         print("  PASS attempt 3 (new port) prompts again and authenticates")
+
+        # back to the first server: its slot must have survived attempt 3's
+        # store (the known-host table has KH_SLOTS = 16 records)
+        emu.tap("x")
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Port")
+        _ui_set_field(emu, "srv_port", 6, str(mock.port))
+        emu.tap("return")
+        prompted = False
+        deadline = time.time() + 240
+        txt = ""
+        while time.time() < deadline:
+            txt = flatten(emu.screen_text())
+            if "Trust this host key?" in txt:
+                prompted = True
+                break
+            if "Authentication failed." in txt:
+                break
+            time.sleep(0.05)
+        assert not prompted, \
+            "accepting another host overwrote the first host's record"
+        assert "Authentication failed." in txt, emu.screen_text()
+        assert len(mock.auth_requests) == 3, mock.auth_requests
+        print("  PASS attempt 4 (first host again) still skips the prompt")
         emu.quit()
         emu = None
+
+        # Validate the REU bank-3 table image itself: two valid 92-byte
+        # records in 128-byte slots 0 and 1, and zero bytes everywhere else
+        # (a wrong slot address or an oversized DMA length - e.g. $80 left in
+        # REU_LENHI for an odd slot - would clobber the slot tails / slots 2+).
+        img = bank3.read_bytes()
+        assert len(img) == 0x800, len(img)
+        for i, port in ((0, mock.port), (1, mock2.port)):
+            rec = img[i * 128:i * 128 + 92]
+            assert rec[:8] == b"C64KHOST", (i, rec[:8])
+            assert rec[8] == 1 and rec[9] == 0, (i, rec[8:10])
+            assert rec[10:26] == b"127.0.0.1".ljust(16, b"\x00"), (i, rec[10:26])
+            assert int.from_bytes(rec[26:28], "little") == port, (i, rec[26:28])
+            assert rec[60:92] == hashlib.sha256(rec[:60]).digest(), i
+            assert img[i * 128 + 92:i * 128 + 128] == b"\x00" * 36, i
+        assert img[256:] == b"\x00" * (0x800 - 256), "slots 2+ not empty"
+        print("  PASS REU bank 3 table: slots 0/1 valid, tails and slots 2+ zero")
         mock.stop()
         mock2.stop()
-        assert mock.connections_served == 2, mock.connections_served
+        assert mock.connections_served == 3, mock.connections_served
         assert mock.error is None, f"mock server error: {mock.error!r}"
         assert mock2.error is None, f"mock2 server error: {mock2.error!r}"
         print("  PASS known-host memory")

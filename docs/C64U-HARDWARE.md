@@ -98,14 +98,16 @@ instruction-rate emulator (about 1 G instructions for the emulated handshake).
   for a 48-byte format/library-version/SHA-256 cache header, and
   `$027FFC`–`$027FFF` for probe scratch. `src/reu_cache.s` validates every
   table byte before reuse and rebuilds on any mismatch.
-- REU bank 3 (`$030000`–`$03005B`, 92 bytes) holds the known-host record
-  (`src/hostkeys.s`): magic `C64KHOST`, format version, `srv_host` text,
+- REU bank 3 (`$030000`–`$0307FF`, 2 KB) holds the known-host table
+  (`src/hostkeys.s`): 16 fixed 128-byte slots (slot `i` at `$030000 + i*128`)
+  whose 92-byte record is magic `C64KHOST`, format version, `srv_host` text,
   port, SHA-256 of the accepted host key `K_S`, and a SHA-256 over the
-  preceding 60 bytes. It is written with STASH only when the user accepts a
-  host key with `Y` and read with FETCH at the TOFU prompt on every
+  preceding 60 bytes. A slot is written with STASH only when the user
+  accepts a host key with `Y` (matching slot updated in place, else first
+  empty slot, else slot 0) and read with FETCH at the TOFU prompt on every
   connection. REU contents survive C64U resets and PRG reloads (the bank-2
-  cache does), so the accepted host key is remembered across power-off as
-  long as the REU is enabled; banks 0–2 are used by c64-nist-curves.
+  cache does), so accepted host keys are remembered across power-off as long
+  as the REU is enabled; banks 0–2 are used by c64-nist-curves.
 - **The address and length registers advance during a transfer and keep the
   advanced values.** After a block the C64 address (`$DF02/$DF03`) and the REU
   address (`$DF04-$DF06`) point one past the last byte and the length register
