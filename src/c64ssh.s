@@ -286,6 +286,26 @@ select_profile:
 ; (CLIENT_BANK: BANK keeps the LOW area free for the menu/connection code)
 ; ---------------------------------------------------------------------------
 .segment "CLIENT_BANK"
+
+; ---------------------------------------------------------------------------
+; w_u32_win64k: CHANNEL_OPEN initial window 65536 (0x00010000), big-endian
+; 00 01 00 00, matching loc_win (local window accounting starts at 65536 and
+; sends CHANNEL_WINDOW_ADJUST when it drops below 32768).
+; w_u32 can only encode 00 00 A X (16 bits); the old "lda #1 / ldx #0 /
+; jsr w_u32" sent 00 00 01 00 = 256, so the server could only send 256 bytes
+; to the channel and then stalled waiting for a WINDOW_ADJUST the client
+; never sent (fish's startup output is >256 bytes).
+; ---------------------------------------------------------------------------
+w_u32_win64k:
+    lda #0
+    jsr w_u8
+    lda #1
+    jsr w_u8
+    lda #0
+    jsr w_u8
+    lda #0
+    jmp w_u8
+
 show_result:
     sta cz_a
     jsr term_clear_home
@@ -582,7 +602,7 @@ recv_fail:
 ; ---------------------------------------------------------------------------
 ; version exchange (RFC 4253 section 4.2)
 ; ---------------------------------------------------------------------------
-var_line: .byte "SSH-2.0-C64U_SSH_0.4.3", $0D, $0A
+var_line: .byte "SSH-2.0-C64U_SSH_0.4.4", $0D, $0A
 var_line_e:
 
 ; net_getc: read one raw byte from the socket; C=1 on EOF/error
@@ -1042,9 +1062,7 @@ channel_phase:
     jsr w_u8
     jsr w_u8
     jsr w_u8
-    lda #1
-    ldx #0
-    jsr w_u32                ; initial window 65536
+    jsr w_u32_win64k         ; initial window 65536 = 00 01 00 00
     lda #4
     ldx #0
     jsr w_u32                ; max packet 1024
@@ -1554,7 +1572,7 @@ ssh_key_d:    SSH_EMIT_KEY_D
 ; (The 40-column build boots straight into the login form in login.s.)
 s_menu:
     .byte $0D, $0A
-    .byte "  C64SSH 0.4.3 - C64 Ultimate SSH", $0D, $0A
+    .byte "  C64SSH 0.4.4 - C64 Ultimate SSH", $0D, $0A
     .byte $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
     .byte "   2=80x25 green   3=80x25 amber", $0D, $0A

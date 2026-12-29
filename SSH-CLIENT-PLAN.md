@@ -229,7 +229,7 @@ This profile is deliberately narrow. Every algorithm has an optimized C64 implem
 
 ### 3.2 Key exchange and host-key verification
 
-- Send `SSH-2.0-C64U_SSH_0.4.3\r\n`; tolerate pre-banner lines from the server.
+- Send `SSH-2.0-C64U_SSH_0.4.4\r\n`; tolerate pre-banner lines from the server.
 - Send and receive `SSH_MSG_KEXINIT` with a DRBG cookie. `first_kex_packet_follows` is false.
 - `curve25519-sha256`:
   - Generate an ephemeral X25519 key pair; send `Q_C` as a 32-byte SSH string.

@@ -332,6 +332,33 @@ small window again. `MockSshd` now sends a 2 KB hostkeys-00 request after
 `tests/test_hw_c64u.py` adds a real-hardware **password** stage against a
 LAN `MockSshd` that sends the same packet.
 
+**Channel window 256 + fish startup queries finding (fixed in 0.4.4):**
+monitoring the first live password login to `server.local` on the C64U
+(0.4.3) showed authentication succeeding (`auth_done = 1`, channel open,
+`fish` 4.x running) and then a stall: the screen showed fish's DCS
+XTGETTCAP query as text (`0q+q696e646e+q71756572792d6f732d6e616d65`), 173
+bytes of fish's "could not read response to Primary Device Attribute query"
+warning, and then nothing — `tx_seq = 6`, `rx_seq = 10`, no errors,
+`rem_win` = 2 MB − 1 (one user key sent), `kbd_last_tod` still ticking (the
+client loop was alive). Root cause: `channel_phase` sent the `CHANNEL_OPEN`
+initial window as `lda #1 / ldx #0 / jsr w_u32`, but `w_u32` only encodes
+16 bits (`00 00 A X`), so the wire carried `00 00 01 00` = **256** instead
+of 65536 (`00 01 00 00`). sshd honoured that 256-byte window, sent 81 bytes
+of fish's query batch + 173 bytes of the warning = 254 bytes, and stopped;
+the client's `loc_win` started at 65536, so it never sent a
+`CHANNEL_WINDOW_ADJUST`. All earlier tests stayed under 256 bytes of shell
+output, which is why the emulator and mock tests never saw it. Fix:
+`w_u32_win64k` in `CLIENT_BANK` writes `00 01 00 00`. `MockSshd` now
+honours the client's advertised window like a real server (splits
+`CHANNEL_DATA`, waits for `CHANNEL_WINDOW_ADJUST`), sends a fish-style
+startup batch (DCS/XTGETTCAP, XTVERSION, kitty, DA1 + >256 B of output) and
+the client now also skips DCS strings, keeps parsing CSI after `$3A-$3F`,
+ignores private-marker CSI (`ESC [ ? ...`) and answers DA1 (`ESC [ 0 c`)
+with `ESC [ ? 1 ; 2 c`, so fish starts without its 10 s wait/warning and
+the query text never reaches the screen. Verified in the emulator (old
+window 256 → `BIGEND` never arrives; with the fix the whole batch arrives)
+and on the real C64U (`tests/test_hw_c64u.py` password stage, same batch).
+
 **Two-build split:** to recover memory the client is built as
 `build/c64ssh40.prg` (40×25 colour: `font8` 1 KB, 3 × 1000-byte grids,
 no amber module, no display-profile chooser — boots into the login form) and

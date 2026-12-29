@@ -97,9 +97,9 @@ End of each area and bytes left free (from `build/c64ssh40.map` /
 
 | Area | Range | 40-col build ends / free | 80-col build ends / free |
 |---|---|---|---|
-| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FB4` / 75 B | `$1FD8` / 39 B |
+| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FBC` / 67 B | `$1FE0` / 31 B |
 | HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9B95` / 106 B (`font8` 1 KB linked; `font4` absent) | `$9995` / 618 B (`font4` 512 B linked; `font8` absent) |
-| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CC43` / 956 B | `$CF13` / 236 B |
+| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CC82` / 893 B | `$CF52` / 173 B |
 | BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / 1208 B | `$FF29` / 208 B |
 
 BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
@@ -248,7 +248,7 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    empty at the start of every connection: bytes left unread by an aborted
    attempt — TOFU reject, auth failure, disconnect, timeout — can never be
    replayed as the next connection's server banner or packets) → **version
-   exchange** (`SSH-2.0-C64U_SSH_0.4.3`) → **`kex_phase`**: send KEXINIT
+   exchange** (`SSH-2.0-C64U_SSH_0.4.4`) → **`kex_phase`**: send KEXINIT
    (`curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com`;
    host key `ecdsa-sha2-nistp256`; cipher `chacha20-poly1305@openssh.com`;
    MAC `hmac-sha2-256`; compression `none`), receive server KEXINIT, send
@@ -297,7 +297,8 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    `session_msg` (CHANNEL_DATA/EXTENDED_DATA → terminal, WINDOW_ADJUST, EOF,
    CLOSE, REQUESTS, GLOBAL_REQUEST, DISCONNECT, KEXINIT → rekey not
    supported). Local window accounting sends `CHANNEL_WINDOW_ADJUST` when it
-   drops below 32768.
+   drops below 32768. The `CHANNEL_OPEN` initial window is 65536
+   (`w_u32_win64k`, wire bytes `00 01 00 00`).
 7. **Disconnect**: C= + RUN/STOP sets `kbd_disc`; `session_loop` returns 0 and
    the result screen shows `Disconnected.` (any other return maps to a message
    in `r_messages`). Any printable key returns to the login form (40-col
@@ -401,6 +402,36 @@ Three changes fixed the "hanging on authentication" report:
   `MockSshd` sends a 2 KB hostkeys-00 request after `USERAUTH_SUCCESS` so the
   stdlib password-auth layer reproduces the old failure (verified: with the
   1452 limit restored the session ends in `Protocol error / link lost.`).
+- **Channel window finding (fixed in 0.4.4)**: monitoring the first successful
+  password login on the real C64U showed the shell (`fish` 4.x) printing its
+  first ~173 bytes and then stalling forever with `tx = 6`, `rx = 10` and no
+  errors. `channel_phase` sent the `CHANNEL_OPEN` initial window with
+  `lda #1 / ldx #0 / jsr w_u32`, but `w_u32` only encodes 16 bits as
+  `00 00 A X`, so the wire carried `00 00 01 00` = **256**, not 65536
+  (`00 01 00 00`). The local accounting (`loc_win`) started at 65536, so the
+  client never thought it needed to send `CHANNEL_WINDOW_ADJUST`; the server
+  respected the 256-byte window and stopped sending (sshd sends at most the
+  advertised window). Small test sessions (<256 B) never noticed. Fix:
+  `w_u32_win64k` (`CLIENT_BANK`, `c64ssh.s`) writes the 4 bytes `00 01 00 00`.
+  `MockSshd` now honours the client's advertised window like a real server
+  (chunks `CHANNEL_DATA` to it and waits for `CHANNEL_WINDOW_ADJUST`), and
+  its password layer sends a fish-style startup batch (DCS/XTGETTCAP,
+  XTVERSION, kitty, DA1 queries + >256 bytes of output); verified that with
+  the 256-byte window restored `BIGEND` never arrives and with the fix the
+  whole batch is received.
+- **Terminal answers fish's startup queries (0.4.4)**: fish 4.x sends a batch
+  of terminal queries at startup and blocks up to 10 s for a Primary Device
+  Attribute (DA1, `ESC [ 0 c`) reply, then prints a warning. The parser now:
+  - skips DCS strings (`ESC P ... ESC \`, used by XTGETTCAP `indn` /
+    `query-os-name`) like OSC, so their payload no longer leaks to the screen
+    (it used to print `0q+q696e646e+q71756572792d6f732d6e616d65`);
+  - keeps parsing CSI after private parameter bytes `$3A-$3F` (`:` `<` `=`
+    `>`), so XTVERSION `ESC [ > 0 q` is ignored instead of printing `0q`;
+  - ignores CSI sequences with the private marker `?` (e.g. kitty-keyboard
+    `ESC [ ? u` no longer triggers cursor-restore);
+  - answers DA1 (`CSI c` / `CSI 0 c`) with `ESC [ ? 1 ; 2 c` queued through
+    `kbd_q`, which `send_keys` delivers as `CHANNEL_DATA` (`tc_c`, kept in
+    `CODE`/BANK so LOW stays tiny).
 
 ## 4. Display profiles and the amber CRT option
 
@@ -615,7 +646,13 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   10.6 post-auth `hostkeys-00@openssh.com` GLOBAL_REQUEST (~2 KB with a fake
   ML-DSA-44 key, 2028 B packet) right after `USERAUTH_SUCCESS`; the client
   must ignore it and still open the channel (0.4.3 regression: it used to
-  fail with `Protocol error / link lost.`).
+  fail with `Protocol error / link lost.`). After the shell opens it sends a
+  fish 4.x-style startup batch — DCS XTGETTCAP (`indn`, `query-os-name`),
+  XTVERSION, kitty-keyboard, DA1 queries and >256 bytes of output — and
+  honours the client's advertised channel window like a real server: the
+  queries must not leak to the screen, the DA1 query must be answered with
+  `ESC [ ? 1 ; 2 c`, and `BIGEND` at the end of the big output must arrive
+  (0.4.4 regression: the client advertised a 256-byte window and stalled).
   **Reconnect-after-abort layer** (no sshd needed, stdlib `MockSshd` accepting
   two connections): attempt 1 reaches the TOFU prompt and is rejected (`n` →
   `Host key not trusted.`), which leaves part of the server's KEXINIT unread

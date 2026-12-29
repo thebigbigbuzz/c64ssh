@@ -152,6 +152,19 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   the now-dead crypto union) fixes it, and the hardware test now also drives
   the **password** login on the real C64U against a LAN mock sshd that sends
   that 2 KB packet.
+  Monitoring that first live password login exposed a sixth bug (fixed in
+  0.4.4): the shell (`fish` 4.x) stalled after its first ~173 bytes of output
+  because the `CHANNEL_OPEN` initial window was sent as `00 00 01 00` (**256**,
+  `w_u32` only encodes 16 bits) instead of `00 01 00 00` (65536), so sshd
+  stopped sending after 256 bytes and the client (whose local accounting
+  started at 65536) never sent a `CHANNEL_WINDOW_ADJUST`. The client now
+  advertises 65536 (`w_u32_win64k`), skips DCS (`ESC P ... ESC \`) and
+  private-marker CSI queries (fish's XTGETTCAP / XTVERSION / kitty probes no
+  longer leak text to the screen), and answers the Primary Device Attribute
+  query (`ESC [ 0 c` → `ESC [ ? 1 ; 2 c`) so fish starts immediately without
+  its 10 s warning. The mock server now honours the advertised window like a
+  real sshd and sends a fish-style startup batch (>256 B of output + the
+  queries) in both the emulator and real-hardware password tests.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a
@@ -332,7 +345,12 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   `hostkeys-00@openssh.com` GLOBAL_REQUEST (~2 KB with a fake ML-DSA-44
   key) right after `USERAUTH_SUCCESS`; the client must ignore it and still
   open the channel (0.4.3 regression: it used to end in `Protocol error /
-  link lost.`). **Reconnect-after-abort layer**: attempt 1 is
+  link lost.`). The mock honours the client's advertised channel window and,
+  after the shell opens, sends a fish 4.x-style startup batch (DCS XTGETTCAP,
+  XTVERSION, kitty, DA1 queries + >256 bytes of output): the queries must be
+  swallowed (no text on screen), DA1 must be answered with `ESC [ ? 1 ; 2 c`
+  and the output must arrive (0.4.4 regression: a 256-byte initial window
+  stalled after 256 bytes). **Reconnect-after-abort layer**: attempt 1 is
   rejected at the TOFU prompt (leaving unread bytes in the UCI receive
   buffer); the client must clear `net_pos`/`net_len` and attempt 2 from the
   same login form (no PRG reload) must complete a fresh handshake, TOFU and

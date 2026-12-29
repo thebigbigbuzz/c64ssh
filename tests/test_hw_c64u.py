@@ -35,13 +35,16 @@ REST API (firmware 1.2.1: `machine:readmem`, `machine:input`,
   6. checks the sshd log for `Accepted publickey`;
   7. password login on real hardware (the user-facing flow): starts the
      stdlib `MockSshd` on the LAN address (user `alice`, password `s3cret`,
-     and the OpenSSH 10.6 post-auth `hostkeys-00@openssh.com` GLOBAL_REQUEST
-     with a ~2 KB ML-DSA-44 key right after USERAUTH_SUCCESS), runs a 40-col
-     build configured for `lan_ip:mock.port`, moves the login form to the
-     Password field, types the password, RETURN, accepts the TOFU prompt
-     with `y` and requires the `mock$` prompt and the echoed command; the
-     mock must receive a `password` auth request carrying the typed password
-     (its `sessions_ok` counter only increments when the session ends).
+     the OpenSSH 10.6 post-auth `hostkeys-00@openssh.com` GLOBAL_REQUEST
+     with a ~2 KB ML-DSA-44 key right after USERAUTH_SUCCESS, and the fish
+     4.x-style startup batch: DCS XTGETTCAP / XTVERSION / kitty / DA1
+     queries followed by >256 bytes of output), runs a 40-col build
+     configured for `lan_ip:mock.port`, moves the login form to the Password
+     field, types the password, RETURN, accepts the TOFU prompt with `y` and
+     requires the `mock$` prompt, the query responses (`ESC[?1;2c` for DA1,
+     nothing leaked to the screen) and the end of the big output; the mock
+     must receive a `password` auth request carrying the typed password (its
+     `sessions_ok` counter only increments when the session ends).
 
   (The real-sshd part only accepts the generated public key, so it uses the
   same RAM-only lg_method = 0 switch as tests/test_client.py's real-sshd
@@ -533,7 +536,8 @@ def main() -> int:
         # right after USERAUTH_SUCCESS; the old client failed here with
         # 'Protocol error / link lost.' (v0.4.3 regression, fixed).
         pw = "s3cret"
-        mock = tc.MockSshd(user="alice", password=pw, bind=lan_ip)
+        mock = tc.MockSshd(user="alice", password=pw, bind=lan_ip,
+                           big_banner=True)
         try:
             workpw = work / "pw"
             workpw.mkdir()
@@ -590,6 +594,18 @@ def main() -> int:
             print(f"  PASS password-run KEX + TOFU prompt ({time.time() - t2:.1f}s)")
             dev.tap("y")
             wait_for(dev, labels, "mock$", timeout=300)
+            # fish-style startup batch: >256 B of output must arrive (the
+            # old 256-byte CHANNEL_OPEN window stalled after 256 bytes) and
+            # the DA1 query must be answered; DCS/private queries must not
+            # leak to the screen.
+            wait_for(dev, labels, "BIGEND", timeout=300)
+            flat = tc.flatten(screen_text(dev, labels))
+            for junk in ("q696e646e", "query-os-name", ">0q", "+q"):
+                assert junk not in flat, f"query leaked to screen: {junk!r}"
+            deadline = time.time() + 30
+            while b"\x1b[?1;2c" not in mock.shell_rx and time.time() < deadline:
+                time.sleep(0.2)
+            assert b"\x1b[?1;2c" in mock.shell_rx, mock.shell_rx
             # (the mock's sessions_ok increments only when the session ends)
             assert mock.error is None, f"mock server error: {mock.error!r}"
             assert mock.auth_requests and \
@@ -598,8 +614,8 @@ def main() -> int:
             assert mock.auth_requests[0]["user"] == b"alice", mock.auth_requests
             assert mock.auth_requests[0]["password"] == pw.encode()
             print(f"  PASS password auth on the real C64U: 2028 B post-auth "
-                  f"hostkeys-00 ignored, shell prompt reached "
-                  f"({time.time() - t2:.1f}s)")
+                  f"hostkeys-00 ignored, >256 B shell output, DCS swallowed, "
+                  f"DA1 answered ({time.time() - t2:.1f}s)")
 
             for k in keys_for("hi\n"):
                 dev.tap(k)

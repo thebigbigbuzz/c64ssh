@@ -606,9 +606,14 @@ class MockSshd:
     def __init__(self, user: str = "alice", password: str = "s3cret!",
                  accept: bool = True, connections: int = 1,
                  post_auth_hostkeys: bool = True,
-                 bind: str = "127.0.0.1") -> None:
+                 bind: str = "127.0.0.1", big_banner: bool = False) -> None:
         self.port = free_port()
         self.bind = bind           # LAN address for the hardware test
+        # fish 4.x-style shell startup: DCS XTGETTCAP queries, XTVERSION,
+        # kitty-keyboard query, a DA1 query (ESC [ 0 c) and >256 bytes of
+        # output (the old client advertised a 256-byte CHANNEL_OPEN window,
+        # so everything past byte 256 stalled forever).
+        self.big_banner = big_banner
         # OpenSSH >= 10.6 sshd notifies the client of all host keys right
         # after USERAUTH_SUCCESS (hostkeys-00@openssh.com GLOBAL_REQUEST).
         # With the hybrid ML-DSA-44 key the packet is ~2 KB on the wire,
@@ -831,11 +836,36 @@ class MockSshd:
         ctype, off = tcrypto.parse_ssh_str(pkt, 1)
         assert ctype == b"session", ctype
         client_chan = int.from_bytes(pkt[off:off + 4], "big")
+        # The window and max-packet the client advertised in CHANNEL_OPEN:
+        # like a real server, never send more channel data than the client's
+        # window allows; wait for CHANNEL_WINDOW_ADJUST for the rest.
+        client_win = int.from_bytes(pkt[off + 4:off + 8], "big")
+        client_maxpkt = max(1, int.from_bytes(pkt[off + 8:off + 12], "big"))
         send_enc(bytes([91]) + u32(client_chan) + u32(0)
                  + u32(65536) + u32(32768))     # window, max packet
 
+        pending = bytearray()
+
+        def flush_chan() -> None:
+            nonlocal client_win
+            while pending and client_win > 0:
+                n = min(len(pending), client_win, client_maxpkt)
+                chunk = bytes(pending[:n])
+                del pending[:n]
+                client_win -= n
+                send_enc(bytes([94]) + u32(client_chan) + tcrypto.ssh_str(chunk))
+
+        def queue_chan(data: bytes) -> None:
+            pending.extend(data)
+            flush_chan()
+
         while True:
             pkt = recv_enc()
+            if pkt[0] == 93:                     # CHANNEL_WINDOW_ADJUST
+                inc = int.from_bytes(pkt[9:13], "big")
+                client_win += inc
+                flush_chan()
+                continue
             if pkt[0] != 98:                     # CHANNEL_REQUEST
                 continue
             rtype, off = tcrypto.parse_ssh_str(pkt, 5)
@@ -845,16 +875,28 @@ class MockSshd:
             if rtype == b"shell":
                 break
 
-        send_enc(bytes([94]) + u32(client_chan) + tcrypto.ssh_str(self.prompt))
+        queue_chan(self.prompt)
+        if self.big_banner:
+            batch = (b"\x1bP+q696e646e\x1b\\"          # DCS XTGETTCAP "indn"
+                     b"\x1bP+q71756572792d6f732d6e616d65\x1b\\"  # query-os-name
+                     b"\x1b[>0q"                      # XTVERSION query
+                     b"\x1b[?u"                       # kitty keyboard query
+                     b"\x1b[0c"                       # DA1 query (must answer)
+                     b"BIG:" + b"." * 500 + b":BIGEND\r\n")
+            queue_chan(batch)
         try:
             while True:
                 pkt = recv_enc()
                 if pkt[0] == 94:                 # CHANNEL_DATA -> echo
                     data, off = tcrypto.parse_ssh_str(pkt, 5)
                     self.shell_rx += data
-                    send_enc(bytes([94]) + u32(client_chan)
-                             + tcrypto.ssh_str(b"\r\n" + self.echo + b"\r\n"
-                                               + self.prompt))
+                    if data == b"\x1b[?1;2c":
+                        continue                 # DA1 reply: recorded only
+                    queue_chan(b"\r\n" + self.echo + b"\r\n" + self.prompt)
+                elif pkt[0] == 93:               # CHANNEL_WINDOW_ADJUST
+                    inc = int.from_bytes(pkt[9:13], "big")
+                    client_win += inc
+                    flush_chan()
                 elif pkt[0] == 1:                # DISCONNECT
                     return
         except EOFError:
@@ -1712,7 +1754,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.3 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.4 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -2067,6 +2109,12 @@ def test_password_auth() -> None:
       must send SSH_MSG_USERAUTH_REQUEST with method "password", the
       RFC 4252 boolean FALSE and the password, and then open the session
       channel, where channel data is echoed by the server;
+    * the mock sends a fish 4.x-style startup batch after the shell opens
+      (DCS XTGETTCAP + XTVERSION + kitty + DA1 queries, then >256 bytes of
+      output): the queries must not leak to the screen, DA1 must be answered
+      with ESC[?1;2c, and the big output must arrive (regression: the client
+      advertised a 256-byte CHANNEL_OPEN window, so the shell stalled after
+      256 bytes and never sent a WINDOW_ADJUST);
     * the mock sends the OpenSSH 10.6 post-auth hostkeys-00 GLOBAL_REQUEST
       (~2 KB with the ML-DSA-44 host key) right after USERAUTH_SUCCESS;
       the client must parse and ignore it and still open the channel
@@ -2076,7 +2124,7 @@ def test_password_auth() -> None:
       screen (result code 6).
     """
     work = Path(tempfile.mkdtemp(prefix="c64pw_"))
-    mock = MockSshd(user="alice", password="s3cret!")
+    mock = MockSshd(user="alice", password="s3cret!", big_banner=True)
     emu: EmuRun | None = None
     try:
         cfg = work / "cfg"
@@ -2102,6 +2150,20 @@ def test_password_auth() -> None:
 
         emu.tap("y")
         emu.wait_for("mock$", timeout=240)
+        # fish 4.x-style startup batch: the DCS/private CSI queries must be
+        # swallowed (no raw query text on screen), the DA1 query must be
+        # answered (ESC [ ? 1 ; 2 c), and >256 bytes of output must arrive
+        # (the old 256-byte CHANNEL_OPEN window stalled at byte 256).
+        emu.wait_for("BIGEND", timeout=240)
+        flat = flatten(emu.screen_text())
+        for junk in ("q696e646e", "query-os-name", ">0q", "+q"):
+            assert junk not in flat, f"terminal query leaked to screen: {junk!r}"
+        deadline = time.time() + 30
+        while b"\x1b[?1;2c" not in mock.shell_rx and time.time() < deadline:
+            time.sleep(0.05)
+        assert b"\x1b[?1;2c" in mock.shell_rx, mock.shell_rx
+        print("  PASS >256 B shell output received; DCS/XTVERSION/kitty queries "
+              "swallowed; DA1 answered with ESC[?1;2c")
         # The mock prompt is ESC[32mmock$ ESC[0m: in the 40-column colour
         # profile the prompt cells must carry fg 5 (green) and no raw escape
         # text may leak to the grid.

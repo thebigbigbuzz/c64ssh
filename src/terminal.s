@@ -11,7 +11,10 @@
 ; VT100 subset: CR LF BS TAB BEL FF SO SI, ESC ( B / ESC ( 0 (DEC
 ; graphics), ESC 7/8/8/ D/E/M/c, CSI A B C D E F G d H f J K m P @ X s u.
 ; UTF-8 input is decoded for Latin-1 / common punctuation (2-byte); longer
-; sequences are skipped.  OSC strings are ignored up to BEL/ST.
+; sequences are skipped.  OSC strings are ignored up to BEL/ST; DCS
+; (ESC P ... ESC \) is skipped like OSC.  CSI c (Primary Device Attribute,
+; DA1) is answered with ESC [ ? 1 ; 2 c queued through kbd_q so fish 4.x
+; does not stall 10 s at startup; private-marker CSI (ESC [ ? ...) is ignored.
 ;
 ; Public entry points:
 ;   term_init        A = 40 or 80; resets grid, cursor, SGR, marks all dirty
@@ -22,6 +25,7 @@
 ; ===========================================================================
 
 .import term_chars, term_attr, term_color
+.import kbd_q, kbd_qlen
 .import t_cols, t_row, t_col, t_fg, t_bg, t_attr, t_charset
 .import t_vt_state, t_vt_np, t_vt_p0, t_vt_p1, t_vt_p2, t_vt_p3
 .import t_vt_priv, t_wrap, t_save_row, t_save_col, t_dirty
@@ -1184,7 +1188,40 @@ t_csi_tab:
     .word tc_save
     .byte 'u'
     .word tc_restore
+    .byte 'c'
+    .word tc_c
     .byte 0
+
+; ---------------------------------------------------------------------------
+; tc_c: CSI c = Primary Device Attribute request (DA1, ESC [ 0 c / ESC [ c).
+; fish 4.x blocks up to 10 s at startup waiting for the reply (and prints a
+; warning when none comes); answer ESC [ ? 1 ; 2 c (VT100 with advanced
+; video) through kbd_q, which send_keys delivers as CHANNEL_DATA.  Any
+; non-zero parameter is ignored.  Lives in CODE (BANK) to keep LOW free.
+; ---------------------------------------------------------------------------
+.segment "CODE"
+tc_c:
+    lda t_vt_np
+    ora t_vt_p0
+    bne @r
+    lda kbd_qlen
+    cmp #25               ; room for the 7-byte reply (kbd_q is 32 bytes)?
+    bcs @r
+    ldx kbd_qlen
+    ldy #0
+@c:
+    lda s_da1_reply,y
+    sta kbd_q,x
+    inx
+    iny
+    cpy #7
+    bne @c
+    stx kbd_qlen
+@r:
+    rts
+s_da1_reply: .byte $1B, '[', '?', '1', ';', '2', 'c'
+
+.segment "TERM_CODE"
 
 ; ---------------------------------------------------------------------------
 ; printing
@@ -1368,6 +1405,8 @@ term_putc:
     beq @csi_start
     cmp #']'
     beq @osc_start
+    cmp #'P'
+    beq @osc_start        ; DCS (ESC P ... ESC \): skip like OSC
     cmp #'('
     beq @cs_sel
     cmp #')'
@@ -1496,7 +1535,7 @@ term_putc:
     rts
 @csi_high:
     cmp #$40
-    bcc @csi_ign
+    bcc @csi_keep         ; $3A-$3F: private parameter bytes, keep parsing
     cmp #$7F
     bcs @csi_ign
     ; final byte: look up handler
@@ -1512,6 +1551,8 @@ term_putc:
     inx
     jmp @csi_scan
 @csi_found:
+    lda t_vt_priv
+    bne @csi_ign          ; ESC [ ? ... : not supported, ignore
     lda t_csi_tab+1,x
     sta cz_p0
     lda t_csi_tab+2,x
@@ -1522,6 +1563,7 @@ term_putc:
 @csi_ign:
     lda #0
     sta t_vt_state
+@csi_keep:
     rts
 
 ; --- ground state ---
