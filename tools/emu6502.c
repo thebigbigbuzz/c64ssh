@@ -24,6 +24,13 @@
  *     character base is $1000/$1800 (the C64 character ROM), else from RAM.
  *     This is what catches renderer layout bugs: the bitmap must be stored
  *     row-interleaved (40 bytes per pixel row), not character-major.
+ *   - the CPU port ($01) PLA gate for $D000-$DFFF: with LORAM=HIRAM=0 the
+ *     whole I/O area is plain RAM (CHAREN is ignored), so an $01 = $34 boot
+ *     stub leaves the VIC/CIA/REU/UCI unreachable on a real C64/C64U.  That
+ *     real-hardware bug is modelled here, which is what makes the tests
+ *     notice it.  $01 starts at $37 (the KERNAL boot state); the BASIC and
+ *     KERNAL ROM overlays at $A000-$BFFF / $E000-$FFFF are not modelled -
+ *     those ranges always read and write mem[].
  *
  * It is a development/test tool only; it is not a cycle-accurate C64.
  *
@@ -47,8 +54,11 @@
  *   --ctl                 read control commands from stdin while running:
  *                           tap <key> [hold] | down <key> | up <key>
  *                           type <text>\n | dump ADDR:LEN:FILE |
- *                           palette FILE | watch ADDR:LEN |
+                           palette FILE | watch ADDR:LEN |
+ *                           poke ADDR BYTE [ADDR BYTE ...] |
  *                           frame FILE | quit
+ *                         (poke writes through the bus model, so `poke 1 34`
+ *                          hides the I/O area the way the CPU port does)
  *                         (watch prints CPU writes in ADDR..ADDR+LEN-1 with
  *                          the instruction count, up to 2000 hits)
  *                         (<key> is a single ASCII char or one of: return,
@@ -435,6 +445,20 @@ static int ctl_on;            /* --ctl */
 /* --- VIC-II ($D000-$D02E) + CIA2 port A ($DD00 VIC bank bits) -------------- */
 static uint8_t vic[0x30];
 static uint8_t vic_dd00;
+
+/* CPU port ($01) latch: the PLA bank select.  Bit 0 = LORAM, bit 1 = HIRAM,
+ * bit 2 = CHAREN.  Only the $D000-$DFFF effect is modelled: LORAM=HIRAM=0
+ * makes the I/O area plain RAM (CHAREN is ignored in that case - the bug
+ * that hid every VIC/CIA/REU/UCI register on real hardware); otherwise
+ * CHAREN=1 selects I/O and CHAREN=0 the character ROM (no ROM image here,
+ * so that reads RAM). */
+static uint8_t cpu_port;
+
+static inline int io_visible(void) {
+    if ((cpu_port & 3) == 0)
+        return 0; /* LORAM=HIRAM=0: all RAM, no I/O */
+    return (cpu_port & 4) != 0; /* CHAREN: 1 = I/O, 0 = char ROM */
+}
 static uint8_t charrom[4096];
 static int vic_charrom;
 
@@ -564,6 +588,10 @@ static uint8_t tod_read(uint16_t addr) {
 
 /* --- bus ------------------------------------------------------------------ */
 static inline uint8_t rd(uint16_t addr) {
+    if (addr == 0x0001)
+        return cpu_port; /* CPU port: the latch value reads back */
+    if (addr >= 0xD000 && addr <= 0xDFFF && !io_visible())
+        return mem[addr]; /* banked out: I/O area is RAM */
     if (!turbo_on && addr == 0xD031)
         return 0xFF; /* $D031 is not decoded unless a registers mode is set */
     if (addr >= 0xDF00 && addr <= 0xDF0F)
@@ -587,21 +615,26 @@ static inline uint8_t rd(uint16_t addr) {
 }
 
 static inline void wr(uint16_t addr, uint8_t v) {
-    if (!turbo_on && addr == 0xD031)
-        return; /* ignored: Turbo Control is Off/Manual */
-    if (addr >= 0xDF00 && addr <= 0xDF0F) {
-        if (reu_on)
-            reu_write((uint8_t)(addr - 0xDF00), v);
-        return;
-    }
-    if (uci_on && addr >= 0xDF1C && addr <= 0xDF1F) {
-        uci_write_reg(addr, v);
-        return;
+    if (addr == 0x0001)
+        cpu_port = v; /* CPU port latch: PLA banking */
+    int io = addr >= 0xD000 && addr <= 0xDFFF && io_visible();
+    if (io) {
+        if (!turbo_on && addr == 0xD031)
+            return; /* ignored: Turbo Control is Off/Manual */
+        if (addr >= 0xDF00 && addr <= 0xDF0F) {
+            if (reu_on)
+                reu_write((uint8_t)(addr - 0xDF00), v);
+            return;
+        }
+        if (uci_on && addr >= 0xDF1C && addr <= 0xDF1F) {
+            uci_write_reg(addr, v);
+            return;
+        }
     }
     mem[addr] = v;
-    if (addr >= 0xD000 && addr <= 0xD02E)
+    if (io && addr >= 0xD000 && addr <= 0xD02E)
         vic[addr - 0xD000] = v;
-    if (addr == 0xDD00)
+    if (io && addr == 0xDD00)
         vic_dd00 = v;
     if (watch_len && addr >= watch_addr && addr < watch_addr + watch_len &&
         watch_hits < 2000) {
@@ -1171,6 +1204,20 @@ static void ctl_exec(char *line) {
         } else {
             fprintf(stderr, "emu6502: ctl: bad watch '%s'\n", line + 6);
         }
+    } else if (!strncmp(line, "poke ", 5)) {
+        /* poke ADDR BYTE [ADDR BYTE ...] - writes through the bus model, so
+         * `poke 1 34` really hides the I/O area and `poke 1 35` restores it */
+        const char *p = line + 5;
+        unsigned a = 0, v = 0;
+        int n = 0, pairs = 0;
+        while (sscanf(p, "%x %x%n", &a, &v, &n) == 2 && a < 0x10000) {
+            wr((uint16_t)a, (uint8_t)v);
+            pairs++;
+            p += n;
+            while (*p == ' ' || *p == '\t') p++;
+        }
+        if (!pairs)
+            fprintf(stderr, "emu6502: ctl: bad poke '%s'\n", line + 5);
     } else if (!strncmp(line, "frame ", 6)) {
         /* render what the VIC-II would show right now (320x200 PPM) */
         if (vic_frame(line + 6) != 0)
@@ -1472,6 +1519,7 @@ int main(int argc, char **argv) {
     vic[0x20] = 0x0E;
     vic[0x21] = 0x06;
     vic_dd00 = 0x03;
+    cpu_port = 0x37; /* KERNAL boot state: LORAM=1, HIRAM=1, CHAREN=1 */
     uci_debug = getenv("EMU_UCI_DEBUG") != NULL;
     uci_trace_resp = getenv("EMU_TRACE_RESP") ? atoi(getenv("EMU_TRACE_RESP")) : 0;
     if (getenv("EMU_RAND_HEX")) {

@@ -46,7 +46,9 @@ Crypto primitives come from the vendored `vendor/crypto/` archives
 ## 2. Memory map (`src/c64ssh.cfg`)
 
 The PRG is one contiguous image from `$0801` to `$CFFF`. At boot the stub
-banks out the BASIC/KERNAL ROM (`$01 = $34`, I/O stays visible), writes
+banks out the BASIC/KERNAL ROM (`$01 = $35`: LORAM=1, HIRAM=0, CHAREN=1 —
+RAM at `$A000-$BFFF` and `$E000-$FFFF`, I/O still at `$D000-$DFFF`; never
+`$34`, which hides the whole I/O area), writes
 `$D031 = $8F` (64 MHz turbo, badline/sprite CPU stalls off — only effective
 when Turbo Control is a registers mode), points the IRQ/NMI vectors at an
 `RTI`, and zeroes BSS2 (`$0200`–`$03FF`) and BSS (`$E000`–`$FFF9`).

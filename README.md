@@ -195,7 +195,15 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   green/amber/white screens — equals the terminal model and decodes back to
   the readable screen text.  This is what catches bitmap-layout bugs: the VIC
   wants the bitmap row-interleaved (40 bytes per pixel row, 320 bytes per
-  character row), not character-major.  **Password auth layer** (no sshd needed): a stdlib `MockSshd` in the test
+  character row), not character-major.  `build/emu6502` also models the
+  PLA gate on the CPU port (`$01`): with LORAM=HIRAM=0 the whole
+  `$D000-$DFFF` I/O area is plain RAM, which is what an `$01 = $34` boot
+  stub gets on real hardware (VIC/CIA/REU/UCI all unreachable, the screen
+  frozen in the loader's state).  **CPU-port layer** (no server): boots the
+  client, asserts it leaves `$01 = $35`, and uses the control interface's
+  `poke` to force `$01 = $34` / back to `$35`, proving that with `$34` VIC
+  register writes no longer change the picture and CIA1 keys no longer
+  arrive, and that `$35` restores both.  **Password auth layer** (no sshd needed): a stdlib `MockSshd` in the test
   file speaks the same KEX/cipher/protocol and checks the client's
   `SSH_MSG_USERAUTH_REQUEST` (method `password`, boolean FALSE, user/password
   from the login screen), that password mode skips the public-key derivation,
@@ -293,7 +301,8 @@ tools/
   make_fonts.py        font sources -> font8x8_c64.bin (2 KB) + font4x8_c64.bin (1 KB)
   gen_cards.py         card definitions, render model, PNG previews, card binaries
   sshconfig.py         generate ssh_config.inc + authorized_keys line
-  emu6502.c            fast functional 6502 + minimal REU + mock UCI + VIC-II picture model emulator (tests);
+  emu6502.c            fast functional 6502 + minimal REU + mock UCI + VIC-II picture model
+                       + CPU-port ($01) PLA banking emulator (tests);
                        --no-reu / --no-turbo simulate a default C64U;
                        --reu-load / --reu-save preload and save REU ranges
   fonts/               pinned font sources + licences (see tools/fonts/README.md)

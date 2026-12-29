@@ -101,6 +101,17 @@ start:
     cld
     ldx #$FF
     txs
+    ; CPU port ($01) = $35: LORAM=1, HIRAM=0, CHAREN=1
+    ;   $A000-$BFFF  RAM  (with HIRAM=0 the PLA keeps BASIC banked out) - BANK
+    ;   $D000-$DFFF  I/O  (VIC, CIA, REU, UCI, $D031)                   - CHAREN=1
+    ;   $E000-$FFFF  RAM  (BSS, vectors)
+    ; Do NOT use $34 here: with LORAM=0 and HIRAM=0 CHAREN is ignored and the
+    ; whole I/O area becomes plain RAM, so every VIC/CIA/REU/UCI access below
+    ; (and in the client: keyboard, network, palette, turbo) silently hits RAM
+    ; and the screen keeps whatever state the loader left behind.  Set this
+    ; first, before the CIA accesses.
+    lda #$35
+    sta $01
     lda #$7F
     sta $DC0D
     sta $DD0D
@@ -127,9 +138,8 @@ start:
     ; 64 MHz turbo + badline/sprite CPU stalls disabled
     lda #$8F
     sta $D031
-    ; bank out BASIC and KERNAL ROMs, keep I/O visible
-    lda #$34
-    sta $01
+    ; ($01 was set to $35 at the top of the stub: I/O stays visible,
+    ; $A000-$BFFF and $E000-$FFFF are RAM)
     ; NMI/IRQ vectors -> isr_rti
     lda #<isr_rti
     sta $FFFA

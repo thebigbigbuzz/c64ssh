@@ -161,6 +161,32 @@ right in a naive memory dump but produces scrambled glyphs on a real VIC-II;
 `build/emu6502` therefore models the VIC-II picture (`frame FILE`) and the
 tests check the picture the chip would show, not just the terminal grid.
 
+### The CPU-port (`$01`) trap — real-hardware only
+
+The 6510 port at `$01` is the PLA bank select: bit 0 LORAM, bit 1 HIRAM, bit 2
+CHAREN. The I/O block at `$D000-$DFFF` (VIC, SID, CIA1/CIA2, the REU at
+`$DF00-$DF0F`, the UCI at `$DF1C-$DF1F`) is only reachable when **CHAREN = 1
+and at least one of LORAM/HIRAM is set**. With `$01 = $34` (LORAM = HIRAM = 0)
+CHAREN is *ignored* and the CPU sees plain RAM across the whole I/O area.
+That was the real-hardware failure: the emulator had no `$01` model, tests
+passed, but on the C64U every VIC register write, CIA1 key read, REU/UCI
+access and `$D031` write landed in RAM, so the screen kept the VIC state the
+loader left behind (the Ultimate menu's text mode and font showing the
+client's own screen matrix bytes — which is why the photo looked like a grid
+of `F`s with a `U` at the cursor cell rather than the menu).
+
+C64SSH's boot stub therefore writes **`$01 = $35`** (LORAM = 1, HIRAM = 0,
+CHAREN = 1) before it touches any I/O: RAM at `$A000-$BFFF` (the BANK
+segment belongs there; with HIRAM = 0 the PLA keeps BASIC banked out, so
+LORAM alone does not map BASIC in), I/O at `$D000-$DFFF`, RAM at
+`$E000-$FFFF` (BSS and the IRQ/NMI vectors). `build/emu6502` now models this
+gate (`$01` starts at `$37`, the KERNAL boot state) and `tests/test_client.py`
+has a regression layer that fails with `$34` and passes with `$35`.
+
+Sources: <https://codebase64.org/doku.php?id=base:memory_management>,
+<https://github.com/bdgscotland/c64-kb/blob/main/pitfalls/banking.md>,
+`C64 PLA Dissected` (Table A.4/A.5).
+
 What the C64U hardware *does* contribute:
 
 | Feature | Effect on C64SSH |

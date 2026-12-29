@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host tests for the C64SSH client (build/c64ssh.prg).
 
-Six layers:
+Layers (some have sub-layers; see the section comments):
 
   0. C64 Ultimate hardware prerequisites (no server needed): boots the client
      with a C64U's default settings simulated by build/emu6502 (--no-turbo:
@@ -19,6 +19,18 @@ Six layers:
      restore the saved RGB.  Each profile then starts a connection attempt
      against a closed port, which must fail cleanly to the result screen
      ("Could not open the TCP connection." / "Press any key for menu.").
+
+  1b. VIC-II picture (no server needed): the emulator renders the 320x200
+     picture the VIC-II would show (`frame FILE`) and it must equal the
+     terminal model pixel-for-pixel and decode to the readable text, for the
+     40-column colour menu and the 80-column green/amber/white profiles.
+
+  1c. CPU port ($01) PLA banking (no server needed): the client must leave
+     $01 = $35; forcing $01 = $34 through the control interface's `poke`
+     must hide the I/O area (VIC register writes dropped, CIA1 keys dead)
+     and $35 must restore it.  $34 was the real-hardware failure: the whole
+     $D000-$DFFF area is plain RAM, so the screen froze in the loader's
+     VIC state.
 
   2. Login settings screen (no server needed): walks the boot menu's new
      "5 = Login settings" screen with injected keys: DEL + typing edits the
@@ -1247,6 +1259,70 @@ def test_vic_display() -> None:
 
 
 # ---------------------------------------------------------------------------
+# layer 1c: CPU port ($01) PLA banking - real-hardware regression
+# ---------------------------------------------------------------------------
+# With LORAM=0 and HIRAM=0 ($01 = $34) CHAREN is ignored on a real C64/C64U and
+# the whole I/O area ($D000-$DFFF: VIC, CIA1/CIA2, REU, UCI, $D031) is plain
+# RAM.  The client's boot stub once wrote $34, so on the hardware every register
+# access landed in RAM and the screen kept the VIC state the Ultimate loader
+# left behind; the emulator had no $01 model and passed anyway.  This layer
+# pins both the fix and the emulator model.
+def test_cpu_port_banking() -> None:
+    """The client leaves $01 = $35, and the emulator models the PLA gate."""
+    work = Path(tempfile.mkdtemp(prefix="c64port_"))
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        dead_port = free_port()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(dead_port), "--user", "portuser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+
+        emu = EmuRun(prg, lbl)
+        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for("5 = Login settings", timeout=30)
+        port = emu.dump(0x0001, 1)[0]
+        assert port == 0x35, (
+            f"boot stub leaves $01 = ${port:02X}; it must be $35 (LORAM=1, "
+            "HIRAM=0, CHAREN=1): $34 makes $D000-$DFFF plain RAM on a real "
+            "C64/C64U, so the VIC, CIA1, REU and UCI are unreachable")
+        frame = _vic_settle(emu)
+        assert "Select display profile" in "\n".join(_vic_text(emu, frame))
+        print("  PASS boot stub leaves $01 = $35: VIC picture and keys are live")
+
+        # Hide the I/O area like an $01 = $34 stub would, and park "no key
+        # pressed" in the RAM that now shadows CIA1 ($DC01) so the client's
+        # scan loop stays idle.
+        emu.send("poke 1 34 dc01 ff")
+        time.sleep(0.2)
+        emu.tap("2")                    # 80 columns - must be lost
+        time.sleep(0.5)
+        assert emu.byte("t_cols") == 40, "a key still reached CIA1 with $01 = $34"
+        emu.send("poke d011 0b")        # text mode, display off -> RAM only
+        time.sleep(0.2)
+        frame = _vic_settle(emu)
+        assert "Select display profile" in "\n".join(_vic_text(emu, frame)), \
+            "with $01 = $34 a write to $D011 still reached the VIC"
+        print("  PASS $01 = $34 hides I/O: VIC writes dropped, CIA1 keys ignored")
+
+        # Restore I/O: the keyboard and the VIC respond again.
+        emu.send("poke 1 35")
+        time.sleep(0.2)
+        emu.tap("2")
+        emu.wait_until(lambda: emu.byte("t_cols") == 80, "80 columns after $35",
+                       timeout=30)
+        print("  PASS $01 = $35 restores I/O: keyboard selects the 80-col profile")
+    finally:
+        if emu is not None:
+            emu.close()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # layer 2b: login settings screen (no server)
 # ---------------------------------------------------------------------------
 def test_login_ui() -> None:
@@ -1725,6 +1801,12 @@ def main() -> int:
             test_vic_display()
         except AssertionError as e:
             print(f"  FAIL VIC display layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_cpu_port_banking()
+        except AssertionError as e:
+            print(f"  FAIL CPU-port layer: {e}")
             ok = False
     if ok:
         try:
