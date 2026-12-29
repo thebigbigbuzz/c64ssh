@@ -4,8 +4,9 @@
 Ultimate (C64U)**: 40-column full-colour and 80-column monochrome display
 profiles (green, amber CRT, white), an amber palette override through the C64
 Ultimate's UCI Control target, `curve25519-sha256` key exchange,
-`ecdsa-sha2-nistp256` host-key verification (trust-on-first-use) and public-key
-user authentication, `chacha20-poly1305@openssh.com` session records, and an
+`ecdsa-sha2-nistp256` host-key verification (trust-on-first-use), **public-key
+or username/password** user authentication (entered at runtime in the on-screen
+*Login settings* form), `chacha20-poly1305@openssh.com` session records, and an
 interactive pty shell over the UCI Network target.
 
 The PRG loads at `$0801` (BASIC `SYS 2061`), banks out the KERNAL/BASIC (but
@@ -21,6 +22,7 @@ assembly. `make client` builds it (51,201 bytes).
 | `src/ssh_cipher.s` | OpenSSH `chacha20-poly1305@openssh.com` record cipher glue (length key / payload key, Poly1305 tag, nonce = seq) |
 | `src/ssh_kex.s` | KEXINIT, X25519 ECDH, exchange hash `H`, mpint `K`, host-signature verification, RFC 4253 KDF A–F, NEWKEYS |
 | `src/ssh_pubkey.s` | User public-key blob, RFC 6979 ECDSA P-256 signing, `SSH_MSG_USERAUTH_REQUEST` |
+| `src/login.s` | *Login settings* screen (menu choice `5`) and password authentication: `login_init`, `login_edit` + `lg_key`/`lg_render`, `login_print_menu`, `login_build_request` (`SSH_MSG_USERAUTH_REQUEST` method `password`, RFC 4252 §8) |
 | `src/ssh_wire.s` | SSH wire encode/decode (`w_u8`, `w_u32`, `w_str`, `w_mpint_be32`, `r_u32`, `r_str`, `r_mpint32`, …) |
 | `src/ssh_strings.s` | Algorithm names, identifiers, P-256 constants |
 | `src/ssh_net.s` | UCI Network target driver: IDENTIFY, OPEN_TCP, READ_SOCKET, WRITE_SOCKET, CLOSE_SOCKET, GET_RANDOM, timeouts |
@@ -30,8 +32,8 @@ assembly. `make client` builds it (51,201 bytes).
 | `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes, scrolling, DEC graphics, UTF-8 → Latin-1 |
 | `src/render.s` | VIC-II hires bitmap renderer: 8×8 glyphs with per-cell fg/bg (40 col) or 4×8 glyphs with one theme (80 col), dirty-row incremental redraw |
 | `src/keyboard.s` | CIA1 matrix scanner, edge detection, 10 Hz auto-repeat, key map to ANSI/VT byte sequences, C= + RUN/STOP disconnect |
-| `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`) |
-| `src/client_data.s` | KEX/auth buffers (union at `$F7E8`), compact transport `keys[128]` (KDF C/D), session ID, user key, tx buffer |
+| `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`, incl. `auth_user`, `auth_priv`) |
+| `src/client_data.s` | KEX/auth buffers (union at `$F7E8`), compact transport `keys[128]` (KDF C/D), session ID, tx buffer |
 | `src/client_zp.s`, `src/chacha_zp.s`, `src/ssh_zp.s` | Zero-page allocations (`$84`–`$BA`) |
 | `src/c64ssh.cfg` | ld65 memory map |
 | `src/ssh_config.inc` | **Generated** connection settings + user private key (`tools/sshconfig.py`) |
@@ -58,8 +60,9 @@ in BSS2 (`hw_flags`/`reu_probe` live at the end of the BSS2 area).
 | ZP | `$0084`–`$00BA` | Application zero page (`ssh_zp.s`, `client_zp.s`, `chacha_zp.s`) |
 | BSS2 | `$0200`–`$03FF` | Terminal, keyboard, UCI, transport, session state (`client_buffers.s`) |
 | LOW | `$0801`–`$1FFF` | Boot stub, `client_main`/connection flow (`CLIENT_LOW`), terminal parser (`TERM_CODE`), cipher glue (`CIPHER_CODE`); always visible |
-| BITMAP | `$2000`–`$3FFF` | VIC-II hires bitmap (8 KB) |
-| HIGH | `$4000`–`$9BFF` | Crypto libraries, fonts, public-key code, one-time crypto/cache initialization |
+| BITMAP | `$2000`–`$3F3F` | VIC-II hires bitmap (8000 B = 25 rows × 8 scanlines × 40 bytes; $3F40–$3FFF is never fetched) |
+| SPARE | `$3F40`–`$3FFF` | Bitmap tail: `CLIENT_SPARE` — login settings UI (`lg_render`, `lg_draw`, `login_build_request`) |
+| HIGH | `$4000`–`$9BFF` | Crypto libraries, fonts, public-key code, one-time crypto/cache initialization; the two alignment holes in front of the `$100`-aligned `LIB_X25519_DATA` (`$4D53`–`$4DFF`) and `LIB_NISTCURVES_TABLES` (`$84A3`–`$84FF`) hold `CLIENT_HIGHB`/`CLIENT_HIGHC` (more of `login.s`) |
 | SQTAB | `$9C00`–`$9FFF` | Shared quarter-square multiply table, rebuilt at boot by `mul_tables_init` |
 | BANK | `$A000`–`$CFFF` | ChaCha20-Poly1305 library, KEX/transport/net/render/keyboard/amber/REU-cache code, RODATA, persistent data |
 | BSS | `$E000`–`$FFF9` | Terminal grid, packet buffers, crypto union |
@@ -78,7 +81,24 @@ BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
   `vs_buf` 128, `ks_buf` 128, `sig_buf` 128, `qc_buf`/`qs_buf` 32,
   `k_secret` 32, `k_mpint` 40, `h_buf` 32, lengths.
 - Persistent KEX/auth data (`APP`): `session_id` 32, `keys` 128 (KDF C/D,
-  64 B each), `pubkey_blob` 128, `auth_user` 64, `auth_priv` 32, `tx_buf` 320.
+  64 B each), `pubkey_blob` 128, `tx_buf` 320.
+- Authentication identity in `BSS2` (`client_buffers.s`, edited in `login.s`):
+  `auth_user` 64 (NUL-terminated user name, initialised from `SSH_USER` by
+  `login_init`), `auth_priv` 32 (copied from `ssh_key_d`), plus the login state
+  `lg_method` (0 = public key, 1 = password), `lg_field` (0 user, 1 Auth,
+  2 password), `lg_flags`, `lg_lens[3]` (user/password length), `lg_pass` 33
+  (password, NUL-terminated). BSS2 is zeroed at boot, so the defaults are
+  public key and an empty password.
+
+Memory is extremely tight (the load image is the full `$0801`–`$CFFF`). The
+login module is packed into the linker's unused bytes: the SPARE tail of the
+bitmap area, the two HIGH alignment holes (ld65 places segments of an area in
+cfg-list order, so a segment placed in front of an `align = $100` segment
+fills the padding; if the crypto libraries grow, the link fails with an
+alignment overflow instead of overlapping), the 9-byte tail of LOW, the 4-byte
+tail of HIGH, and 78 bytes of `CODE`/`RODATA` in BANK. The login strings were
+paid for by shortening the existing `r_messages` texts and aliasing the
+duplicate `str_ecdsa_sha2`/`str_nistp256` strings.
 
 The SSH transport uses `keys` (C, client→server) and `keys+64` (D,
 server→client) for the 64-byte ChaCha20-Poly1305 keys. The production client
@@ -89,16 +109,37 @@ This compaction reclaims 256 B of the tightly packed `BANK` area.
 ## 3. Connection flow
 
 1. **Boot**: `render_init` (VIC hires bitmap, display off), `pal_init` (probe
-   UCI Control palette support and save colour 7), `kbd_init`, menu.
+   UCI Control palette support and save colour 7), `kbd_init`, `login_init`
+   (copy `SSH_USER` to the editable `auth_user`, default method public key),
+   menu.
 2. **Menu** (`Select display profile`): `1` = 40×25 full colour, `2` = 80×25
-   green, `3` = 80×25 amber, `4` = 80×25 white. Selecting a profile applies /
-   releases the amber palette, sets the renderer profile and starts the
-   connection immediately.
+   green, `3` = 80×25 amber, `4` = 80×25 white, `5` = **Login settings**
+   (the block under the profiles shows the current `User:` and `Auth:`), plus
+   the turbo hint when applicable. Selecting a profile applies / releases the
+   amber palette, sets the renderer profile and starts the connection
+   immediately.
+
+   **Login settings screen (`5`)**: a three-field form — `User:`, `Auth:`
+   (`public key` / `password`), `Password:` (masked as stars, or `(none)`).
+   The active field is shown in reverse video (`ESC [ 7 m`). Keys: `UP`/`DOWN`
+   (or `Shift`+cursor) select a field, printable keys append to the User or
+   Password field, `SPACE` toggles the Auth method when the Auth field is
+   active (and types a space in the text fields), `DEL` erases the last
+   character, `RETURN` saves and returns to the menu, `RUN/STOP` (or
+   C=+RUN/STOP) also returns to the menu. Edits are live — there is no revert
+   buffer. The password is held in RAM only: it is never written to the PRG,
+   `ssh_config.inc`, or the screen, and it is not persisted across power
+   cycles. Printable characters reachable on the C64 keyboard are the ones the
+   client's key map produces (letters, digits and the usual punctuation; the
+   C64 cannot type `"`, `{` or `}`).
 3. **`run_connection`** (result code returned to `show_result`):
    `check_prereqs` — UCI IDENTIFY (`$C9`, else result 1) and the REU bank-2
    probe at bank-2 offset `$7FFC` (else result 12; see
    [C64U-HARDWARE.md](C64U-HARDWARE.md)) → P-256 cache validation, with
-   `ec_precompute_256` only on a miss → user public-key derivation → open TCP socket → **version exchange**
+   `ec_precompute_256` only on a miss → (public-key mode only) user public-key
+   derivation; password mode skips it, saving the ~12 s P-256 key derivation;
+   the private key copy from `ssh_config.inc` is only used by public-key auth →
+   open TCP socket → **version exchange**
    (`SSH-2.0-C64U_SSH_0.2`) → **`kex_phase`**: send KEXINIT
    (`curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com`;
    host key `ecdsa-sha2-nistp256`; cipher `chacha20-poly1305@openssh.com`;
@@ -118,9 +159,15 @@ This compaction reclaims 256 B of the tightly packed `BANK` area.
    precompute without trusting stale, partial, garbage, or corrupted REU RAM.
    Emulator tests prove cold/warm reload behavior; persistence through real
    C64U resets and full power cycles remains a hardware-validation item.
-4. **`auth_phase`**: `ssh-userauth` service request, then public-key
-   `SSH_MSG_USERAUTH_REQUEST` signed with RFC 6979 ECDSA P-256 (low-S), using
-   the key in `ssh_config.inc`; waits for `SSH_MSG_USERAUTH_SUCCESS`.
+4. **`auth_phase`**: `ssh-userauth` service request, then — depending on
+   `lg_method` — either the public-key `SSH_MSG_USERAUTH_REQUEST` signed with
+   RFC 6979 ECDSA P-256 (low-S) using the key in `ssh_config.inc`, or the
+   password form (RFC 4252 §8): `"ssh-userauth"`-service request body =
+   `string "ssh-connection"`, `string "password"`, `boolean FALSE`,
+   `string password` (built by `login_build_request` from `auth_user` and
+   `lg_pass`). Waits for `SSH_MSG_USERAUTH_SUCCESS`; `USERAUTH_FAILURE` (and a
+   `PASSWD_CHANGEREQ`/code 60 answer in password mode) returns result code 6
+   (`Authentication failed.`). `USERAUTH_BANNER` is ignored.
 5. **`channel_phase`**: `CHANNEL_OPEN` session, `pty-req` (xterm, columns =
    current profile width, 25 rows, 320×200 px), `shell`; any
    `CHANNEL_WINDOW_ADJUST` / `CHANNEL_DATA` that arrives between the replies is
@@ -213,7 +260,10 @@ python3 tools/sshconfig.py --host my.server --port 22 --user alice --new-key
   secret; do not commit or publish it. `build/c64ssh.prg` embeds it.
 
 Add the generated `authorized_keys` line to `~/.ssh/authorized_keys` on the
-server. There is no password or keyboard-interactive authentication.
+server. Password authentication needs no `ssh_config.inc` change at all: the
+user name defaults to `SSH_USER` and can be edited in the login settings
+screen, and the password is typed there at runtime (RAM only).
+Keyboard-interactive is not implemented.
 
 ## 7. Running on a Commodore 64 Ultimate
 
@@ -239,9 +289,11 @@ default** on the C64U:
    works, the client just cannot switch off badline stalls.
 4. Configure the server with `tools/sshconfig.py` and rebuild (`make client`).
 5. Copy `build/c64ssh.prg` to USB/SD, run it from the Ultimate file browser
-   (BASIC `SYS 2061`), choose a display profile, accept the host-key
-   fingerprint at the TOFU prompt (`Y`), and type commands. C= + RUN/STOP
-   disconnects; any key returns to the menu.
+   (BASIC `SYS 2061`). For password login press `5` (Login settings), set the
+   user name, `SPACE` toggles Auth to `password`, type the password, `RETURN`.
+   Then choose a display profile, accept the host-key fingerprint at the TOFU
+   prompt (`Y`), and type commands. C= + RUN/STOP disconnects; any key returns
+   to the menu.
 6. Amber (`3`) requires firmware with the UCI Control palette commands
    (`GET_PALETTE`/`SET_PALETTE_COLOR`); otherwise it uses stock yellow.
 
@@ -261,7 +313,13 @@ be compared out of band (e.g. `ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub`)
   `ecdsa-sha2-nistp256` only. Cipher: `chacha20-poly1305@openssh.com` only.
   KEX: `curve25519-sha256` (and its `@libssh.org` alias).
 - Interactive shell only: no exec, no sftp/scp, no port forwarding, no agent,
-  no password auth. No insert/delete-line (IL/DL) or scrollback buffer.
+  no keyboard-interactive auth. No insert/delete-line (IL/DL) or scrollback
+  buffer.
+- Password authentication (`password` method only): the password lives in RAM
+  (BSS2) for the session, is shown only as `*`, and is lost on power-off; it
+  is not written to the PRG or `ssh_config.inc`. Because the C64 keyboard has
+  no `"`, `{`, `}` keys, passwords containing those characters cannot be typed
+  on the C64 (use public-key auth or a different password).
 - Remote window and max packet are advisory: outbound data is chunked to 32
   bytes per `CHANNEL_DATA` and bounded by the remote window.
 - 80-column text is monochrome by construction (4×8 glyphs share each 8-pixel
@@ -283,6 +341,21 @@ make client     # just build/c64ssh.prg
   `$DF00`–`$DF0A` read `$FF` and ignore writes), checks the turbo hint on the
   boot menu and that choosing a profile shows the REU-disabled setup message
   (result code 12) and returns to the menu without attempting KEX.
+  **Login settings layer** (no server): the boot menu's `5 = Login settings`
+  block, then the form itself: DEL and typed characters edit the user name,
+  SPACE on the Auth field toggles public key → password, a typed password is
+  shown only as stars (`*******`), cursor up/down moves between fields, RETURN
+  saves to the menu (`User: ...`, `Auth: password`), and DEL in the Password
+  field + RUN/STOP keeps the edits.
+  **Password auth layer** (`tests/test_client.py`'s stdlib `MockSshd`, no sshd
+  needed): the mock server performs curve25519-sha256 KEX with strict-KEX, an
+  ECDSA P-256 host key, chacha20-poly1305 records and the password method;
+  the test sets user `alice` / password `s3cret!` in the login screen, checks
+  that the client skips its public-key derivation (`pubkey_blob_len == 0`),
+  that the server receives exactly one `USERAUTH_REQUEST` with method
+  `password`, user `alice`, boolean FALSE and password `s3cret!`, that typed
+  channel data is echoed back, and that a rejected password ends on the
+  `Authentication failed.` result screen.
   **Profiles layer** (no server): boots the client
   with the mock UCI device, taps `3`, `1`, `2`, `4` and checks `t_cols` and the
   mock Control-target palette (colour 7 → `FF B0 00` on amber, restored on
@@ -322,8 +395,11 @@ device, used only for tests:
   `watch ADDR:LEN`, `quit`. Keys are `return`, `space`, `del`, `lshift`,
   `rshift`, `ctrl`, `c=`, `runstop`, `home`, or a single ASCII character.
   `type` schedules each key press/release in emulated time (hold 200,000
-  instructions, below the client's 400,000-instruction repeat delay); `tap`
-  presses immediately and schedules the release (`hold` default 400,000).
+  instructions, below the client's 400,000-instruction repeat delay); for a
+  shifted character LSHIFT is pressed one poll interval (`0x4000`
+  instructions) before the key, so the client's column-by-column matrix scan
+  cannot read the key before the shift bit; `tap` presses immediately and
+  schedules the release (`hold` default 400,000).
 - `--reu-load ADDR:FILE` — preload file bytes at a 24-bit REU address;
   `--reu-save ADDR:LEN:FILE` — save a bounded REU range at halt (repeatable).
   These options model a warm reset/reload for the cache tests.

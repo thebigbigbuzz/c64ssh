@@ -67,6 +67,32 @@ state, private scalar copies, HMAC key block, and message staging; both
 `ssh_pubkey_prepare` and `ssh_pubkey_sign` also clear the library's `cm_k`
 copy of the scalar. `auth_priv` itself belongs to the caller.
 
+### Password authentication (`src/login.s`, RFC 4252 §8)
+
+Selected at runtime in the boot menu's *Login settings* screen (`5`), which
+writes `lg_method` (0 = public key, 1 = password) and edits `auth_user` /
+`lg_pass` in BSS2. No extra cryptography is involved; the password is sent
+inside the encrypted transport:
+
+| Field | Wire encoding |
+|---|---|
+| message | `byte 50` (`SSH_MSG_USERAUTH_REQUEST`) |
+| user name | `string auth_user` (NUL-terminated, edited in the login screen) |
+| service | `string "ssh-connection"` |
+| method | `string "password"` |
+| change | `boolean FALSE` (no password-change request) |
+| password | `string lg_pass` (NUL-terminated, RAM only) |
+
+`login_build_request` writes this into `tx_buf`/`tx_len` exactly as
+`ssh_pubkey_build_request` does for public-key auth; `auth_phase` then sends it
+and waits for `SSH_MSG_USERAUTH_SUCCESS`. `SSH_MSG_USERAUTH_FAILURE` (51), and
+message 60 in password mode (`SSH_MSG_USERAUTH_PASSWD_CHANGEREQ`, which C64SSH
+cannot answer), return result code 6 (`Authentication failed.`).
+`SSH_MSG_USERAUTH_BANNER` (53) is ignored. In password mode the client skips
+`ssh_pubkey_prepare` (the ~12 s `d·G` derivation) and never uses `auth_priv`.
+The mock server in `tests/test_client.py` (`MockSshd`) verifies the exact
+bytes on the wire; see the *Password auth layer* in [CLIENT.md](CLIENT.md).
+
 ## Verification
 
 `make test` builds `build/crypto_test.prg` and runs it under

@@ -5,7 +5,8 @@
 ; or rebuilt P-256 comb) -> user public key -> random ephemeral key/cookie
 ; -> net_open -> version exchange -> KEX (curve25519-sha256, ECDSA host
 ; key, chacha20-poly1305@openssh.com) + TOFU fingerprint prompt -> NEWKEYS
-; -> service/publickey auth -> session channel + pty-req + shell ->
+; -> service + auth (public key per ssh_config.inc, or the password typed
+; in the login settings screen, menu 5) -> session channel + pty-req + shell ->
 ; interactive loop (terminal + keyboard + channel window accounting).
 ;
 ; Return codes (run_connection): 0 clean disconnect, 1 no UCI, 2 open
@@ -46,6 +47,8 @@
 .import ssh_kex_ecdh_init, ssh_kex_ecdh_reply, ssh_kex_build_newkeys
 .import ssh_kex_derive_transport_keys
 .import ssh_pubkey_prepare, ssh_pubkey_build_request
+.import login_init, login_edit, login_print_menu, login_build_request
+.import lg_method
 .import str_ver_client
 .import w_u8, w_len32, w_str, w_cstr, w_mem, r_u8, r_u32, r_str
 .import mem_copy
@@ -53,7 +56,7 @@
 .importzp inptr, inlen, tx_len
 .importzp cz_a, cz_b, cz_c, cz_d, cz_e, cz_p0, cz_p1, cz_p2, cz_cur
 
-.export ssh_host_str, ssh_key_d, s_menu
+.export ssh_host_str, ssh_user_str, ssh_key_d, s_menu, s_menu_choice
 
 SSH_MSG_CHANNEL_OPEN           = 90
 SSH_MSG_CHANNEL_OPEN_CONFIRM   = 91
@@ -193,6 +196,7 @@ client_main:
     jsr render_init
     jsr hw_init
     jsr kbd_init
+    jsr login_init
     lda #0
     sta lib_ready
 
@@ -207,13 +211,18 @@ menu_loop:
     bcc @key
     cmp #'1'
     bcc @key
-    cmp #'4'+1
+    cmp #'5'+1
     bcs @key
+    cmp #'5'
+    beq @login
     sec
     sbc #'1'
     jsr select_profile
     jsr run_connection
     jsr show_result
+    jmp menu_loop
+@login:
+    jsr login_edit
     jmp menu_loop
 
 ; select_profile: A = 0..3 (0 = 40 colour, 1 = 80 green, 2 = 80 amber,
@@ -279,25 +288,18 @@ run_connection:
 @uci_ok:
     ; Build the deterministic comb table only when no valid REU cache exists.
     jsr crypto_init
-    ; copy configured user name and private key
-    ldx #0
-@cu:
-    lda ssh_user_str,x
-    beq @cud
-    sta auth_user,x
-    inx
-    cpx #63
-    bcc @cu
-@cud:
-    lda #0
-    sta auth_user,x
+    ; private key for public-key authentication (the user name lives in
+    ; auth_user and is edited in the login settings screen)
     ldx #31
 @ck:
     lda ssh_key_d,x
     sta auth_priv,x
     dex
     bpl @ck
-    ; derive user public key blob
+    ; public-key mode derives C64SSH's public key (~12 s); password mode
+    ; skips the derivation and the key is never used
+    lda lg_method
+    bne @prep_ok
     PUTS s_key
     jsr render_dirty
     jsr ssh_pubkey_prepare
@@ -936,8 +938,14 @@ auth_phase:
     beq @svc_ok
     jmp @svc_wait
 @svc_ok:
+    lda lg_method
+    bne @pw_req
     jsr ssh_pubkey_build_request
     bcs @key_err
+    jmp @auth_send
+@pw_req:
+    jsr login_build_request
+@auth_send:
     jsr send_tx
     bcs @net_err
 @auth_wait:
@@ -948,13 +956,16 @@ auth_phase:
     beq @ok
     cmp #SSH_MSG_USERAUTH_FAILURE
     beq @auth_fail
-    jmp @auth_wait
-@ok:
-    clc
-    rts
+    cmp #SSH_MSG_USERAUTH_PK_OK   ; 60 = PASSWD_CHANGEREQ in password mode
+    bne @auth_wait
+    lda lg_method
+    beq @auth_wait
 @auth_fail:
     lda #6
     sec
+    rts
+@ok:
+    clc
     rts
 @key_err:
     lda #11
@@ -1488,26 +1499,29 @@ s_menu:
     .byte "  C64SSH 0.2 - C64 Ultimate SSH client", $0D, $0A, $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
     .byte "   1 = 40x25 full colour", $0D, $0A
-    .byte "   2 = 80x25 monochrome green", $0D, $0A
-    .byte "   3 = 80x25 monochrome amber", $0D, $0A
-    .byte "   4 = 80x25 monochrome white", $0D, $0A, $0D, $0A
-    .byte "  Choice: ", 0
+    .byte "   2 = 80x25 mono green", $0D, $0A
+    .byte "   3 = 80x25 mono amber", $0D, $0A
+    .byte "   4 = 80x25 mono white", $0D, $0A
+    .byte 0
+; login_print_menu (login.s) prints the "5 = Login settings" block here.
+s_menu_choice:
+    .byte $0D, $0A, "  Choice: ", 0
 s_hdr:
     .byte $0D, $0A, "C64SSH 0.2", $0D, $0A, "Server: ", 0
 s_connecting:
     .byte $0D, $0A, "Connecting...", $0D, $0A, 0
 s_crypto:
-    .byte "Preparing P-256 tables (~32 s; cached in REU)...", $0D, $0A, 0
+    .byte "Preparing P-256 tables (~32 s)...", $0D, $0A, 0
 s_cached:
     .byte "Using cached P-256 table.", $0D, $0A, 0
 s_key:
-    .byte "Computing user public key...", $0D, $0A, 0
+    .byte "Computing public key...", $0D, $0A, 0
 s_open:
     .byte "Opening TCP socket...", $0D, $0A, 0
 s_kex:
     .byte "Key exchange...", $0D, $0A, 0
 s_auth:
-    .byte "Authenticating (publickey)...", $0D, $0A, 0
+    .byte "Authenticating...", $0D, $0A, 0
 s_chan:
     .byte "Opening session channel...", $0D, $0A, 0
 s_tofu1:
@@ -1537,29 +1551,29 @@ r_messages:
 s_r0:  .byte "Disconnected.", $0D, $0A, 0
 s_r1:
     .byte "UCI (Command Interface) not found.", $0D, $0A, $0D, $0A
-    .byte "In the C64U menu F2 settings enable", $0D, $0A
-    .byte "Command Interface, connect Ethernet", $0D, $0A
-    .byte "or Wi-Fi, then run C64SSH again.", $0D, $0A, 0
+    .byte "F2: enable Command Interface,", $0D, $0A
+    .byte "Ethernet/Wi-Fi, rerun C64SSH.", $0D, $0A, 0
 s_r2:  .byte "Could not open the TCP connection.", $0D, $0A
-       .byte "Check SSH_HOST / SSH_PORT in ssh_config.inc.", $0D, $0A, 0
-s_r3:  .byte "Connection closed during the handshake.", $0D, $0A, 0
-s_r4:  .byte "Key exchange or host key check failed.", $0D, $0A
-       .byte "Server needs curve25519-sha256, ecdsa-sha2-nistp256,", $0D, $0A
+       .byte "Check ssh_config.inc and network.", $0D, $0A, 0
+s_r3:  .byte "Connection closed in handshake.", $0D, $0A, 0
+s_r4:  .byte "KEX or host key check failed.", $0D, $0A
+       .byte "Needs curve25519-sha256, ecdsa-sha2-nistp256,", $0D, $0A
        .byte "chacha20-poly1305@openssh.com.", $0D, $0A, 0
-s_r5:  .byte "Host key not trusted. Connection aborted.", $0D, $0A, 0
-s_r6:  .byte "Public-key authentication failed.", $0D, $0A
-       .byte "Is C64SSH's key in authorized_keys?", $0D, $0A, 0
-s_r7:  .byte "Could not open the session channel.", $0D, $0A, 0
-s_r8:  .byte "Packet authentication failed (MAC error).", $0D, $0A, 0
+s_r5:  .byte "Host key not trusted. Aborted.", $0D, $0A, 0
+s_r6:  .byte "Authentication failed.", $0D, $0A
+       .byte "Password mode: check user/password.", $0D, $0A
+       .byte "Key mode: authorized_keys entry.", $0D, $0A, 0
+s_r7:  .byte "Could not open the channel.", $0D, $0A, 0
+s_r8:  .byte "Packet MAC check failed.", $0D, $0A, 0
 s_r9:  .byte "Protocol error or connection lost.", $0D, $0A, 0
-s_r10: .byte "Server sent DISCONNECT or requested rekey.", $0D, $0A, 0
-s_r11: .byte "Invalid user key in ssh_config.inc.", $0D, $0A, 0
+s_r10: .byte "Server DISCONNECT or rekey.", $0D, $0A, 0
+s_r11: .byte "Invalid user key in config.", $0D, $0A, 0
 s_r12:
     .byte "REU (RAM Expansion Unit) is disabled.", $0D, $0A, $0D, $0A
-    .byte "C64SSH needs it for P-256 tables.", $0D, $0A
+    .byte "Needed for P-256 crypto.", $0D, $0A
     .byte "F2 > Memory & ROMs > RAM Expansion", $0D, $0A
-    .byte "Unit > Enabled (256 KB+); exit the", $0D, $0A
-    .byte "menu and press Y to save.", $0D, $0A, 0
+    .byte "Unit > Enabled (256 KB+);", $0D, $0A
+    .byte "save with Y.", $0D, $0A, 0
 
 b64tab:
     .byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

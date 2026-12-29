@@ -56,6 +56,20 @@
 > code 12 with the exact menu steps when disabled); `build/emu6502 --no-reu`
 > and `--no-turbo` simulate a default C64U for the tests.
 >
+> **Username/password auth + Login settings UI (2026-12-29):** new
+> `src/login.s` adds RFC 4252 §8 `password` authentication (`lg_method` selects
+> public key or password at runtime) and an on-screen *Login settings* form on
+> boot-menu key `5` (User, Auth method, masked Password; reverse-video active
+> field, UP/DOWN/SHIFT+cursor to move, SPACE toggles the method, DEL erases,
+> RETURN saves, RUN/STOP returns with edits kept). The password is held in RAM
+> only (BSS2 `lg_pass`), never written to the PRG/config or shown in clear, and
+> password mode skips the ~12 s public-key derivation. `auth_user`/`auth_priv`
+> moved to BSS2 and the login module is packed into the bitmap tail (`SPARE`),
+> two HIGH alignment holes and the BANK tails so the 51,201-byte load image is
+> unchanged. `tests/test_client.py` adds a login-UI layer and a password-auth
+> layer against a new stdlib `MockSshd` (accepted + rejected password);
+> `make clean && make test` passes.
+>
 > Real C64 Ultimate hardware validation of the display, UCI timing/fences, UCI
 > palette commands, UCI DOS, REU DMA, and `GET_RANDOM` remains pending (no C64
 > Ultimate was available in this session).

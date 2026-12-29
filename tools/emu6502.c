@@ -986,9 +986,20 @@ static void ctl_do_type(const char *text) {
             fprintf(stderr, "emu6502: ctl: no key for char 0x%02X\n", c);
             continue;
         }
-        if (sh) /* LSHIFT held across the key */
-            kbd_schedule(1, 7, t, t + CTL_TYPE_HOLD);
-        kbd_schedule((unsigned)col, (unsigned)bit, t, t + CTL_TYPE_HOLD);
+        if (sh) {
+            /* LSHIFT is pressed one poll interval (0x4000 instructions)
+             * before the key and released after it: the client scans the
+             * keyboard matrix one column at a time, so if both bits appeared
+             * in the same poll a scan could read column 1 (LSHIFT) before the
+             * press and column 7 (the key) after it, typing the unshifted
+             * character.  With the shift already down a full poll earlier,
+             * every scan that sees the key also sees the shift. */
+            kbd_schedule(1, 7, t, t + CTL_TYPE_HOLD + 0x4001);
+            kbd_schedule((unsigned)col, (unsigned)bit, t + 0x4001,
+                         t + CTL_TYPE_HOLD + 0x4001);
+        } else {
+            kbd_schedule((unsigned)col, (unsigned)bit, t, t + CTL_TYPE_HOLD);
+        }
         t += 2 * CTL_TYPE_HOLD;
     }
 }

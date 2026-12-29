@@ -36,9 +36,9 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
 - **C64SSH client (SSH-2):** **complete** — `make client` builds
   `build/c64ssh.prg` (51,201 bytes, load `$0801`, BASIC `SYS 2061`).
   - Sources: `src/c64ssh.s`, `ssh_transport.s`, `ssh_cipher.s`, `ssh_kex.s`,
-    `ssh_pubkey.s`, `ssh_wire.s`, `ssh_strings.s`, `ssh_net.s`, `amber.s`,
-    `terminal.s`, `render.s`, `keyboard.s`, `client_*.s`; documentation:
-    [docs/CLIENT.md](docs/CLIENT.md)
+    `ssh_pubkey.s`, `login.s`, `ssh_wire.s`, `ssh_strings.s`, `ssh_net.s`,
+    `amber.s`, `terminal.s`, `render.s`, `keyboard.s`, `client_*.s`;
+    documentation: [docs/CLIENT.md](docs/CLIENT.md)
   - Startup: the deterministic P-256 comb table is cached in REU bank 2 with
     format/library-version metadata and a SHA-256 integrity check. A valid
     table survives a warm PRG reload and skips the ~32 s rebuild; zeroed,
@@ -47,14 +47,18 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
     CRT / white), amber palette override via UCI Control (`FF B0 00`,
     restored on leaving amber), `curve25519-sha256` KEX, TOFU host-key
     fingerprint prompt with `ecdsa-sha2-nistp256` verification, RFC 6979
-    `ecdsa-sha2-nistp256` public-key userauth, `chacha20-poly1305@openssh.com`
-    record cipher, pty + shell session, VT100/ANSI terminal, C64 keyboard map,
-    C= + RUN/STOP disconnect.
+    `ecdsa-sha2-nistp256` public-key userauth **or username/password userauth**
+    (menu `5` opens the on-screen *Login settings* form: user name, Auth
+    method `public key`/`password`, and a masked password),
+    `chacha20-poly1305@openssh.com` record cipher, pty + shell session,
+    VT100/ANSI terminal, C64 keyboard map, C= + RUN/STOP disconnect.
   - Verified end-to-end in `build/emu6502` against a real OpenSSH `sshd`
     (`tests/test_client.py`): menu, 80-column amber profile, KEX, TOFU, auth,
     shell echo, disconnect, menu return, `Accepted publickey` in the sshd log;
-    plus the four-profile + amber palette restore layer and cold/warm/stale/
-    garbage/corrupted REU cache tests.
+    plus the four-profile + amber palette restore layer, the login-settings UI
+    layer, password authentication against a stdlib mock SSH-2 server
+    (accepted and rejected passwords), and cold/warm/stale/garbage/corrupted
+    REU cache tests.
   - C64U hardware prerequisites are checked at runtime ([src/hwcheck.s](src/hwcheck.s)):
     the boot menu hints when `$D031` is not writable (Turbo Control not
     `C64U Turbo Registers`), and a connection attempt probes REU bank 2 and
@@ -110,7 +114,10 @@ make client
 ```
 
 Add the printed `authorized_keys` line to `~/.ssh/authorized_keys` on the server
-(public-key auth only; no password auth). The include embeds the private key:
+(for public-key auth). Password auth needs no config change: at the boot menu
+press `5` (Login settings) to edit the user name, toggle Auth to `password`
+with `SPACE`, type the password (shown as `*`, kept in RAM only, never written
+to the PRG or config) and press `RETURN`. The include embeds the private key:
 keep it and the built PRG secret. On the C64 Ultimate (all three settings are
 off by default; see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)):
 
@@ -122,9 +129,10 @@ off by default; see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)):
    the client's `$D031 = $8F` write takes effect (64 MHz, no badline stalls).
 4. Connect Ethernet or Wi-Fi. Exit the menu and press `Y` to save.
 
-Run `build/c64ssh.prg` from the file browser, pick a profile with `1`–`4`,
-accept the TOFU fingerprint with `Y`, and use the shell; `C=` + `RUN/STOP`
-disconnects and any key returns to the menu. The client checks these settings
+Run `build/c64ssh.prg` from the file browser, optionally configure login with
+`5` (Login settings), pick a profile with `1`–`4`, accept the TOFU fingerprint
+with `Y`, and use the shell; `C=` + `RUN/STOP` disconnects and any key returns
+to the menu. The client checks these settings
 itself: a missing turbo mode adds a hint to the boot menu, and a disabled REU
 stops the connection with the exact menu steps instead of failing inside KEX.
 See [docs/CLIENT.md](docs/CLIENT.md) for the architecture, memory map, keyboard
@@ -176,7 +184,16 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   **Profiles layer** (no server): boots to the menu, walks the four display profiles and
   checks the resulting `t_cols` and the mock Control-target palette (colour 7
   → `FF B0 00` on profile 3, restored when leaving amber), plus the failed-
-  connection result screen. **REU cache layer** (no server): a cold zeroed
+  connection result screen. **Login settings layer** (no server): menu `5`
+  opens the form; DEL + typing edit the user name, SPACE toggles Auth to
+  `password`, the typed password shows only as `*******`, cursor up/down moves
+  between fields, RETURN saves to the menu, RUN/STOP keeps the edits.
+  **Password auth layer** (no sshd needed): a stdlib `MockSshd` in the test
+  file speaks the same KEX/cipher/protocol and checks the client's
+  `SSH_MSG_USERAUTH_REQUEST` (method `password`, boolean FALSE, user/password
+  from the login screen), that password mode skips the public-key derivation,
+  that channel data is echoed, and that a rejected password shows
+  `Authentication failed.`. **REU cache layer** (no server): a cold zeroed
   bank builds and saves the real 16 KB table; a warm preload must skip
   `ec_precompute_256` and still derive the exact configured public key. Stale
   library metadata, deterministic garbage, and a table flip behind a valid
@@ -280,7 +297,8 @@ tests/
   test_emu6502.py      Klaus Dormann 6502 functional test against emu6502
   test_crypto.py       emu6502 + pure-Python crypto/KEX/public-key oracle
   test_cipher.py       emu6502 + OpenSSH ChaCha20-Poly1305 record-cipher oracle
-  test_client.py       hardware/profiles/REU cache + end-to-end vs real sshd
+  test_client.py       hardware/profiles/login UI/password auth (mock server)/
+                       REU cache + end-to-end vs real sshd
   kd6502/              Klaus Dormann 6502 functional test fixture (GPL-3.0)
 
 docs/

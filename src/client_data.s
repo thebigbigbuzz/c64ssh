@@ -82,8 +82,8 @@ session_id:      .res 32
 keys:            .res 128
 pubkey_blob:     .res 128
 pubkey_blob_len: .res 2
-auth_user:       .res 64
-auth_priv:       .res 32
+; auth_user (64) and auth_priv (32) live in BSS2 (client_buffers.s): they are
+; per-boot state, and moving them out of APP freed 96 bytes in the full BANK.
 kex_flags:       .res 1
 kex_err:         .res 1
 tx_buf:          .res 320
@@ -164,7 +164,7 @@ req_len        = union_base + 1600
 .export vs_buf, vs_len, ks_buf, ks_len, sig_buf, sig_len
 .export qc_buf, qs_buf, k_secret, h_buf, session_id, kex_cookie, keys
 .export verify_struct, kex_flags, kex_err, x25_priv_copy
-.export auth_user, auth_priv, auth_hash, pubkey_blob, pubkey_blob_len
+.export auth_hash, pubkey_blob, pubkey_blob_len
 .export sig_r, sig_s, sig_blob, sig_blob_len
 .export kdf_dst, kdf_len, rfc_v, rfc_k, rfc_t, rfc_x, rfc_h1, rfc_kout
 .export sign_buf, sign_len

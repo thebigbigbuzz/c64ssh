@@ -14,7 +14,9 @@
 #                     tests/test_emu6502.py  (Klaus Dormann 6502 functional test)
 #                     tests/test_crypto.py   (emu6502, pure-Python oracle)
 #                     tests/test_cipher.py   (emu6502, pure-Python oracle)
-#                     tests/test_client.py   (unit + end-to-end vs local sshd)
+#                     tests/test_client.py   (hardware, profiles, login UI,
+#                                             password auth vs mock server, REU
+#                                             cache, end-to-end vs local sshd)
 #   make clean      remove build artifacts (generated files are rebuilt)
 #
 # Requires cc65 (ca65, ld65) on PATH.  tests/test_crypto.py,
@@ -95,7 +97,7 @@ CLIENT_OBJS := $(BUILD)/c64ssh.o $(BUILD)/ssh_transport.o \
                $(BUILD)/ssh_cipher.o \
                $(BUILD)/ssh_kex.o \
                $(BUILD)/ssh_pubkey.o $(BUILD)/ssh_wire.o $(BUILD)/ssh_strings.o \
-               $(BUILD)/ssh_zp.o
+               $(BUILD)/login.o $(BUILD)/ssh_zp.o
 CLIENT_LIBS := $(CRYPTO_DIR)/nistcurves-p256-comb-onchip.a \
                $(CRYPTO_DIR)/x25519.a $(CRYPTO_DIR)/sha2-sha256.a \
                $(CHACHA_LIB)

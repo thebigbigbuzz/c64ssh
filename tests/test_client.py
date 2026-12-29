@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host tests for the C64SSH client (build/c64ssh.prg).
 
-Four layers:
+Six layers:
 
   0. C64 Ultimate hardware prerequisites (no server needed): boots the client
      with a C64U's default settings simulated by build/emu6502 (--no-turbo:
@@ -20,12 +20,29 @@ Four layers:
      against a closed port, which must fail cleanly to the result screen
      ("Could not open the TCP connection." / "Press any key for menu.").
 
-  2. P-256 REU cache (no server needed): builds the real Lim-Lee table on a
+  2. Login settings screen (no server needed): walks the boot menu's new
+     "5 = Login settings" screen with injected keys: DEL + typing edits the
+     user name, SPACE on the Auth field toggles public key / password, the
+     password is typed and shown masked (stars only), cursor up/down moves
+     between fields, RETURN saves to the menu, and RUN/STOP leaves the screen
+     with the edits kept.
+
+  3. Password authentication (mock SSH server, no sshd needed): a tiny
+     stdlib SSH-2 server (MockSshd, built on the pure-Python X25519/P-256 and
+     chacha20-poly1305 oracles in tests/test_crypto.py and tests/test_cipher.py)
+     accepts the KEX, checks the SSH_MSG_USERAUTH_REQUEST carries method
+     "password", user "alice", the RFC 4252 boolean FALSE and the password
+     "s3cret!", confirms the client skipped its public-key derivation
+     (pubkey_blob_len == 0), and echoes channel data in the session.  A server
+     that rejects the password must leave the client on the "Authentication
+     failed." result screen.
+
+  4. P-256 REU cache (no server needed): builds the real Lim-Lee table on a
      cold boot, saves/reloads REU bank 2, verifies a warm boot skips the
      precompute and still derives the configured public key, and requires
      stale, garbage, and corrupted cache contents to be rebuilt safely.
 
-  3. End-to-end (real OpenSSH sshd): starts sshd on 127.0.0.1 with an ECDSA
+  5. End-to-end (real OpenSSH sshd): starts sshd on 127.0.0.1 with an ECDSA
      host key, curve25519-sha256, ecdsa-sha2-nistp256, chacha20-poly1305 and a
      fresh user key; tests/test_client.py builds a client PRG with a
      temporary ssh_config.inc (never touching src/ssh_config.inc), runs the
@@ -40,7 +57,7 @@ end-to-end part (skipped with a notice when no sshd is found).
 
 Usage:
   python3 tests/test_client.py            # all layers (if sshd exists)
-  python3 tests/test_client.py --no-e2e   # hardware, profiles, and REU cache
+  python3 tests/test_client.py --no-e2e   # all but the real-sshd layer
 """
 
 from __future__ import annotations
@@ -52,13 +69,19 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "tests"))
+import test_cipher as tcipher     # pure-Python chacha20-poly1305 oracle
+import test_crypto as tcrypto     # pure-Python X25519 / P-256 oracle
+
 BUILD = ROOT / "build"
 EMU = BUILD / "emu6502"
 PRG = BUILD / "c64ssh.prg"
@@ -451,12 +474,258 @@ class LocalSshd:
 
 
 # ---------------------------------------------------------------------------
+# minimal SSH-2 server for password-auth tests (stdlib only)
+# ---------------------------------------------------------------------------
+class MockSshd:
+    """A tiny SSH-2 server that speaks exactly what the client needs.
+
+    KEX curve25519-sha256 with kex-strict-s-v00@openssh.com (so both sides
+    reset their sequence numbers at NEWKEYS), an ecdsa-sha2-nistp256 host
+    key, chacha20-poly1305@openssh.com, the ssh-userauth service (password
+    method) and one session channel with pty-req/shell.  The server side is
+    implemented with the pure-Python oracles in tests/test_crypto.py and
+    tests/test_cipher.py, so it is independent of the 6502 code under test.
+    """
+
+    V_S = b"SSH-2.0-MockSSH_0.1"
+    X25519_SECRET = bytes(range(0x40, 0x60))
+
+    def __init__(self, user: str = "alice", password: str = "s3cret!",
+                 accept: bool = True) -> None:
+        self.port = free_port()
+        self.user = user.encode()
+        self.password = password.encode()
+        self.accept = accept
+        self.auth_requests: list[dict] = []
+        self.shell_rx = b""
+        self.echo = b"C64SSH_PW_OK"
+        self.error: BaseException | None = None
+        self.done = threading.Event()
+        self._stop = False
+        self._sock: socket.socket | None = None
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop = True
+        try:
+            if self._sock is not None:
+                self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=5)
+
+    def _run(self) -> None:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", self.port))
+        srv.listen(1)
+        srv.settimeout(300)
+        self._sock = srv
+        try:
+            conn, _ = srv.accept()
+            conn.settimeout(300)
+            try:
+                self._session(conn)
+            finally:
+                conn.close()
+        except BaseException as e:      # surfaced by the test via self.error
+            if not self._stop:
+                self.error = e
+        finally:
+            srv.close()
+            self.done.set()
+
+    def _session(self, conn: socket.socket) -> None:
+        buf = bytearray()
+
+        def rd(n: int) -> bytes:
+            while len(buf) < n:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    raise EOFError("client closed the connection")
+                buf.extend(chunk)
+            out = bytes(buf[:n])
+            del buf[:n]
+            return out
+
+        def send_plain(payload: bytes) -> None:
+            padlen = 4
+            while (4 + 1 + len(payload) + padlen) % 8 != 0:
+                padlen += 1
+            plen = 1 + len(payload) + padlen
+            conn.sendall(plen.to_bytes(4, "big") + bytes([padlen])
+                         + payload + bytes(padlen))
+
+        def recv_plain() -> bytes:
+            plen = int.from_bytes(rd(4), "big")
+            body = rd(plen)
+            return body[1:plen - body[0]]
+
+        # --- version exchange -------------------------------------------
+        line = b""
+        while not line.endswith(b"\n"):
+            line += rd(1)
+        v_c = line.rstrip(b"\r\n")
+        conn.sendall(self.V_S + b"\r\n")
+
+        # --- KEXINIT (plaintext, seq 0) ----------------------------------
+        i_s = (bytes([20]) + bytes(range(16))
+               + tcrypto.ssh_str(
+                   b"curve25519-sha256,curve25519-sha256@libssh.org,"
+                   b"kex-strict-s-v00@openssh.com")
+               + tcrypto.ssh_str(b"ecdsa-sha2-nistp256")
+               + tcrypto.ssh_str(b"chacha20-poly1305@openssh.com")
+               + tcrypto.ssh_str(b"chacha20-poly1305@openssh.com")
+               + tcrypto.ssh_str(b"hmac-sha2-256")
+               + tcrypto.ssh_str(b"hmac-sha2-256")
+               + tcrypto.ssh_str(b"none")
+               + tcrypto.ssh_str(b"none")
+               + tcrypto.ssh_str(b"")
+               + tcrypto.ssh_str(b"")
+               + b"\x00" + b"\x00" * 4)
+        send_plain(i_s)
+        i_c = recv_plain()                       # client KEXINIT, seq 0
+        assert i_c[0] == 20, f"expected KEXINIT, got {i_c[0]}"
+
+        # --- KEX_ECDH_INIT (seq 1) ---------------------------------------
+        ecdh = recv_plain()
+        assert ecdh[0] == 30, f"expected KEX_ECDH_INIT, got {ecdh[0]}"
+        q_c, _ = tcrypto.parse_ssh_str(ecdh, 1)
+        q_s = tcrypto.x25519_base(self.X25519_SECRET)
+        k_raw = tcrypto.x25519(self.X25519_SECRET, q_c)
+        host_d, qx, qy = tcrypto.ecdsa_key(tcrypto.RFC6979_D)
+        k_s = (tcrypto.ssh_str(tcrypto.HOSTKEY)
+               + tcrypto.ssh_str(b"nistp256")
+               + tcrypto.ssh_str(b"\x04" + qx + qy))
+        k_mpint = tcrypto.mpint(int.from_bytes(k_raw, "big"))
+        h = hashlib.sha256(
+            tcrypto.ssh_str(v_c) + tcrypto.ssh_str(self.V_S)
+            + tcrypto.ssh_str(i_c) + tcrypto.ssh_str(i_s)
+            + tcrypto.ssh_str(k_s) + tcrypto.ssh_str(q_c)
+            + tcrypto.ssh_str(q_s) + k_mpint).digest()
+        r, s = tcrypto.rfc6979_r_s(host_d, hashlib.sha256(h).digest())
+        sig_blob = tcrypto.encode_r_s(r, tcrypto.low_s(s))
+
+        # --- KEX_ECDH_REPLY (seq 1) + NEWKEYS (seq 2) ---------------------
+        send_plain(bytes([31]) + tcrypto.ssh_str(k_s)
+                   + tcrypto.ssh_str(q_s) + tcrypto.ssh_str(sig_blob))
+        send_plain(bytes([21]))
+        nk = recv_plain()                        # client NEWKEYS, seq 2
+        assert nk[0] == 21, f"expected NEWKEYS, got {nk[0]}"
+
+        # --- transport keys: C = client->server, D = server->client -------
+        def kdf(letter: bytes) -> bytes:
+            k1 = hashlib.sha256(k_mpint + h + letter + h).digest()
+            k2 = hashlib.sha256(k_mpint + h + k1).digest()
+            return k1 + k2
+
+        key_c2s = kdf(b"C")
+        key_s2c = kdf(b"D")
+        seq_in = 0
+        seq_out = 0
+
+        def recv_enc() -> bytes:
+            nonlocal seq_in
+            enc_len = rd(4)
+            plain_len = tcipher.chacha20_xor(key_c2s[32:], 0,
+                                             tcipher.ssh_nonce(seq_in), enc_len)
+            plen = int.from_bytes(plain_len, "big")
+            rest = rd(plen + 16)
+            plain = tcipher.openssh_decrypt(key_c2s, seq_in, enc_len + rest)
+            if plain is None:
+                raise ValueError("bad MAC on a client packet")
+            seq_in = (seq_in + 1) & 0xFFFFFFFF
+            padlen = plain[4]
+            return plain[5:4 + plen - padlen]
+
+        def send_enc(payload: bytes) -> None:
+            nonlocal seq_out
+            padlen = 4
+            while (1 + len(payload) + padlen) % 8 != 0:
+                padlen += 1
+            plen = 1 + len(payload) + padlen
+            pkt = (plen.to_bytes(4, "big") + bytes([padlen]) + payload
+                   + bytes(padlen))
+            conn.sendall(tcipher.openssh_encrypt(key_s2c, seq_out, pkt))
+            seq_out = (seq_out + 1) & 0xFFFFFFFF
+
+        def u32(v: int) -> bytes:
+            return struct.pack(">I", v)
+
+        # --- service request --------------------------------------------
+        svc = recv_enc()
+        assert svc[0] == 5, f"expected SERVICE_REQUEST, got {svc[0]}"
+        name, _ = tcrypto.parse_ssh_str(svc, 1)
+        assert name == b"ssh-userauth", name
+        send_enc(bytes([6]) + tcrypto.ssh_str(b"ssh-userauth"))
+
+        # --- userauth -----------------------------------------------------
+        req = recv_enc()
+        assert req[0] == 50, f"expected USERAUTH_REQUEST, got {req[0]}"
+        user, off = tcrypto.parse_ssh_str(req, 1)
+        service, off = tcrypto.parse_ssh_str(req, off)
+        method, off = tcrypto.parse_ssh_str(req, off)
+        entry: dict = {"user": user, "service": service, "method": method}
+        ok = False
+        if method == b"password":
+            change = req[off]
+            password, off = tcrypto.parse_ssh_str(req, off + 1)
+            assert off == len(req), "trailing bytes in USERAUTH_REQUEST"
+            entry.update(change=change, password=password)
+            ok = (change == 0 and user == self.user
+                  and password == self.password and self.accept)
+        self.auth_requests.append(entry)
+        if not ok:
+            # name-list of methods + boolean partial success
+            send_enc(bytes([51]) + tcrypto.ssh_str(b"publickey,password") + b"\x00")
+            return
+        send_enc(bytes([52]))                    # USERAUTH_SUCCESS
+
+        # --- session channel ---------------------------------------------
+        pkt = recv_enc()
+        assert pkt[0] == 90, f"expected CHANNEL_OPEN, got {pkt[0]}"
+        ctype, off = tcrypto.parse_ssh_str(pkt, 1)
+        assert ctype == b"session", ctype
+        client_chan = int.from_bytes(pkt[off:off + 4], "big")
+        send_enc(bytes([91]) + u32(client_chan) + u32(0)
+                 + u32(65536) + u32(32768))     # window, max packet
+
+        while True:
+            pkt = recv_enc()
+            if pkt[0] != 98:                     # CHANNEL_REQUEST
+                continue
+            rtype, off = tcrypto.parse_ssh_str(pkt, 5)
+            want_reply = pkt[off]
+            if want_reply:
+                send_enc(bytes([99]) + u32(client_chan))  # CHANNEL_SUCCESS
+            if rtype == b"shell":
+                break
+
+        send_enc(bytes([94]) + u32(client_chan) + tcrypto.ssh_str(b"mock$ "))
+        try:
+            while True:
+                pkt = recv_enc()
+                if pkt[0] == 94:                 # CHANNEL_DATA -> echo
+                    data, off = tcrypto.parse_ssh_str(pkt, 5)
+                    self.shell_rx += data
+                    send_enc(bytes([94]) + u32(client_chan)
+                             + tcrypto.ssh_str(b"\r\n" + self.echo + b"\r\nmock$ "))
+                elif pkt[0] == 1:                # DISCONNECT
+                    return
+        except EOFError:
+            # C= + RUN/STOP makes the client close the socket without a
+            # DISCONNECT message; that is a clean end of the session.
+            pass
+
+
+# ---------------------------------------------------------------------------
 # build a client with an alternate ssh_config.inc
 # ---------------------------------------------------------------------------
 CLIENT_OBJS = ["c64ssh", "ssh_transport", "terminal", "render", "keyboard",
                "client_data", "client_buffers", "client_zp", "chacha_zp",
                "ssh_net", "hwcheck", "reu_cache", "amber", "ssh_cipher", "ssh_kex",
-               "ssh_pubkey", "ssh_wire", "ssh_strings", "ssh_zp"]
+               "ssh_pubkey", "ssh_wire", "ssh_strings", "login", "ssh_zp"]
 CLIENT_LIBS = ["nistcurves-p256-comb-onchip.a", "x25519.a", "sha2-sha256.a",
                "chacha20poly1305-compact.a"]
 
@@ -620,7 +889,304 @@ def test_profiles() -> None:
 
 
 # ---------------------------------------------------------------------------
-# layer 2: P-256 Lim-Lee comb-table persistence in REU bank 2
+# login settings screen helpers (layers 2b / 2c)
+# ---------------------------------------------------------------------------
+def _ui_wait(emu: EmuRun, pred, what: str, timeout: float = 10.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if pred():
+            return
+        time.sleep(0.005)
+    raise AssertionError(f"login UI: timed out waiting for {what}\n{emu.screen_text()}")
+
+
+def _ui_tap(emu: EmuRun, key: str, pred, what: str) -> None:
+    """Tap one key (explicit hold, so it never auto-repeats) and wait for
+    the expected state change."""
+    emu.send(f"tap {key} {TAP_HOLD}")
+    _ui_wait(emu, pred, what)
+
+
+def _ui_type_char(emu: EmuRun, ch: str, pred, what: str) -> None:
+    """Type one character; a key press that landed while the client was
+    repainting is retried until the expected length appears."""
+    for _ in range(8):
+        emu.send("type " + ch)
+        deadline = time.time() + 1.0
+        while time.time() < deadline:
+            if pred():
+                return
+            time.sleep(0.005)
+    raise AssertionError(f"login UI: timed out typing {what}\n{emu.screen_text()}")
+
+
+def _ui_open_login(emu: EmuRun) -> None:
+    emu.tap("5")
+    emu.wait_for("Password:", timeout=20)
+    _ui_wait(emu, lambda: emu.byte("lg_field") == 0, "login settings screen")
+
+
+def _ui_set_login(emu: EmuRun, user: str, password: str) -> None:
+    """On the login settings screen: set user, password method and
+    password, then RETURN back to the boot menu."""
+    lens = lambda: emu.dump(emu.labels["lg_lens"], 3)
+    while lens()[0] > 0:
+        n = lens()[0]
+        _ui_tap(emu, "del", lambda n=n: lens()[0] == n - 1, "DEL in User")
+    for i, ch in enumerate(user):
+        _ui_type_char(emu, ch, lambda i=i: lens()[0] == i + 1, f"user char {ch!r}")
+    _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Auth")
+    if emu.byte("lg_method") == 0:
+        _ui_tap(emu, "space", lambda: emu.byte("lg_method") == 1,
+                "SPACE toggles to password")
+    _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 2, "down to Password")
+    for i, ch in enumerate(password):
+        _ui_type_char(emu, ch, lambda i=i: lens()[2] == i + 1,
+                      f"password char #{i + 1}")
+    assert emu.dump(emu.labels["lg_pass"], len(password) + 1) == \
+        password.encode() + b"\x00"
+    emu.tap("return")
+    emu.wait_for("Select display profile", timeout=20)
+
+
+def _password_row_mask(emu: EmuRun) -> str | None:
+    """Return the Password row's value (stars or '(none)') on screen."""
+    for row in emu.screen_text().splitlines():
+        row = row.strip()
+        if row.startswith("Password:"):
+            return row[len("Password:"):].strip()
+    return None
+
+
+# ---------------------------------------------------------------------------
+# layer 2b: login settings screen (no server)
+# ---------------------------------------------------------------------------
+def test_login_ui() -> None:
+    """The boot menu's Login settings screen: edit the user name with DEL and
+    typed characters, select the Auth field, toggle public key -> password
+    with SPACE, type a masked password, save with RETURN, and leave with
+    RUN/STOP keeping the edits."""
+    work = Path(tempfile.mkdtemp(prefix="c64login_"))
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        dead_port = free_port()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(dead_port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+
+        emu = EmuRun(prg, lbl)
+        emu.wait_for("Select display profile", timeout=60)
+        txt = emu.wait_for("5 = Login settings", timeout=30)
+        flat = flatten(emu.screen_text())
+        assert "User: cfguser" in flat, txt
+        assert "Auth: public key" in flat, txt
+        print("  PASS boot menu: 5 = Login settings, User: cfguser, Auth: public key")
+
+        _ui_open_login(emu)
+        _ui_wait(emu, lambda: "Password: (none)" in flatten(emu.screen_text()),
+                 "empty password field")
+        flat = flatten(emu.screen_text())
+        assert "Login settings" in flat and "User: cfguser" in flat, emu.screen_text()
+        assert "Auth: public key" in flat, emu.screen_text()
+        assert "RUN/STOP back" in flat, emu.screen_text()
+        print("  PASS login settings screen: User / Auth / Password + key help")
+
+        lens = lambda: emu.dump(emu.labels["lg_lens"], 3)
+        # --- edit the user name: DEL, DEL, 'x' ---------------------------
+        _ui_tap(emu, "del", lambda: lens()[0] == 6, "DEL #1")
+        _ui_tap(emu, "del", lambda: lens()[0] == 5, "DEL #2")
+        assert emu.dump(emu.labels["auth_user"], 8) == b"cfgus\x00\x00\x00"
+        _ui_type_char(emu, "x", lambda: lens()[0] == 6, "'x'")
+        assert emu.dump(emu.labels["auth_user"], 8) == b"cfgusx\x00\x00"
+        _ui_wait(emu, lambda: "User:     cfgusx" in emu.screen_text(),
+                 "User row shows cfgusx")
+        print("  PASS user name edited with DEL + typed character")
+
+        # --- Auth field: SPACE toggles public key -> password ------------
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Auth")
+        _ui_tap(emu, "space", lambda: emu.byte("lg_method") == 1, "SPACE toggle")
+        _ui_wait(emu, lambda: "Auth:     password" in emu.screen_text(),
+                 "Auth row shows password")
+        print("  PASS Auth field: SPACE toggles public key -> password")
+
+        # --- Password field: typed password is masked ---------------------
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 2, "down to Password")
+        for i, ch in enumerate("s3cret!"):
+            _ui_type_char(emu, ch, lambda i=i: lens()[2] == i + 1,
+                          f"password char #{i + 1}")
+        assert emu.dump(emu.labels["lg_pass"], 8) == b"s3cret!\x00"
+        _ui_wait(emu, lambda: _password_row_mask(emu) == "*******", "7-star mask")
+        assert "s3cret" not in emu.screen_text(), "password shown in clear text"
+        print("  PASS password field shows 7 stars, never the password")
+
+        # --- cursor up (SHIFT + cursor key) returns to the Auth field -----
+        emu.down("lshift")
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "shift+cursor = up")
+        emu.up("lshift")
+        time.sleep(0.05)
+        print("  PASS cursor up selects the previous field")
+
+        # --- RETURN saves and returns to the menu -------------------------
+        emu.tap("return")
+        emu.wait_for("Select display profile", timeout=20)
+        time.sleep(0.1)
+        flat = flatten(emu.screen_text())
+        assert "User: cfgusx" in flat, emu.screen_text()
+        assert "Auth: password" in flat, emu.screen_text()
+        assert "s3cret" not in emu.screen_text(), "password shown on the menu"
+        print("  PASS RETURN saves: menu shows User: cfgusx, Auth: password")
+
+        # --- DEL in Password + RUN/STOP keeps the edits -------------------
+        _ui_open_login(emu)
+        _ui_wait(emu, lambda: _password_row_mask(emu) == "*******", "saved 7 stars")
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Auth")
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 2, "down to Password")
+        _ui_tap(emu, "del", lambda: lens()[2] == 6, "DEL in Password")
+        _ui_wait(emu, lambda: _password_row_mask(emu) == "******", "6-star mask")
+        emu.tap("runstop")                  # lone ESC: back to the menu
+        emu.wait_for("Select display profile", timeout=20)
+        time.sleep(0.1)
+        assert emu.byte("lg_method") == 1, "RUN/STOP must keep the auth method"
+        assert emu.dump(emu.labels["lg_pass"], 8) == b"s3cret\x00\x00"
+        flat = flatten(emu.screen_text())
+        assert "User: cfgusx" in flat and "Auth: password" in flat, emu.screen_text()
+        print("  PASS DEL in Password + RUN/STOP keeps the edits")
+
+        emu.quit()
+        emu = None
+        print("  PASS login settings UI")
+    finally:
+        if emu is not None:
+            emu.close()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# layer 2c: password authentication against the mock SSH server
+# ---------------------------------------------------------------------------
+def test_password_auth() -> None:
+    """End-to-end username/password login (MockSshd, no sshd required):
+
+    * the login screen sets user alice / method password / password s3cret!;
+    * the client must NOT derive its public key (pubkey_blob_len stays 0),
+      must send SSH_MSG_USERAUTH_REQUEST with method "password", the
+      RFC 4252 boolean FALSE and the password, and then open the session
+      channel, where channel data is echoed by the server;
+    * a rejected password must end on the "Authentication failed." result
+      screen (result code 6).
+    """
+    work = Path(tempfile.mkdtemp(prefix="c64pw_"))
+    mock = MockSshd(user="alice", password="s3cret!")
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+
+        emu = EmuRun(prg, lbl)
+        emu.wait_for("Select display profile", timeout=60)
+        _ui_open_login(emu)
+        _ui_set_login(emu, "alice", "s3cret!")
+        time.sleep(0.1)
+        flat = flatten(emu.screen_text())
+        assert "User: alice" in flat and "Auth: password" in flat, emu.screen_text()
+
+        t0 = time.time()
+        emu.tap("1")                       # 40-col profile connects at once
+        emu.wait_for("Trust this host key?", timeout=240)
+        assert emu.dump(emu.labels["pubkey_blob_len"], 2) == b"\x00\x00", \
+            "password mode must not derive C64SSH's public key"
+        print(f"  PASS KEX + TOFU prompt without public-key derivation ({time.time() - t0:.1f}s)")
+
+        emu.tap("y")
+        emu.wait_for("mock$", timeout=240)
+        print(f"  PASS password login, session shell prompt ({time.time() - t0:.1f}s)")
+
+        assert len(mock.auth_requests) == 1, mock.auth_requests
+        req = mock.auth_requests[0]
+        assert req["user"] == b"alice", req
+        assert req["service"] == b"ssh-connection", req
+        assert req["method"] == b"password", req
+        assert req["change"] == 0, req
+        assert req["password"] == b"s3cret!", req
+        print("  PASS server received USERAUTH_REQUEST user=alice method=password")
+
+        emu.type_checked("hi\n")
+        emu.wait_for("C64SSH_PW_OK", timeout=120)
+        assert b"hi\r" in mock.shell_rx, mock.shell_rx
+        print("  PASS channel data sent through the password-authenticated session")
+
+        emu.disconnect_combo()
+        emu.wait_for("Disconnected", timeout=60)
+        assert "Press any key for menu" in flatten(emu.screen_text())
+        emu.tap("x")
+        emu.wait_for("Select display profile", timeout=60)
+        time.sleep(0.1)
+        assert "User: alice" in flatten(emu.screen_text()), emu.screen_text()
+        emu.quit()
+        emu = None
+        mock.stop()
+        assert mock.error is None, f"mock server error: {mock.error!r}"
+        print("  PASS password-authenticated end-to-end session")
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+    # --- rejected password: result code 6 --------------------------------
+    work = Path(tempfile.mkdtemp(prefix="c64pwbad_"))
+    mock = MockSshd(user="alice", password="s3cret!", accept=False)
+    emu = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+
+        emu = EmuRun(prg, lbl)
+        emu.wait_for("Select display profile", timeout=60)
+        _ui_open_login(emu)
+        _ui_set_login(emu, "alice", "s3cret!")
+        emu.tap("1")
+        emu.wait_for("Trust this host key?", timeout=240)
+        emu.tap("y")
+        emu.wait_for("Authentication failed.", timeout=240)
+        emu.wait_for("Press any key for menu", timeout=60)
+        flat = flatten(emu.screen_text())
+        assert "Password mode: check user/password." in flat, emu.screen_text()
+        assert emu.byte("err_code") == 0   # result code is shown, not latched
+        assert mock.auth_requests and mock.auth_requests[0]["method"] == b"password"
+        emu.tap("x")
+        emu.wait_for("Select display profile", timeout=60)
+        emu.quit()
+        emu = None
+        mock.stop()
+        assert mock.error is None, f"mock server error: {mock.error!r}"
+        print("  PASS rejected password -> 'Authentication failed.' result screen")
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# layer 3: P-256 Lim-Lee comb-table persistence in REU bank 2
 # ---------------------------------------------------------------------------
 REU_BANK2 = 0x020000
 REU_BANK2_SIZE = 0x10000
@@ -840,6 +1406,18 @@ def main() -> int:
             test_profiles()
         except AssertionError as e:
             print(f"  FAIL profile layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_login_ui()
+        except AssertionError as e:
+            print(f"  FAIL login UI layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_password_auth()
+        except AssertionError as e:
+            print(f"  FAIL password auth layer: {e}")
             ok = False
     if ok:
         try:

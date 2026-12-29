@@ -155,3 +155,8 @@ rng_dst:        .res 2
 rng_len:        .res 2
 rng_ctr:        .res 1
 rng_seed:       .res 32
+
+; --- authentication identity (login.s; live-edited in the login screen) ------
+.export auth_user, auth_priv
+auth_user:      .res 64       ; user name (NUL-terminated, edited at runtime)
+auth_priv:      .res 32       ; user private key (copied from ssh_key_d)

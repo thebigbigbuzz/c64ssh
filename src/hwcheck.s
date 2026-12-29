@@ -35,7 +35,8 @@
 
 .import pal_init
 .import t_pp, t_puts
-.import s_menu
+.import s_menu, s_menu_choice
+.import login_print_menu
 
 .export hw_init, print_menu, check_prereqs, hw_flags, reu_wait
 
@@ -174,6 +175,12 @@ print_menu:
     lda #<s_menu
     sta t_pp
     lda #>s_menu
+    sta t_pp+1
+    jsr t_puts
+    jsr login_print_menu
+    lda #<s_menu_choice
+    sta t_pp
+    lda #>s_menu_choice
     sta t_pp+1
     jsr t_puts
     lda hw_flags

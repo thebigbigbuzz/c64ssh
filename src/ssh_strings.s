@@ -9,7 +9,7 @@
 .export str_hostkey_ecdsa, str_nistp256, str_ecdsa_sha2
 .export str_cipher_chacha, str_mac_hmac256, str_none
 .export str_strict_kex_c, str_strict_kex_s, str_ext_info_c
-.export str_publickey, str_ssh_connection
+.export str_publickey, str_password, str_ssh_connection
 .export str_kex_algs, str_hostkey_algs, str_ciphers, str_macs, str_comp
 .export str_n256, str_p256, str_n256_half
 
@@ -18,8 +18,10 @@ str_ver_client:          .byte "SSH-2.0-C64U_SSH_0.2", 0
 str_kex_curve25519:      .byte "curve25519-sha256", 0
 str_kex_curve25519_libssh: .byte "curve25519-sha256@libssh.org", 0
 str_hostkey_ecdsa:       .byte "ecdsa-sha2-nistp256", 0
-str_nistp256:            .byte "nistp256", 0
-str_ecdsa_sha2:          .byte "ecdsa-sha2-nistp256", 0
+; "nistp256" is the tail of the host-key name (and NUL-terminated there);
+; aliasing the duplicates saves 29 bytes of RODATA.
+str_nistp256 = str_hostkey_ecdsa + 11
+str_ecdsa_sha2 = str_hostkey_ecdsa
 str_cipher_chacha:       .byte "chacha20-poly1305@openssh.com", 0
 str_mac_hmac256:         .byte "hmac-sha2-256", 0
 str_none:                .byte "none", 0
@@ -27,6 +29,7 @@ str_strict_kex_c:        .byte "kex-strict-c-v00@openssh.com", 0
 str_strict_kex_s:        .byte "kex-strict-s-v00@openssh.com", 0
 str_ext_info_c:          .byte "ext-info-c", 0
 str_publickey:           .byte "publickey", 0
+str_password:            .byte "password", 0
 str_ssh_connection:      .byte "ssh-connection", 0
 
 str_kex_algs:   .byte "curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com", 0
