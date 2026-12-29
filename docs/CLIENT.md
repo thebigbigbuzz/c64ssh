@@ -25,12 +25,13 @@ assembly. `make client` builds it (51,201 bytes).
 | `src/ssh_strings.s` | Algorithm names, identifiers, P-256 constants |
 | `src/ssh_net.s` | UCI Network target driver: IDENTIFY, OPEN_TCP, READ_SOCKET, WRITE_SOCKET, CLOSE_SOCKET, GET_RANDOM, timeouts |
 | `src/hwcheck.s` | C64U prerequisites: `$D031` turbo-register readback (boot-menu hint) and REU bank-2 STASH/FETCH probe (`check_prereqs`, result code 12) |
+| `src/reu_cache.s` | Versioned P-256 comb-table cache in REU bank 2; full-table SHA-256 validation and header store (`comb_cache_valid`, `comb_cache_store`) |
 | `src/amber.s` | UCI Control target palette: `GET_PALETTE`, `SET_PALETTE_COLOR` (colour 7 → `FF B0 00`), restore / `RESET_PALETTE` |
 | `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes, scrolling, DEC graphics, UTF-8 → Latin-1 |
 | `src/render.s` | VIC-II hires bitmap renderer: 8×8 glyphs with per-cell fg/bg (40 col) or 4×8 glyphs with one theme (80 col), dirty-row incremental redraw |
 | `src/keyboard.s` | CIA1 matrix scanner, edge detection, 10 Hz auto-repeat, key map to ANSI/VT byte sequences, C= + RUN/STOP disconnect |
 | `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`) |
-| `src/client_data.s` | KEX/auth buffers (union at `$F7E8`), `keys[384]`, session ID, user key, tx buffer |
+| `src/client_data.s` | KEX/auth buffers (union at `$F7E8`), compact transport `keys[128]` (KDF C/D), session ID, user key, tx buffer |
 | `src/client_zp.s`, `src/chacha_zp.s`, `src/ssh_zp.s` | Zero-page allocations (`$84`–`$BA`) |
 | `src/c64ssh.cfg` | ld65 memory map |
 | `src/ssh_config.inc` | **Generated** connection settings + user private key (`tools/sshconfig.py`) |
@@ -58,9 +59,9 @@ in BSS2 (`hw_flags`/`reu_probe` live at the end of the BSS2 area).
 | BSS2 | `$0200`–`$03FF` | Terminal, keyboard, UCI, transport, session state (`client_buffers.s`) |
 | LOW | `$0801`–`$1FFF` | Boot stub, `client_main`/connection flow (`CLIENT_LOW`), terminal parser (`TERM_CODE`), cipher glue (`CIPHER_CODE`); always visible |
 | BITMAP | `$2000`–`$3FFF` | VIC-II hires bitmap (8 KB) |
-| HIGH | `$4000`–`$9BFF` | Crypto libraries, fonts, public-key code |
+| HIGH | `$4000`–`$9BFF` | Crypto libraries, fonts, public-key code, one-time crypto/cache initialization |
 | SQTAB | `$9C00`–`$9FFF` | Shared quarter-square multiply table, rebuilt at boot by `mul_tables_init` |
-| BANK | `$A000`–`$CFFF` | ChaCha20-Poly1305 library, KEX/transport/net/render/keyboard/amber code, RODATA, persistent data |
+| BANK | `$A000`–`$CFFF` | ChaCha20-Poly1305 library, KEX/transport/net/render/keyboard/amber/REU-cache code, RODATA, persistent data |
 | BSS | `$E000`–`$FFF9` | Terminal grid, packet buffers, crypto union |
 | Vectors | `$FFFA`–`$FFFF` | IRQ/NMI/RESET re-pointed at `isr_rti` |
 
@@ -70,15 +71,20 @@ BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
   bit 1 bold, bit 2 underline), `term_color = term_attr + 1000` — 1000 B of
   `(fg<<4)|bg` for the 40-column profile, aliased over the second half of
   `term_attr` because the 80-column profile has no per-cell colour.
-- `rx_pkt` 1216 B, `tx_pkt` 384 B, `resp_buf` 520 B.
+- `rx_pkt` 1216 B, `tx_pkt` 384 B, `resp_buf` 520 B. Before networking,
+  cache validation reuses 256 B of `rx_pkt` as a REU FETCH staging page and
+  48 B of `resp_buf` for the cache header; no additional BSS is required.
 - `BSS_UNION` (`$F7E8`): KEX/auth scratch — `is_buf` 1024, `ic_buf` 384,
   `vs_buf` 128, `ks_buf` 128, `sig_buf` 128, `qc_buf`/`qs_buf` 32,
   `k_secret` 32, `k_mpint` 40, `h_buf` 32, lengths.
-- Persistent KEX/auth data (`APP`): `session_id` 32, `keys` 384 (KDF A–F, 64 B
-  each), `pubkey_blob` 128, `auth_user` 64, `auth_priv` 32, `tx_buf` 320.
+- Persistent KEX/auth data (`APP`): `session_id` 32, `keys` 128 (KDF C/D,
+  64 B each), `pubkey_blob` 128, `auth_user` 64, `auth_priv` 32, `tx_buf` 320.
 
-The SSH transport uses `keys+128` (C, client→server) and `keys+192` (D,
-server→client) for the 64-byte ChaCha20-Poly1305 keys.
+The SSH transport uses `keys` (C, client→server) and `keys+64` (D,
+server→client) for the 64-byte ChaCha20-Poly1305 keys. The production client
+derives only those two required keys; the standalone crypto harness retains
+the full 384-byte A–F array and verifies every byte against the Python oracle.
+This compaction reclaims 256 B of the tightly packed `BANK` area.
 
 ## 3. Connection flow
 
@@ -90,9 +96,9 @@ server→client) for the 64-byte ChaCha20-Poly1305 keys.
    connection immediately.
 3. **`run_connection`** (result code returned to `show_result`):
    `check_prereqs` — UCI IDENTIFY (`$C9`, else result 1) and the REU bank-2
-   probe (else result 12; see [C64U-HARDWARE.md](C64U-HARDWARE.md)) → one-time
-   P-256 table init (`ec_precompute_256`) and
-   user public-key derivation → open TCP socket → **version exchange**
+   probe at bank-2 offset `$7FFC` (else result 12; see
+   [C64U-HARDWARE.md](C64U-HARDWARE.md)) → P-256 cache validation, with
+   `ec_precompute_256` only on a miss → user public-key derivation → open TCP socket → **version exchange**
    (`SSH-2.0-C64U_SSH_0.1`) → **`kex_phase`**: send KEXINIT
    (`curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com`;
    host key `ecdsa-sha2-nistp256`; cipher `chacha20-poly1305@openssh.com`;
@@ -101,8 +107,17 @@ server→client) for the 64-byte ChaCha20-Poly1305 keys.
    `KEX_ECDH_REPLY` (host key blob, server public value, signature), build
    `H = SHA256(V_C ‖ V_S ‖ I_C ‖ I_S ‖ K_S ‖ Q_C ‖ Q_S ‖ mpint(K))`, verify the
    P-256 host signature over `SHA256(H)`, **TOFU prompt** showing
-   `SHA256:` fingerprint (base64 of `SHA256(K_S)`), send NEWKEYS, derive KDF
-   A–F (strict KEX resets sequence numbers at NEWKEYS).
+   `SHA256:` fingerprint (base64 of `SHA256(K_S)`), send NEWKEYS, derive the
+   production transport KDF C/D (strict KEX resets sequence numbers at NEWKEYS).
+   The REU cache occupies `$020000`–`$023FFF` (16 KB table),
+   `$024000`–`$02402F` (48-byte header), and `$027FFC`–`$027FFF` (probe
+   scratch). The header contains the `C64P256` identity, cache format,
+   c64-nist-curves major/minor/patch/ABI versions, table size, and SHA-256 of
+   every table byte. A hit displays `Using cached P-256 table.`; any mismatch
+   rebuilds and saves a fresh header. Thus a warm PRG reload can skip the ~32 s
+   precompute without trusting stale, partial, garbage, or corrupted REU RAM.
+   Emulator tests prove cold/warm reload behavior; persistence through real
+   C64U resets and full power cycles remains a hardware-validation item.
 4. **`auth_phase`**: `ssh-userauth` service request, then public-key
    `SSH_MSG_USERAUTH_REQUEST` signed with RFC 6979 ECDSA P-256 (low-S), using
    the key in `ssh_config.inc`; waits for `SSH_MSG_USERAUTH_SUCCESS`.
@@ -210,14 +225,16 @@ default** on the C64U:
    the network (Ethernet or Wi-Fi).
 2. **RAM Expansion Unit** = Enabled, **REU Size** 256 KB or more (*Memory &
    ROMs*; the default 2 MB is fine). The P-256 Lim-Lee comb table is built
-   in REU bank 2 (`$020000`–`$023FFF`); without the REU the client stops with
+   in REU bank 2 (`$020000`–`$023FFF`), with its integrity-checked cache
+   header at `$024000`; without the REU the client stops with
    the setup instructions (result code 12) instead of failing inside KEX.
 3. **Turbo Control = C64U Turbo Registers** (64 MHz, *U64 Specific
    Settings*); exit the menu and press `Y` to save. The client writes
    `$D031 = $8F` (64 MHz + badline/sprite stalls off). The client is designed
-   for turbo: the one-time P-256 table build (`ec_precompute_256`) is ~2,061 M
-   cycles (≈ 32 s at 64 MHz); the emulated handshake is ~1 G instructions. At
-   1 MHz it is impractical. If `$D031` reads `$FF` (Turbo Control Off or
+   for turbo: a cold/invalid P-256 table build (`ec_precompute_256`) is
+   ~2,061 M cycles (≈ 32 s at 64 MHz); a valid cache skips that call and
+   validates the table instead. The emulated cold handshake is ~1 G
+   instructions. At 1 MHz it is impractical. If `$D031` reads `$FF` (Turbo Control Off or
    Manual), the boot menu shows a hint; Manual mode with CPU Speed 64 still
    works, the client just cannot switch off badline stalls.
 4. Configure the server with `tools/sshconfig.py` and rebuild (`make client`).
@@ -270,6 +287,12 @@ make client     # just build/c64ssh.prg
   with the mock UCI device, taps `3`, `1`, `2`, `4` and checks `t_cols` and the
   mock Control-target palette (colour 7 → `FF B0 00` on amber, restored on
   leaving amber), and that a failed connection shows the result screen.
+  **REU cache layer** (no server): `--reu-load` / `--reu-save` preserve the
+  real bank-2 bytes between client runs. Cold zeroed REU, a valid warm cache,
+  stale library metadata, deterministic garbage, and table corruption with a
+  valid header are exercised. Every run derives the configured public key;
+  Python independently checks the saved SHA-256 header, and the warm run must
+  skip precompute without changing any bank-2 byte.
   **End-to-end layer** (real `sshd` on 127.0.0.1): boot menu, 80-column amber
   profile, TOFU fingerprint prompt, public-key auth, shell prompt,
   `echo C64SSH_OK` echoed back, C= + RUN/STOP → `Disconnected.` result screen
@@ -301,6 +324,9 @@ device, used only for tests:
   `type` schedules each key press/release in emulated time (hold 200,000
   instructions, below the client's 400,000-instruction repeat delay); `tap`
   presses immediately and schedules the release (`hold` default 400,000).
+- `--reu-load ADDR:FILE` — preload file bytes at a 24-bit REU address;
+  `--reu-save ADDR:LEN:FILE` — save a bounded REU range at halt (repeatable).
+  These options model a warm reset/reload for the cache tests.
 - `--no-reu` / `--no-turbo` — simulate a C64U with RAM Expansion Unit =
   Disabled / Turbo Control = Off or Manual (`$DF00`–`$DF0A` and `$D031` read
   `$FF`, writes ignored).

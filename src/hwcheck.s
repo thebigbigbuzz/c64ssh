@@ -15,7 +15,10 @@
 ;
 ; The REU is mandatory: ec_precompute_256 builds the P-256 Lim-Lee comb
 ; table in REU bank 2 offset $0000 (16 KB).  check_prereqs probes bank 2
-; with a 4-byte STASH/FETCH round trip and gates run_connection, so a
+; with a 4-byte STASH/FETCH round trip at bank-2 offset $7FFC and gates
+; run_connection.  The scratch address is outside both the 16 KB comb table
+; ($0000-$3FFF) and its cache header ($4000-$402F), so probing never destroys
+; a saved table.  A failed probe gates run_connection, so a
 ; REU-disabled C64U shows setup instructions (result code 12) instead of
 ; failing later inside KEX.  The probe runs on every connection attempt, so
 ; enabling the REU in the C64U menu and re-running a profile works without
@@ -34,7 +37,7 @@
 .import t_pp, t_puts
 .import s_menu
 
-.export hw_init, print_menu, check_prereqs, hw_flags
+.export hw_init, print_menu, check_prereqs, hw_flags, reu_wait
 
 REU_STATUS      = $DF00
 REU_COMMAND     = $DF01
@@ -96,8 +99,8 @@ check_prereqs:
     lda #RES_NO_UCI
     rts
 @uci_ok:
-    ; REU probe: STASH a 4-byte signature into REU bank 2 offset 0, clear the
-    ; RAM buffer, FETCH it back.  With the REU disabled the registers are
+    ; REU probe: STASH a 4-byte signature into REU bank 2 offset $7FFC,
+    ; clear the RAM buffer, FETCH it back.  With the REU disabled the registers are
     ; open bus / ignored: the DMA does nothing and the buffer stays zero.
     ldx #3
 @seed:
@@ -110,12 +113,14 @@ check_prereqs:
     lda #>reu_probe
     sta REU_C64HI
     lda #0
-    sta REU_ADDRLO
-    sta REU_ADDRMID
     sta REU_ADDRCTL          ; increment both addresses
     sta REU_IRQMASK          ; mask all REU interrupts
     sta REU_LENHI
-    lda #$02                 ; REU bank 2, offset $0000
+    lda #$FC
+    sta REU_ADDRLO
+    lda #$7F                 ; REU bank 2, offset $7FFC (dedicated scratch)
+    sta REU_ADDRMID
+    lda #$02
     sta REU_ADDRHI
     lda #4
     sta REU_LENLO

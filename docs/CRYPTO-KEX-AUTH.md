@@ -2,7 +2,8 @@
 
 Date: 2026-12-29
 Status: **implemented in 6502 assembly and emulator-verified against an
-independent pure-Python oracle.** No real OpenSSH server run yet.
+independent pure-Python oracle; the full client also passes against a real
+OpenSSH `sshd` in the emulator.** Real C64U hardware validation remains pending.
 
 This document covers the SSH-2 cryptographic building blocks behind the V1
 profile: key exchange (`curve25519-sha256`), host-key verification
@@ -109,7 +110,9 @@ The current `crypto_test.prg` is 37,889 bytes, mostly because `MAIN` is filled
 to `$9BFF` with zeros. The APP segment is ~8.3 KB; library segments follow it.
 
 `ec_precompute_256` builds the 16 KB Lim-Lee comb table into **REU bank 2**
-(`$020000–$023FFF`) and runs once at boot. It is not cached across boots yet.
+(`$020000–$023FFF`). The standalone crypto harness calls it once per run. The
+production client first validates a persistent cache in `src/reu_cache.s` and
+calls the precompute only when that cache is absent or invalid.
 
 The C64 Ultimate ships with the **RAM Expansion Unit disabled by default**
 (*Memory & ROMs* → *RAM Expansion Unit*; default REU Size 2 MB). Any size of
@@ -130,7 +133,7 @@ hashes, build flags, and rebuild instructions.
 | `sha2-sha256.a` | [JC-000/c64-sha2](https://github.com/JC-000/c64-sha2) @ `846a49f` | SHA-256 only (`make lib-sha256`) | MIT |
 | `nistcurves-p256-comb-onchip.a` | [JC-000/c64-nist-curves](https://github.com/JC-000/c64-nist-curves) @ `5b767d8` | `lib-p256-comb-onchip` + `LIB_NO_BARE_EXPORTS=1`; default sqtab base `$9C00` | no licence file in the upstream repo; see notices |
 
-## Timing and boot cost
+## Timing and REU cache
 
 From the upstream library documentation (measured on C64 Ultimate hardware):
 
@@ -142,11 +145,16 @@ From the upstream library documentation (measured on C64 Ultimate hardware):
   costs one `d·G` multiply for `prepare` plus one `k·G` multiply per signature;
   the userauth request signs once.
 
-Because `ec_precompute_256` is a one-time ~32 s boot cost, the production
-client should cache the comb table in REU bank 2 with a magic/version check
-and show a progress screen when it must be rebuilt. (REU contents survive a
-C64 reset on the C64 Ultimate, so this cache can persist across power cycles
-as well.)
+The production client caches the deterministic comb table in REU bank 2.
+A 48-byte header at `$024000` stores the cache format, library
+major/minor/patch/ABI versions, table size, and SHA-256 of the complete 16 KB
+table. `comb_cache_valid` FETCHes and hashes every page before a cached point
+is used; `comb_cache_store` publishes a new header only after a rebuild and
+hash complete. The prerequisite probe uses separate scratch at `$027FFC`, so
+it cannot invalidate the table or header. A miss still shows the ~32 s
+progress screen; a hit skips `ec_precompute_256`. REU contents survive C64
+resets on the C64U according to the hardware research, but actual reset/full
+power-cycle persistence still needs an on-hardware check.
 
 ## Known limitations and open items
 
@@ -175,5 +183,7 @@ as well.)
   `build/emu6502` is a functional instruction-level emulator, not a
   cycle-accurate C64. The C64U hardware prerequisites (UCI, REU, turbo
   registers) are described in [C64U-HARDWARE.md](C64U-HARDWARE.md).
-- **Boot cost:** the one-time comb-table precompute (`ec_precompute_256`, ≈ 32 s
-  at 64 MHz) still runs on each power-up; REU caching is not implemented.
+- **Cache hardware validation:** cold builds, warm reuse, stale metadata,
+  garbage, and table corruption are emulator-tested, including correct public-
+  key derivation on a warm hit. Persistence through real C64U resets and full
+  power cycles has not been measured.

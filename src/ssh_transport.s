@@ -220,9 +220,9 @@ transport_recv:
     sta c_srcp
     lda #>rx_pkt
     sta c_srcp+1
-    lda #<(keys+192)
+    lda #<(keys+64)            ; compact client layout: KDF D at +64
     sta c_keybase
-    lda #>(keys+192)
+    lda #>(keys+64)
     sta c_keybase+1
     lda #<rx_seq
     sta c_seqp
@@ -319,9 +319,9 @@ transport_recv:
     sta c_len16
     lda rx_need+1
     sta c_len16+1
-    lda #<(keys+192)
+    lda #<(keys+64)
     sta c_keybase
-    lda #>(keys+192)
+    lda #>(keys+64)
     sta c_keybase+1
     lda #<rx_seq
     sta c_seqp
@@ -525,9 +525,9 @@ transport_send:
     sta c_srcp
     lda #>tx_pkt
     sta c_srcp+1
-    lda #<(keys+128)          ; KDF C: client-to-server 64-byte key material
+    lda #<keys                ; compact client layout: KDF C at +0
     sta c_keybase
-    lda #>(keys+128)
+    lda #>keys
     sta c_keybase+1
     lda #<tx_seq
     sta c_seqp

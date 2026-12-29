@@ -21,6 +21,8 @@
 ;                              session_id, verifies the host signature
 ;   ssh_kex_build_newkeys      -> tx_buf: SSH_MSG_NEWKEYS
 ;   ssh_kex_derive_keys        derive keys[0..5] (A..F), 64 bytes each
+;   ssh_kex_derive_transport_keys
+;                              compact production layout: C/D only, 64 bytes each
 ; ===========================================================================
 
 .include "ssh_defs.inc"
@@ -55,7 +57,7 @@
 .export ssh_kex_reset, ssh_kex_set_server_version
 .export ssh_kex_build_kexinit, ssh_kex_parse_kexinit
 .export ssh_kex_ecdh_init, ssh_kex_ecdh_reply, ssh_kex_build_newkeys
-.export ssh_kex_derive_keys, ssh_kdf
+.export ssh_kex_derive_keys, ssh_kex_derive_transport_keys, ssh_kdf
 
 .segment "CODE"
 
@@ -1337,50 +1339,46 @@ ssh_kdf:
     rts
 
 ; ---------------------------------------------------------------------------
-; ssh_kex_derive_keys: derive A..F (64 bytes each) into keys[0..383]
+; Key derivation ranges.  The test harness derives and checks A..F into its
+; 384-byte keys array.  The production client needs only C (transmit) and D
+; (receive), so its compact 128-byte keys array contains just those two.
+; hash4 is dead after H is built and holds the inclusive ending letter here.
 ; ---------------------------------------------------------------------------
 ssh_kex_derive_keys:
+    lda #'A'
+    ldx #'F'
+    bne derive_key_range
+
+ssh_kex_derive_transport_keys:
+    lda #'C'
+    ldx #'D'
+
+    ; fall through
+derive_key_range:
+    sta kdf_letter
+    stx hash4
     lda #<keys
     sta kdf_dst
     lda #>keys
     sta kdf_dst+1
     lda #64
     sta kdf_len
-    lda #'A'
+    lda #0
+    sta kdf_len+1
+@next:
+    lda kdf_letter
     jsr ssh_kdf
-
-    lda #<(keys+64)
+    lda kdf_letter
+    cmp hash4
+    beq @done
+    inc kdf_letter
+    lda kdf_dst
+    clc
+    adc #64
     sta kdf_dst
-    lda #>(keys+64)
+    lda kdf_dst+1
+    adc #0
     sta kdf_dst+1
-    lda #'B'
-    jsr ssh_kdf
-
-    lda #<(keys+128)
-    sta kdf_dst
-    lda #>(keys+128)
-    sta kdf_dst+1
-    lda #'C'
-    jsr ssh_kdf
-
-    lda #<(keys+192)
-    sta kdf_dst
-    lda #>(keys+192)
-    sta kdf_dst+1
-    lda #'D'
-    jsr ssh_kdf
-
-    lda #<(keys+256)
-    sta kdf_dst
-    lda #>(keys+256)
-    sta kdf_dst+1
-    lda #'E'
-    jsr ssh_kdf
-
-    lda #<(keys+320)
-    sta kdf_dst
-    lda #>(keys+320)
-    sta kdf_dst+1
-    lda #'F'
-    jsr ssh_kdf
+    bne @next
+@done:
     rts

@@ -91,7 +91,8 @@ CLIENT_OBJS := $(BUILD)/c64ssh.o $(BUILD)/ssh_transport.o \
                $(BUILD)/terminal.o $(BUILD)/render.o $(BUILD)/keyboard.o \
                $(BUILD)/client_data.o $(BUILD)/client_buffers.o \
                $(BUILD)/client_zp.o $(BUILD)/chacha_zp.o $(BUILD)/ssh_net.o \
-               $(BUILD)/hwcheck.o $(BUILD)/amber.o $(BUILD)/ssh_cipher.o \
+               $(BUILD)/hwcheck.o $(BUILD)/reu_cache.o $(BUILD)/amber.o \
+               $(BUILD)/ssh_cipher.o \
                $(BUILD)/ssh_kex.o \
                $(BUILD)/ssh_pubkey.o $(BUILD)/ssh_wire.o $(BUILD)/ssh_strings.o \
                $(BUILD)/ssh_zp.o

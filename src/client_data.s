@@ -2,7 +2,7 @@
 ; client_data.s - crypto working buffers for the C64SSH client
 ;
 ; Same public symbols as ssh_data.s, but compacted for the 64 KB C64:
-;   * a small persistent block (session_id, keys, public key, user/key,
+;   * a small persistent block (session_id, transport keys C/D, public key,
 ;     tx_buf),
 ;   * a transient union shared by the KEX phase and the authentication phase.
 ;
@@ -77,7 +77,9 @@
 ; --- persistent across phases -----------------------------------------------
 .align 32
 session_id:      .res 32
-keys:            .res 384
+; Production needs only KDF C (client->server) and D (server->client).
+; The standalone crypto harness uses ssh_data.s and still checks all A..F.
+keys:            .res 128
 pubkey_blob:     .res 128
 pubkey_blob_len: .res 2
 auth_user:       .res 64

@@ -39,6 +39,10 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
     `ssh_pubkey.s`, `ssh_wire.s`, `ssh_strings.s`, `ssh_net.s`, `amber.s`,
     `terminal.s`, `render.s`, `keyboard.s`, `client_*.s`; documentation:
     [docs/CLIENT.md](docs/CLIENT.md)
+  - Startup: the deterministic P-256 comb table is cached in REU bank 2 with
+    format/library-version metadata and a SHA-256 integrity check. A valid
+    table survives a warm PRG reload and skips the ~32 s rebuild; zeroed,
+    stale, garbage, or corrupted contents fall back to rebuilding.
   - Features: 40×25 full-colour and 80×25 monochrome profiles (green / amber
     CRT / white), amber palette override via UCI Control (`FF B0 00`,
     restored on leaving amber), `curve25519-sha256` KEX, TOFU host-key
@@ -49,7 +53,8 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   - Verified end-to-end in `build/emu6502` against a real OpenSSH `sshd`
     (`tests/test_client.py`): menu, 80-column amber profile, KEX, TOFU, auth,
     shell echo, disconnect, menu return, `Accepted publickey` in the sshd log;
-    plus the four-profile + amber palette restore layer.
+    plus the four-profile + amber palette restore layer and cold/warm/stale/
+    garbage/corrupted REU cache tests.
   - C64U hardware prerequisites are checked at runtime ([src/hwcheck.s](src/hwcheck.s)):
     the boot menu hints when `$D031` is not writable (Turbo Control not
     `C64U Turbo Registers`), and a connection attempt probes REU bank 2 and
@@ -60,8 +65,10 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
     do for 80-column mode: [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md).
 - **Remaining hardware checks** (real C64 Ultimate: display legibility on HDMI,
   UCI timing/fences, UCI palette commands, UCI DOS, REU DMA, `GET_RANDOM`,
-  turbo speed): need a C64 Ultimate. The client targets 64 MHz turbo
-  (`$D031 = $8F`); the one-time P-256 table build is ~32 s at 64 MHz.
+  turbo speed, REU cache persistence over real resets/power cycles): need a
+  C64 Ultimate. The client targets 64 MHz turbo (`$D031 = $8F`); a cold or
+  invalid P-256 table build is ~32 s at 64 MHz, while a valid REU cache skips
+  that precompute.
 
 The M0 PRGs remain as the standalone feasibility proofs (`m0_video.prg`
 display card, `m0_uci.prg` UCI socket spike).
@@ -109,7 +116,8 @@ off by default; see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)):
 
 1. **Command Interface** = Enabled (F2 settings, *C64 and Cartridge Settings*).
 2. **RAM Expansion Unit** = Enabled, **REU Size** 256 KB or more — default is
-   2 MB (*Memory & ROMs*); the P-256 comb table is built in REU bank 2.
+   2 MB (*Memory & ROMs*); the P-256 comb table and its integrity-checked
+   cache live in REU bank 2.
 3. **Turbo Control** = **C64U Turbo Registers** (*U64 Specific Settings*) so
    the client's `$D031 = $8F` write takes effect (64 MHz, no badline stalls).
 4. Connect Ethernet or Wi-Fi. Exit the menu and press `Y` to save.
@@ -168,14 +176,19 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   **Profiles layer** (no server): boots to the menu, walks the four display profiles and
   checks the resulting `t_cols` and the mock Control-target palette (colour 7
   → `FF B0 00` on profile 3, restored when leaving amber), plus the failed-
-  connection result screen. **End-to-end layer** (real OpenSSH `sshd` on
+  connection result screen. **REU cache layer** (no server): a cold zeroed
+  bank builds and saves the real 16 KB table; a warm preload must skip
+  `ec_precompute_256` and still derive the exact configured public key. Stale
+  library metadata, deterministic garbage, and a table flip behind a valid
+  header must all trigger a rebuild. Every saved header is checked
+  independently with Python SHA-256. **End-to-end layer** (real OpenSSH `sshd` on
   127.0.0.1 with an ECDSA host key and a fresh user key): 80-column amber
   profile, `curve25519-sha256` KEX, TOFU fingerprint prompt, public-key auth,
   shell prompt, `echo C64SSH_OK` echoed back, C= + RUN/STOP → `Disconnected.`
   result screen → back to the menu, and `Accepted publickey` in the sshd log.
   It builds its own client PRG with a temporary `ssh_config.inc` and never
   touches `src/ssh_config.inc`; the end-to-end part is skipped when no
-  `sshd`/`ssh-keygen` is found (`--no-e2e` runs the profiles layer only).
+  `sshd`/`ssh-keygen` is found (`--no-e2e` runs all non-server layers).
 
 `tests/test_m0_video.py` also exercises the amber palette path against a mock
 UCI Control target (palette supported, palette unknown, and UCI absent).
@@ -238,6 +251,7 @@ src/
   ssh_cipher.s         chacha20-poly1305@openssh.com record cipher glue
   ssh_net.s            UCI Network target driver (TCP socket, GET_RANDOM)
   hwcheck.s            C64U prerequisites: $D031 turbo check, REU bank-2 probe
+  reu_cache.s          versioned, SHA-256-checked P-256 comb-table REU cache
   amber.s              UCI Control palette: GET/SET_PALETTE_COLOR, restore
   terminal.s           VT100/ANSI parser + 40x25/80x25 cell grid
   render.s             VIC-II hires bitmap renderer (40-col colour, 80-col mono)
@@ -256,7 +270,8 @@ tools/
   gen_cards.py         card definitions, render model, PNG previews, card binaries
   sshconfig.py         generate ssh_config.inc + authorized_keys line
   emu6502.c            fast functional 6502 + minimal REU + mock UCI emulator (tests);
-                       --no-reu / --no-turbo simulate a default C64U
+                       --no-reu / --no-turbo simulate a default C64U;
+                       --reu-load / --reu-save preload and save REU ranges
   fonts/               pinned font sources + licences (see tools/fonts/README.md)
 
 tests/
@@ -265,7 +280,7 @@ tests/
   test_emu6502.py      Klaus Dormann 6502 functional test against emu6502
   test_crypto.py       emu6502 + pure-Python crypto/KEX/public-key oracle
   test_cipher.py       emu6502 + OpenSSH ChaCha20-Poly1305 record-cipher oracle
-  test_client.py       profiles/amber palette + end-to-end vs a real sshd
+  test_client.py       hardware/profiles/REU cache + end-to-end vs real sshd
   kd6502/              Klaus Dormann 6502 functional test fixture (GPL-3.0)
 
 docs/
@@ -321,10 +336,10 @@ build/                 generated (fonts/, cards/, preview/, *.prg, *.map, *.lbl,
    fingerprint matches `ssh-keygen -lf`, public-key login, interactive typing
    and 40-column colour / 80-column monochrome legibility over HDMI, the amber
    palette override (`3`) and restore, and measure the on-hardware timings
-   (one-time P-256 table build ≈ 32 s at 64 MHz, KEX, per-keystroke latency).
-2. Cache the P-256 comb table in REU bank 2 to skip the one-time
-   `ec_precompute_256` cost; persist host keys (`known_hosts`-style) instead of
-   TOFU every connection.
+   (cold P-256 table build ≈ 32 s at 64 MHz, cached rebuild avoidance, KEX,
+   per-keystroke latency). Verify cache survival over a real C64U reset and a
+   full power cycle.
+2. Persist host keys (`known_hosts`-style) instead of TOFU every connection.
 3. Optional protocol width: rekeying, Ed25519/RSA host and user keys,
    `known_hosts` import, password/keyboard-interactive auth, scrollback or
    IL/DL terminal support.

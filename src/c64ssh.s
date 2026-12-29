@@ -1,8 +1,8 @@
 ; ===========================================================================
 ; c64ssh.s - C64SSH client main: boot, profile menu, handshake, session loop
 ;
-; Flow: profile menu -> UCI check -> one-time crypto init (mul tables +
-; P-256 comb precompute) -> user public key -> random ephemeral key/cookie
+; Flow: profile menu -> UCI/REU checks -> crypto init (mul tables + cached
+; or rebuilt P-256 comb) -> user public key -> random ephemeral key/cookie
 ; -> net_open -> version exchange -> KEX (curve25519-sha256, ECDSA host
 ; key, chacha20-poly1305@openssh.com) + TOFU fingerprint prompt -> NEWKEYS
 ; -> service/publickey auth -> session channel + pty-req + shell ->
@@ -38,12 +38,13 @@
 .import kbd_qlen, kbd_q
 .import bss_start, sock_handle
 .import mul_tables_init, ec_precompute_256
+.import comb_cache_valid, comb_cache_store
 .import sha256_init, sha256_update, sha256_final, sha256_digest
 .importzp sha2_src, sha2_len
 .import ssh_kex_reset, ssh_kex_set_server_version
 .import ssh_kex_build_kexinit, ssh_kex_parse_kexinit
 .import ssh_kex_ecdh_init, ssh_kex_ecdh_reply, ssh_kex_build_newkeys
-.import ssh_kex_derive_keys
+.import ssh_kex_derive_transport_keys
 .import ssh_pubkey_prepare, ssh_pubkey_build_request
 .import str_ver_client
 .import w_u8, w_len32, w_str, w_cstr, w_mem, r_u8, r_u32, r_str
@@ -276,16 +277,8 @@ run_connection:
     beq @uci_ok
     jmp @ret
 @uci_ok:
-    ; one-time crypto table init
-    lda lib_ready
-    bne @lib_ok
-    PUTS s_crypto
-    jsr render_dirty
-    jsr mul_tables_init
-    jsr ec_precompute_256
-    lda #1
-    sta lib_ready
-@lib_ok:
+    ; Build the deterministic comb table only when no valid REU cache exists.
+    jsr crypto_init
     ; copy configured user name and private key
     ldx #0
 @cu:
@@ -358,6 +351,33 @@ run_connection:
     jsr net_close
     lda cz_a
     rts
+
+; ---------------------------------------------------------------------------
+; crypto_init: one table initialization per PRG run, with REU persistence
+; across PRG runs.  Kept in HIGH to leave the always-accessible LOW area small.
+; ---------------------------------------------------------------------------
+.segment "CLIENT_HIGH"
+crypto_init:
+    lda lib_ready
+    bne @done
+    jsr mul_tables_init
+    jsr comb_cache_valid
+    bcc @cache_hit
+    PUTS s_crypto
+    jsr render_dirty
+    jsr ec_precompute_256
+    jsr comb_cache_store
+    jmp @cache_done
+@cache_hit:
+    PUTS s_cached
+    jsr render_dirty
+@cache_done:
+    lda #1
+    sta lib_ready
+@done:
+    rts
+
+.segment "CLIENT_LOW"
 
 ; ---------------------------------------------------------------------------
 ; low-level helpers
@@ -698,7 +718,7 @@ kex_phase:
 @rx_plain:
     lda #1
     sta rx_enc
-    jsr ssh_kex_derive_keys
+    jsr ssh_kex_derive_transport_keys
     clc
     rts
 @alg_err:
@@ -1477,7 +1497,9 @@ s_hdr:
 s_connecting:
     .byte $0D, $0A, "Connecting...", $0D, $0A, 0
 s_crypto:
-    .byte "Preparing P-256 tables (one-time, ~32 s)...", $0D, $0A, 0
+    .byte "Preparing P-256 tables (~32 s; cached in REU)...", $0D, $0A, 0
+s_cached:
+    .byte "Using cached P-256 table.", $0D, $0A, 0
 s_key:
     .byte "Computing user public key...", $0D, $0A, 0
 s_open:

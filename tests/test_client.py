@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Host tests for the C64SSH client (build/c64ssh.prg).
 
-Three layers:
+Four layers:
 
   0. C64 Ultimate hardware prerequisites (no server needed): boots the client
      with a C64U's default settings simulated by build/emu6502 (--no-turbo:
@@ -20,7 +20,12 @@ Three layers:
      against a closed port, which must fail cleanly to the result screen
      ("Could not open the TCP connection." / "Press any key for menu.").
 
-  2. End-to-end (real OpenSSH sshd): starts sshd on 127.0.0.1 with an ECDSA
+  2. P-256 REU cache (no server needed): builds the real Lim-Lee table on a
+     cold boot, saves/reloads REU bank 2, verifies a warm boot skips the
+     precompute and still derives the configured public key, and requires
+     stale, garbage, and corrupted cache contents to be rebuilt safely.
+
+  3. End-to-end (real OpenSSH sshd): starts sshd on 127.0.0.1 with an ECDSA
      host key, curve25519-sha256, ecdsa-sha2-nistp256, chacha20-poly1305 and a
      fresh user key; tests/test_client.py builds a client PRG with a
      temporary ssh_config.inc (never touching src/ssh_config.inc), runs the
@@ -34,13 +39,15 @@ Requires only the Python standard library plus sshd/ssh-keygen for the
 end-to-end part (skipped with a notice when no sshd is found).
 
 Usage:
-  python3 tests/test_client.py            # both layers (if sshd exists)
-  python3 tests/test_client.py --no-e2e   # profile layer only
+  python3 tests/test_client.py            # all layers (if sshd exists)
+  python3 tests/test_client.py --no-e2e   # hardware, profiles, and REU cache
 """
 
 from __future__ import annotations
 
+import base64
 import getpass
+import hashlib
 import os
 import re
 import shutil
@@ -128,7 +135,8 @@ class EmuRun:
 
     def __init__(self, prg: Path, lbl: Path, max_insns: int = 40_000_000_000,
                  uci: bool = True, no_reu: bool = False,
-                 no_turbo: bool = False) -> None:
+                 no_turbo: bool = False, reu_load: tuple[int, Path] | None = None,
+                 reu_save: tuple[int, int, Path] | None = None) -> None:
         self.labels = parse_labels(lbl)
         self.tmp = Path(tempfile.mkdtemp(prefix="c64emu_"))
         args = [str(EMU), "--quiet", "--ctl", "--max", str(max_insns)]
@@ -138,6 +146,12 @@ class EmuRun:
             args.append("--no-reu")      # C64U default: RAM Expansion Unit Disabled
         if no_turbo:
             args.append("--no-turbo")    # C64U default: Turbo Control Off ($D031=FF)
+        if reu_load is not None:
+            addr, path = reu_load
+            args.extend(("--reu-load", f"{addr}:{path}"))
+        if reu_save is not None:
+            addr, length, path = reu_save
+            args.extend(("--reu-save", f"{addr}:{length}:{path}"))
         args.append(str(prg))
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE,
                                      stdout=subprocess.DEVNULL,
@@ -441,7 +455,7 @@ class LocalSshd:
 # ---------------------------------------------------------------------------
 CLIENT_OBJS = ["c64ssh", "ssh_transport", "terminal", "render", "keyboard",
                "client_data", "client_buffers", "client_zp", "chacha_zp",
-               "ssh_net", "hwcheck", "amber", "ssh_cipher", "ssh_kex",
+               "ssh_net", "hwcheck", "reu_cache", "amber", "ssh_cipher", "ssh_kex",
                "ssh_pubkey", "ssh_wire", "ssh_strings", "ssh_zp"]
 CLIENT_LIBS = ["nistcurves-p256-comb-onchip.a", "x25519.a", "sha2-sha256.a",
                "chacha20poly1305-compact.a"]
@@ -606,7 +620,121 @@ def test_profiles() -> None:
 
 
 # ---------------------------------------------------------------------------
-# layer 2: end-to-end against a real sshd
+# layer 2: P-256 Lim-Lee comb-table persistence in REU bank 2
+# ---------------------------------------------------------------------------
+REU_BANK2 = 0x020000
+REU_BANK2_SIZE = 0x10000
+COMB_TABLE_SIZE = 0x4000
+COMB_HEADER_OFFSET = 0x4000
+COMB_HEADER_SIZE = 48
+COMB_CACHE_ID = b"C64P256\x01"
+
+
+def check_cache_snapshot(path: Path) -> bytes:
+    """The header digest must cover every byte of the 16 KiB comb table."""
+    image = path.read_bytes()
+    assert len(image) == REU_BANK2_SIZE
+    header = image[COMB_HEADER_OFFSET:COMB_HEADER_OFFSET + COMB_HEADER_SIZE]
+    assert header[:8] == COMB_CACHE_ID, \
+        f"missing/stale cache identity: header={header.hex()} table_sha256={hashlib.sha256(image[:COMB_TABLE_SIZE]).hexdigest()}"
+    assert header[16:48] == hashlib.sha256(image[:COMB_TABLE_SIZE]).digest(), \
+        "cache digest does not cover the saved comb table"
+    return image
+
+
+def cache_attempt(prg: Path, lbl: Path, work: Path, name: str,
+                  expected_pubkey: bytes, source: bytes | None,
+                  expect_hit: bool) -> bytes:
+    """Run through public-key derivation, then save the resulting REU bank."""
+    source_path = work / f"{name}-input.reu"
+    saved_path = work / f"{name}-output.reu"
+    reu_load = None
+    if source is not None:
+        source_path.write_bytes(source)
+        reu_load = (REU_BANK2, source_path)
+    emu = EmuRun(prg, lbl, reu_load=reu_load,
+                 reu_save=(REU_BANK2, REU_BANK2_SIZE, saved_path))
+    try:
+        emu.wait_for("Select display profile", timeout=60)
+        emu.tap("1")
+        # Wait for a cache decision (or an old/broken client reaching the
+        # result screen) before show_result clears the progress display.
+        emu.wait_until(
+            lambda: any(s in flatten(emu.screen_text()) for s in
+                        ("Using cached P-256 table", "Preparing P-256 tables",
+                         "Could not open the TCP connection")),
+            "P-256 cache decision", timeout=120)
+        progress = flatten(emu.screen_text())
+        if expect_hit:
+            assert "Using cached P-256 table" in progress, progress
+            assert "Preparing P-256 tables" not in progress, progress
+        else:
+            assert "Preparing P-256 tables" in progress, progress
+        emu.wait_for("Could not open the TCP connection", timeout=120)
+        emu.wait_for("Press any key for menu", timeout=30)
+
+        # A cache hit is useful only if the reused table computes the right
+        # public key.  sshconfig.py's base64 blob is an independent expected
+        # value for the real client's d*G derivation.
+        n = int.from_bytes(emu.dump(emu.labels["pubkey_blob_len"], 2), "little")
+        actual_pubkey = emu.dump(emu.labels["pubkey_blob"], n)
+        assert actual_pubkey == expected_pubkey, \
+            f"{name}: cached/rebuilt comb table derived the wrong public key"
+        emu.quit()
+        emu = None
+    finally:
+        if emu is not None:
+            emu.close()
+    return check_cache_snapshot(saved_path)
+
+
+def test_reu_cache() -> None:
+    work = Path(tempfile.mkdtemp(prefix="c64cache_"))
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        dead_port = free_port()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(dead_port), "--user", getpass.getuser(), "--new-key",
+             "--output", str(cfg / "ssh_config.inc"),
+             "--pub", str(cfg / "authorized_keys")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+        expected_pubkey = base64.b64decode(
+            (cfg / "authorized_keys").read_text().split()[1])
+
+        cold = cache_attempt(prg, lbl, work, "cold", expected_pubkey,
+                             source=None, expect_hit=False)
+        print("  PASS cold zeroed REU: table rebuilt, hashed, and saved")
+
+        warm = cache_attempt(prg, lbl, work, "warm", expected_pubkey,
+                             source=cold, expect_hit=True)
+        assert warm == cold, "warm cache hit modified the saved bank unexpectedly"
+        print("  PASS warm REU: precompute skipped, public key still correct")
+
+        stale = bytearray(cold)
+        stale[COMB_HEADER_OFFSET + 8] ^= 1  # library major version
+        cache_attempt(prg, lbl, work, "stale", expected_pubkey,
+                      source=bytes(stale), expect_hit=False)
+        print("  PASS stale library version: cache rebuilt")
+
+        garbage = bytes((i * 73 + 19) & 0xFF for i in range(REU_BANK2_SIZE))
+        cache_attempt(prg, lbl, work, "garbage", expected_pubkey,
+                      source=garbage, expect_hit=False)
+        print("  PASS garbage REU contents: cache rebuilt")
+
+        corrupt = bytearray(cold)
+        corrupt[0x123] ^= 0x80            # table changes; saved digest does not
+        cache_attempt(prg, lbl, work, "corrupt", expected_pubkey,
+                      source=bytes(corrupt), expect_hit=False)
+        print("  PASS corrupted table with valid header: cache rebuilt")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# layer 3: end-to-end against a real sshd
 # ---------------------------------------------------------------------------
 def test_e2e() -> None:
     work = Path(tempfile.mkdtemp(prefix="c64e2e_"))
@@ -712,6 +840,12 @@ def main() -> int:
             test_profiles()
         except AssertionError as e:
             print(f"  FAIL profile layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_reu_cache()
+        except AssertionError as e:
+            print(f"  FAIL REU cache layer: {e}")
             ok = False
     if ok:
         if no_e2e:

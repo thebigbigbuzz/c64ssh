@@ -24,6 +24,9 @@
  *   --load ADDR           load raw binary at ADDR (default: PRG header)
  *   --inject ADDR:FILE    load FILE bytes at ADDR (repeatable)
  *   --dump ADDR:LEN:FILE  write LEN bytes at ADDR to FILE at halt (repeatable)
+ *   --reu-load ADDR:FILE  preload FILE at 24-bit REU address ADDR
+ *   --reu-save ADDR:LEN:FILE
+ *                         save a 24-bit REU range at halt (repeatable)
  *   --trap ADDR           stop when PC reaches ADDR (e.g. a `jmp *` self-trap
  *                         in a CPU test suite) and report the instruction count
  *   --uci                 enable the mock UCI device at $DF1C-$DF1F
@@ -73,6 +76,17 @@ static int reu_on = 1;   /* --no-reu: emulate RAM Expansion Unit = Disabled */
 static int turbo_on = 1; /* --no-turbo: emulate Turbo Control = Off/Manual */
 static int halted;
 
+static int reu_alloc(void) {
+    if (!reu) {
+        reu = (uint8_t *)calloc(1, 1 << 24);
+        if (!reu) {
+            fprintf(stderr, "emu6502: out of memory for REU\n");
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static uint16_t pc;
 static uint8_t a, x, y, sp, p;
 
@@ -96,13 +110,8 @@ static void reu_dma(int stash) {
     uint16_t c64 = (uint16_t)reu_regs[0x02] | ((uint16_t)reu_regs[0x03] << 8);
     uint32_t ra = (uint32_t)reu_regs[0x04] | ((uint32_t)reu_regs[0x05] << 8) |
                   ((uint32_t)reu_regs[0x06] << 16);
-    if (!reu) {
-        reu = (uint8_t *)calloc(1, 1 << 24);
-        if (!reu) {
-            fprintf(stderr, "emu6502: out of memory for REU\n");
-            exit(3);
-        }
-    }
+    if (reu_alloc() != 0)
+        exit(3);
     for (uint32_t i = 0; i < len; i++) {
         uint32_t r = (ra + i) & 0xFFFFFF;
         uint16_t c = (uint16_t)(c64 + i);
@@ -1131,6 +1140,10 @@ int main(int argc, char **argv) {
     int ninj = 0;
     struct dmp { unsigned addr, len; const char *path; } dmp[64];
     int ndmp = 0;
+    struct rload { unsigned addr; const char *path; } rload[64];
+    int nrload = 0;
+    struct dmp rdmp[64];
+    int nrdmp = 0;
 
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--max") && i + 1 < argc) {
@@ -1178,6 +1191,51 @@ int main(int argc, char **argv) {
             dmp[ndmp].len = (unsigned)l;
             dmp[ndmp].path = c2 + 1;
             ndmp++;
+        } else if (!strcmp(argv[i], "--reu-load") && i + 1 < argc) {
+            const char *s = argv[++i];
+            const char *c = strchr(s, ':');
+            if (!c || nrload >= 64) {
+                fprintf(stderr, "bad --reu-load\n");
+                return 2;
+            }
+            char ad[32];
+            size_t n = (size_t)(c - s);
+            if (n >= sizeof(ad)) return 2;
+            memcpy(ad, s, n);
+            ad[n] = 0;
+            unsigned long a;
+            if (parse_num(ad, &a) || a >= 0x1000000UL) return 2;
+            rload[nrload].addr = (unsigned)a;
+            rload[nrload].path = c + 1;
+            nrload++;
+        } else if (!strcmp(argv[i], "--reu-save") && i + 1 < argc) {
+            const char *s = argv[++i];
+            const char *c1 = strchr(s, ':');
+            const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
+            if (!c1 || !c2 || nrdmp >= 64) {
+                fprintf(stderr, "bad --reu-save\n");
+                return 2;
+            }
+            char b[64];
+            size_t n = (size_t)(c1 - s);
+            if (n >= sizeof(b)) return 2;
+            memcpy(b, s, n);
+            b[n] = 0;
+            unsigned long a, l;
+            if (parse_num(b, &a)) return 2;
+            n = (size_t)(c2 - c1 - 1);
+            if (n >= sizeof(b)) return 2;
+            memcpy(b, c1 + 1, n);
+            b[n] = 0;
+            if (parse_num(b, &l) || a > 0x1000000UL ||
+                    l > 0x1000000UL - a) {
+                fprintf(stderr, "bad --reu-save range\n");
+                return 2;
+            }
+            rdmp[nrdmp].addr = (unsigned)a;
+            rdmp[nrdmp].len = (unsigned)l;
+            rdmp[nrdmp].path = c2 + 1;
+            nrdmp++;
         } else if (!strcmp(argv[i], "--trace") && i + 1 < argc) {
             trace_n = strtol(argv[++i], NULL, 0);
         } else if (!strcmp(argv[i], "--trace-from") && i + 1 < argc) {
@@ -1228,6 +1286,22 @@ int main(int argc, char **argv) {
         uint8_t *ib = load_file(inj[i].path, &m);
         if (!ib) return 2;
         for (long k = 0; k < m; k++) mem[(inj[i].addr + k) & 0xFFFF] = ib[k];
+        free(ib);
+    }
+    for (int i = 0; i < nrload; i++) {
+        long m;
+        uint8_t *ib = load_file(rload[i].path, &m);
+        if (!ib) return 2;
+        if (m < 0 || (unsigned long)m > 0x1000000UL - rload[i].addr) {
+            fprintf(stderr, "emu6502: REU preload exceeds 16 MB\n");
+            free(ib);
+            return 2;
+        }
+        if (reu_alloc() != 0) {
+            free(ib);
+            return 3;
+        }
+        memcpy(reu + rload[i].addr, ib, (size_t)m);
         free(ib);
     }
 
@@ -1292,6 +1366,22 @@ int main(int argc, char **argv) {
         }
         fwrite(mem + dmp[i].addr, 1, dmp[i].len, f);
         fclose(f);
+    }
+    if (nrdmp && reu_alloc() != 0)
+        return 3;
+    for (int i = 0; i < nrdmp; i++) {
+        FILE *f = fopen(rdmp[i].path, "wb");
+        if (!f) {
+            perror(rdmp[i].path);
+            return 2;
+        }
+        int ok = fwrite(reu + rdmp[i].addr, 1, rdmp[i].len, f) == rdmp[i].len;
+        if (fclose(f) != 0) ok = 0;
+        if (!ok) {
+            fprintf(stderr, "emu6502: could not save REU range to %s\n",
+                    rdmp[i].path);
+            return 2;
+        }
     }
     if (uci_fd >= 0) close(uci_fd);
     if (!halted && !trap_hit)

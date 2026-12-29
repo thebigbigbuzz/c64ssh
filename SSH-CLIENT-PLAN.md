@@ -35,6 +35,14 @@
 > echoed back, and C= + RUN/STOP disconnect back to the result screen and menu.
 > See [docs/CLIENT.md](docs/CLIENT.md) and [README.md](README.md).
 >
+> **P-256 REU cache (2026-12-29):** `src/reu_cache.s` now validates a 48-byte
+> format/library-version/SHA-256 header and reuses the 16 KB comb table across
+> warm PRG reloads, skipping the ~32 s `ec_precompute_256` rebuild on a hit.
+> Zeroed, stale, garbage, and corrupted REU images rebuild safely. The emulator
+> supports bounded `--reu-load` / `--reu-save` ranges, and `tests/test_client.py`
+> exercises all five paths plus correct public-key derivation on cached tables.
+> Real-reset/full-power-cycle persistence remains a hardware validation item.
+>
 > **C64U hardware research (2026-12-29):** the C64U specification was checked
 > against Commodore's product page and user guide, the Ultimate documentation
 > and third-party measurements; see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md).
@@ -300,7 +308,7 @@ Measured/derived from the current C64 crypto libraries and C64 Ultimate measurem
 | ChaCha20-Poly1305, 1 KB | tens of ms | Compact profile measured at ~78 ms/KB at 64 MHz; throughput profile is faster but larger |
 | UCI empty socket read | ≈ 40 ms | C64U 1.2.1 behavior; hide it with the async scheduler |
 | UCI socket bulk copy | up to tens of KiB/s | UCI register copy is the bottleneck, not Ethernet |
-| P-256 comb precompute (`ec_precompute_256`, on-chip) | ≈ 32 s at 64 MHz | 2,061 M cycles; one-time boot cost, builds 16 KB in REU bank 2 — cache it across boots |
+| P-256 comb precompute (`ec_precompute_256`, on-chip) | ≈ 32 s at 64 MHz | 2,061 M cycles; only on a cold/invalid cache, builds 16 KB in REU bank 2; valid cached tables skip this call |
 | ECDSA P-256 signing (per signature) | ≈ one fixed-base scalar mul + DRBG + mod-n inverse | Used once for the public-key USERAUTH_REQUEST |
 
 **Handshake budget (64 MHz):** X25519 14 s + ECDSA verify 12 s + SHA/DRBG/transport 1–3 s + UCI/DNS/TCP 1–3 s (LAN) ≈ **28–32 s**, with a 60-second acceptance ceiling. Public-internet DNS and TCP setup can add time. This fits inside OpenSSH's default 120-second grace period.
@@ -340,8 +348,11 @@ The exact split will move during implementation; the constraints are fixed: the 
 The C64U's **RAM Expansion Unit is disabled by default** (*Memory & ROMs* →
 *RAM Expansion Unit*; default REU Size 2 MB). As implemented, the client only
 uses **REU bank 2 offset `$0000`–`$3FFF`** (16 KB) for the P-256 Lim-Lee comb
-table (`ec_precompute_256`), so any REU size of 256 KB or more is enough (the
-2 MB default is fine); `src/hwcheck.s` probes that bank before connecting.
+table (`ec_precompute_256`), `$4000`–`$402F` for its versioned SHA-256 cache
+header, and `$7FFC`–`$7FFF` for probe scratch. Any REU size of 256 KB or more
+is enough (the 2 MB default is fine); `src/hwcheck.s` probes that bank before
+connecting, and `src/reu_cache.s` rebuilds unless the complete table digest
+and all format/library-version metadata match.
 The plan below assumes a 16 MB REU for future overlays/scrollback (512 KB
 may be enough for a reduced build):
 
@@ -644,7 +655,8 @@ It cannot protect against:
    - PAL and NTSC,
    - 64 MHz and 48 MHz (if supported in the build),
    - 1-hour soak, 1 MB output, rapid typing, window exhaustion, disconnect at each stage,
-   - power-cycle persistence of `KNOWNHOS` and `PROFILES`.
+   - real-reset and power-cycle persistence of the P-256 REU cache, plus
+     power-cycle persistence of `KNOWNHOS` and `PROFILES` when implemented.
 
 ### Terminal differential tests
 
@@ -709,7 +721,7 @@ Indicative effort for one experienced 6502 engineer working full-time. The seque
 | USB file corruption / bad writes | Low–Medium | Small writes, read-back verification, temp+rename, kept under eight-character filenames if needed. |
 | Custom 6502 crypto bug | Medium | Vector tests, Python oracle, differential fuzzing, tag-first checks, no secret-dependent branches in X25519/AEAD. |
 | P-256 scalar multiply is not constant-time (secret `d` / nonce `k`) | Medium (local side channel) | Documented limitation of c64-nist-curves; wipe scalar scratch and `cm_k` after use; accept for a hobby client on a standalone C64; add a constant-time path if the library provides one. |
-| P-256 comb precompute delays first connect | Medium | `ec_precompute_256` costs ≈ 32 s at 64 MHz once per boot; cache the 16 KB table in REU bank 2 with a magic/version check and show progress if rebuild is needed. |
+| P-256 comb precompute delays first connect | Medium | **Implemented:** the 16 KB table persists in REU bank 2 with format/library-version metadata and a full SHA-256 check; a hit skips the ≈32 s build, while any miss shows progress and rebuilds. Validate real reset/power-cycle persistence on hardware. |
 | C64 keyboard ghosting / missing keys | Medium | Direct matrix scan with debounce; documented chords; optional USB keyboard support if the firmware exposes one. |
 | Library licensing or drift | Low | Pin versions; keep the crypto ABI behind thin wrappers; do not copy GPL Upic code. Note: c64-nist-curves has no LICENSE file upstream at the pinned commit — resolve with the author before redistribution (see `THIRD-PARTY-NOTICES.md`). |
 

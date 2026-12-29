@@ -28,7 +28,7 @@ GeoRAM, RAM disk).
 | C64U menu setting | Default | Required value | Why | Client check |
 |---|---|---|---|---|
 | **Command Interface** (`C64 and Cartridge Settings`) | Disabled | **Enabled** | Network target (TCP), Control target (amber palette), `GET_RANDOM` | `$DF1D == $C9`; failure → result code 1 with setup text |
-| **RAM Expansion Unit** (`Memory & ROMs`) | Disabled | **Enabled** | P-256 Lim-Lee comb table lives in REU bank 2 | 4-byte STASH/FETCH probe at REU `$020000`; failure → result code 12 with setup text |
+| **RAM Expansion Unit** (`Memory & ROMs`) | Disabled | **Enabled** | P-256 Lim-Lee comb table and cache live in REU bank 2 | 4-byte STASH/FETCH probe at REU `$027FFC`; failure → result code 12 with setup text |
 | **REU Size** (`Memory & ROMs`) | 2 MB | **256 KB or larger** (2 MB default is fine) | Table is REU bank 2 offset `$0000`–`$3FFF` (needs addresses ≥ `$020000`) | same probe |
 | **Turbo Control** (`U64 Specific Settings`) | Off | **C64U Turbo Registers** | Client writes `$D031 = $8F` = 64 MHz + badline/sprite stalls off; the write is ignored unless a registers mode is selected | `$D031` readback ≠ `$FF` after the write; failure → hint on the boot menu |
 
@@ -50,8 +50,10 @@ Notes:
   64 MHz, but `$D031` reads `$FF` in that mode, so the client cannot disable
   badline/sprite stalls and shows the turbo hint on the menu. The connection
   still works.
-- REU contents **survive C64 resets** on the C64U, which is why caching the
-  comb table across boots is a feasible future optimisation (not implemented).
+- REU contents **survive C64 resets** on the C64U. The client now uses this
+  for an integrity-checked comb-table cache; warm reloads are emulator-tested,
+  while persistence through a real reset and a full power-off/power-on cycle
+  remains a hardware check.
 
 ## 3. Turbo registers (`$D031`)
 
@@ -70,9 +72,10 @@ Notes:
 - Badline timing has no effect on cartridge-port accesses (external bus runs
   at 1 MHz), but the UCI and REU registers are internal FPGA resources.
 
-The client relies on 64 MHz: the one-time P-256 comb table build
+The client relies on 64 MHz: a cold or invalid P-256 comb table build
 (`ec_precompute_256`) is about 2,061 M cycles ≈ 32 s at 64 MHz; at 1 MHz it
-would take over half an hour. `make test` runs the same code in the 1 MHz
+would take over half an hour. A valid cached table skips that precompute and
+is instead validated in full with SHA-256. `make test` runs the same code in the 1 MHz
 instruction-rate emulator (about 1 G instructions for the emulated handshake).
 
 ## 4. REU
@@ -87,10 +90,15 @@ instruction-rate emulator (about 1 G instructions for the emulated handshake).
   4.3 B/µs (fetch), while the CPU can fill memory at about 15.75 B/µs, so the
   on-chip crypto profiles deliberately avoid REU DMA for field arithmetic and
   use the REU **only** for the P-256 comb table (`ec_precompute_256`, 16 KB at
-  REU bank 2 offset `$0000`).
+  REU bank 2 offset `$0000`). The client additionally FETCHes that table in
+  256-byte pages for cache validation; no REU DMA is used for field arithmetic.
 - The REU address wraps at the configured size; large transfers should be
   split so `(addr & $07FFFF) + len <= $080000`.
-- C64SSH's probe (`hwcheck.s`) writes a 4-byte signature to REU `$020000`,
+- REU bank 2 uses `$020000`–`$023FFF` for the table, `$024000`–`$02402F`
+  for a 48-byte format/library-version/SHA-256 cache header, and
+  `$027FFC`–`$027FFF` for probe scratch. `src/reu_cache.s` validates every
+  table byte before reuse and rebuilds on any mismatch.
+- C64SSH's probe (`hwcheck.s`) writes a 4-byte signature to REU `$027FFC`,
   clears the RAM buffer, reads it back and compares. With the REU disabled the
   registers are open bus, the DMA does nothing, and the probe fails cleanly.
   Because the probe tests the exact bank the comb table uses, it also accepts
@@ -129,7 +137,7 @@ For C64SSH this is far more than interactive text needs: a full 40×25 screen
 is 2 KB, an SSH record is a few dozen bytes of header/padding per keystroke or
 echo, and the whole handshake is a handful of KB. The 64 MHz CPU is the
 bottleneck, not the network: a single `CHANNEL_DATA` encrypt + echo decrypt +
-80-column redraw is up to ~235k cycles (~4 ms at 64 MHz), and the boot-time
+80-column redraw is up to ~235k cycles (~4 ms at 64 MHz), and a cold-cache
 table build dominates connection setup.
 
 ## 7. Video and the 80-column question
