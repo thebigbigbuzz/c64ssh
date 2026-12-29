@@ -20,7 +20,8 @@
 ;   ssh_kex_set_server_version copy V_S (inptr/inlen) into vs_buf/vs_len
 ;   ssh_kex_build_kexinit      -> tx_buf: SSH_MSG_KEXINIT, saved as I_C
 ;   ssh_kex_parse_kexinit      in: server KEXINIT payload, saved as I_S
-;   ssh_kex_ecdh_init          in: x25_priv_copy; -> tx_buf: SSH_MSG_KEX_ECDH_INIT
+;   ssh_kex_ecdh_prepare       in: x25_priv_copy; -> qc_pre (Q_C), before net_open
+;   ssh_kex_ecdh_init          in: qc_pre; -> tx_buf: SSH_MSG_KEX_ECDH_INIT
 ;   ssh_kex_ecdh_reply         in: SSH_MSG_KEX_ECDH_REPLY payload; computes K, H,
 ;                              session_id, verifies the host signature
 ;   ssh_kex_build_newkeys      -> tx_buf: SSH_MSG_NEWKEYS
@@ -47,7 +48,7 @@
 .import ecdsa_verify_256
 
 .import tx_buf, ic_buf, ic_len, vs_buf, vs_len
-.import ks_buf, ks_len, sig_buf, sig_len, qc_buf, qs_buf
+.import ks_buf, ks_len, sig_buf, sig_len, qc_buf, qs_buf, qc_pre
 .import k_secret, h_buf, session_id, kex_cookie, keys
 .import verify_struct, kex_flags, kex_err, x25_priv_copy
 .import mp_be, hash4, k_mpint, k_mpint_len, kdf_letter
@@ -58,7 +59,7 @@
 .import str_cipher_chacha, str_none, str_strict_kex_s
 .import str_kex_algs, str_hostkey_algs, str_ciphers, str_macs, str_comp
 
-.export ssh_kex_reset, ssh_kex_set_server_version
+.export ssh_kex_reset, ssh_kex_set_server_version, ssh_kex_ecdh_prepare
 .export ssh_kex_build_kexinit, ssh_kex_parse_kexinit
 .export ssh_kex_ecdh_init, ssh_kex_ecdh_reply, ssh_kex_build_newkeys
 .export ssh_kex_derive_keys, ssh_kex_derive_transport_keys, ssh_kdf
@@ -564,12 +565,16 @@ ssh_kex_parse_kexinit:
     jmp kex_wire_fail
 
 ; ---------------------------------------------------------------------------
-; ssh_kex_ecdh_init
-; in: x25_priv_copy (32 raw bytes).  Computes Q_C = X25519(priv, 9).
-; out: tx_buf = SSH_MSG_KEX_ECDH_INIT || string Q_C; tx_len = 37.
-;      x25_scalar holds the clamped scalar for the later shared-secret step.
+; ssh_kex_ecdh_prepare
+; in: x25_priv_copy (32 raw bytes, fresh from rng_fill)
+; out: qc_pre = Q_C = X25519(priv, 9); x25_scalar clamped for the shared
+;      secret step; C=0 ok, C=1 all-zero Q_C (KEX_ERR_SHARED)
+; Called BEFORE net_open: the base-point scalar multiplication costs ~7 s at
+; 64 MHz, and a server with a short LoginGraceTime (e.g. 20 s) closes the
+; connection if authentication has not completed in time, so the work is done
+; before the TCP connection exists and does not count against that window.
 ; ---------------------------------------------------------------------------
-ssh_kex_ecdh_init:
+ssh_kex_ecdh_prepare:
     ; copy raw private scalar into the library's x25_scalar buffer
     lda #<x25_priv_copy
     sta srcp
@@ -586,11 +591,7 @@ ssh_kex_ecdh_init:
     jsr mem_copy
 
     jsr x25519_base       ; clamps x25_scalar, x25_result = Q_C (32 BE-LE bytes)
-    lda x25_result
-    ora x25_result+1
-    ora x25_result+2
-    ora x25_result+3
-    ; full all-zero check
+    ; full all-zero check (RFC 7748)
     lda #0
     ldy #31
 @chk:
@@ -603,10 +604,33 @@ ssh_kex_ecdh_init:
     sec
     rts
 @ok:
-    ; qc_buf = x25_result
     lda #<x25_result
     sta srcp
     lda #>x25_result
+    sta srcp+1
+    lda #<qc_pre
+    sta dstp
+    lda #>qc_pre
+    sta dstp+1
+    lda #32
+    sta len16
+    lda #0
+    sta len16+1
+    jsr mem_copy
+    clc
+    rts
+
+; ---------------------------------------------------------------------------
+; ssh_kex_ecdh_init
+; in: qc_pre (computed before the TCP connection by ssh_kex_ecdh_prepare)
+; out: tx_buf = SSH_MSG_KEX_ECDH_INIT || string Q_C; tx_len = 37;
+;      qc_buf = Q_C (for the exchange hash H).
+; ---------------------------------------------------------------------------
+ssh_kex_ecdh_init:
+    ; qc_buf = qc_pre
+    lda #<qc_pre
+    sta srcp
+    lda #>qc_pre
     sta srcp+1
     lda #<qc_buf
     sta dstp
@@ -618,6 +642,20 @@ ssh_kex_ecdh_init:
     sta len16+1
     jsr mem_copy
 
+    ; an all-zero Q_C must be rejected (RFC 7748); prepare already checked
+    ; it, this keeps the KEX failure path (C=1 -> result 4) identical
+    lda #0
+    ldy #31
+@qchk:
+    ora qc_buf,y
+    dey
+    bpl @qchk
+    bne @qok
+    lda #KEX_ERR_SHARED
+    sta kex_err
+    sec
+    rts
+@qok:
     ; build payload: byte 30 || string Q_C (32)
     lda #<tx_buf
     sta wp

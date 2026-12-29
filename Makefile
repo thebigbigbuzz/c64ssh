@@ -92,8 +92,8 @@ EMU        := $(BUILD)/emu6502
 #   build/c64ssh80.prg   80x25 monochrome client   (menu 2/3/4, 5; amber CRT)
 CLIENT_SRCS_FULL := c64ssh ssh_transport terminal render keyboard client_data \
                     client_buffers client_zp chacha_zp ssh_net hwcheck \
-                    reu_cache amber ssh_cipher ssh_kex ssh_pubkey ssh_wire \
-                    ssh_strings login ssh_zp
+                    reu_cache hostkeys amber ssh_cipher ssh_kex ssh_pubkey \
+                    ssh_wire ssh_strings login ssh_zp
 CLIENT_SRCS_40   := $(filter-out amber,$(CLIENT_SRCS_FULL))
 # Link order matters: c64ssh.o first so BOOT lands at $0801 (BASIC SYS 2061).
 CLIENT40_OBJS := $(addprefix $(BUILD)/40/,$(addsuffix .o,$(CLIENT_SRCS_40)))

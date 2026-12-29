@@ -395,11 +395,20 @@ def main() -> int:
 
     work = Path(tempfile.mkdtemp(prefix="c64hw_"))
     server = tc.LocalSshd(work, bind=lan_ip, stock=True)
+    # The 80-column build gets its own sshd (new port + new host key): after
+    # the 40-col run accepts the TOFU prompt the host key is remembered in
+    # REU bank 3, which survives the PRG reload, so the same host:port would
+    # print "(known host)" and skip the prompt.  A fresh host:port keeps the
+    # 80-col run on the TOFU path.
+    work80 = work / "srv80"
+    work80.mkdir()
+    server80 = tc.LocalSshd(work80, bind=lan_ip, stock=True)
     try:
         print(f"  starting stock-config sshd on {lan_ip}:{server.port} ...")
         server.setup()
+        server80.setup()
         prg40, lbl40 = tc.build_client(work, work / "build40", "40")
-        prg80, lbl80 = tc.build_client(work, work / "build80", "80")
+        prg80, lbl80 = tc.build_client(work80, work / "build80", "80")
 
         # ---------------- 40x25 colour build --------------------------
         labels = dict(tc.parse_labels(lbl40))
@@ -443,7 +452,6 @@ def main() -> int:
               f"({time.time() - t0:.1f}s)")
         shell_echo(dev, labels, t0, 40)
         wait_log_count(server, "Accepted publickey", 0)
-        accepted = server.log_text().count("Accepted publickey")
         print("  PASS 40-col build: sshd log Accepted publickey")
 
         # ---------------- 80x25 monochrome build ---------------------
@@ -478,7 +486,7 @@ def main() -> int:
         cols, rows = screen(dev, labels)
         assert cols == 80, f"80-col login form is {cols} columns, want 80"
         assert any(f"Host:     {lan_ip}" in r for r in rows), "\n".join(rows)
-        assert any(f"Port:     {server.port}" in r for r in rows), "\n".join(rows)
+        assert any(f"Port:     {server80.port}" in r for r in rows), "\n".join(rows)
         assert any("User:     " in r for r in rows), "\n".join(rows)
         assert any("Password: (none)" in r for r in rows), "\n".join(rows)
         assert not any("Auth:" in r for r in rows), "\n".join(rows)
@@ -502,12 +510,13 @@ def main() -> int:
         print(f"  PASS 80-col amber (matrix $70) + KEX (stock KEXINIT) + TOFU "
               f"prompt ({time.time() - t1:.1f}s)")
         shell_echo(dev, labels, t1, 80)
-        wait_log_count(server, "Accepted publickey", accepted)
+        wait_log_count(server80, "Accepted publickey", 0)
         print("  PASS 80-col build: sshd log Accepted publickey")
         print("  PASS real C64 Ultimate end-to-end SSH (both builds)")
         return 0
     finally:
         server.stop()
+        server80.stop()
         shutil.rmtree(work, ignore_errors=True)
 
 

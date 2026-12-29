@@ -33,7 +33,7 @@
 .importzp srcp, dstp, len16
 .importzp cz_a, cz_b, cz_c, cz_d, cz_e, cz_f, cz_p0, cz_p1
 
-.export transport_recv, transport_send, ts_ptr, ts_len
+.export transport_recv, transport_send, transport_reset, ts_ptr, ts_len
 .export RX_OK, RX_NODATA, RX_EOF, RX_ERR, RX_BADAUTH, RX_BADPKT
 
 RX_OK      = 0
@@ -412,6 +412,35 @@ transport_recv:
     sta rx_have
     sta rx_have+1
     lda #RX_BADPKT
+    rts
+
+; ---------------------------------------------------------------------------
+; transport_reset: per-connection transport state, call before net_open.
+;   Sequence numbers start at 0 for every TCP connection and encryption is
+;   off until this connection's NEWKEYS.  Without this a second connection
+;   in the same PRG run (after an accepted host key and a failed auth) would
+;   still have tx_enc/rx_enc = 1 and encrypt its plaintext KEXINIT with the
+;   previous connection's keys - the server sees garbage and hangs up.
+; ---------------------------------------------------------------------------
+transport_reset:
+    lda #0
+    sta tx_enc
+    sta rx_enc
+    sta rx_need
+    sta rx_need+1
+    sta rx_have
+    sta rx_have+1
+    sta rx_total
+    sta rx_total+1
+    sta tr_err
+    sta tx_seq
+    sta tx_seq+1
+    sta tx_seq+2
+    sta tx_seq+3
+    sta rx_seq
+    sta rx_seq+1
+    sta rx_seq+2
+    sta rx_seq+3
     rts
 
 ; ---------------------------------------------------------------------------

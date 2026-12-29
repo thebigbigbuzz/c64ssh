@@ -40,8 +40,14 @@ authentication (`ecdsa-sha2-nistp256` with RFC 6979 deterministic nonces).
   keys, unpinned algorithm lists), which the old 1024-byte `is_buf` rejected
   with `kex_err = KEX_ERR_WIRE` (the real-hardware 'KEX/host key failed.').
   Now only the transport packet limit (`RX_MAX_PLEN`, 1452) bounds it.
-- `ssh_kex_ecdh_init` derives `Q_C` with X25519 and builds
-  `SSH_MSG_KEX_ECDH_INIT` (37 bytes).
+- `ssh_kex_ecdh_prepare` derives `Q_C` with X25519 (`x25519_base` on the raw
+  private scalar `x25_priv_copy`) and stores it in `qc_pre` (32 B in BSS); it
+  rejects the all-zero result. The client calls it **before** opening the TCP
+  socket so the ~7 s base-point multiply at 64 MHz does not count against the
+  server's `LoginGraceTime` (see CLIENT.md). The crypto harness T4 calls it
+  before `ssh_kex_ecdh_init` as well.
+- `ssh_kex_ecdh_init` copies `qc_pre` → `qc_buf` (rejecting all-zero) and
+  builds `SSH_MSG_KEX_ECDH_INIT` (37 bytes).
 - `ssh_kex_ecdh_reply` parses `K_S`, `Q_S`, and the signature blob; rejects
   zero/oversized/non-canonical mpints; computes the shared secret and rejects
   all-zero output; builds the SSH mpint `K`; continues the same SHA-256

@@ -38,7 +38,7 @@
 .endif
 .import net_open, net_close, net_write, net_poll, rng_fill
 .import net_pos, net_len, resp_buf, net_wptr, net_wlen
-.import transport_recv, transport_send, ts_ptr, ts_len
+.import transport_recv, transport_send, transport_reset, ts_ptr, ts_len
 .import rx_msg, rx_payoff, rx_paylen, rx_seq, rx_enc, tx_seq, tx_enc
 .import keys, session_id, tx_buf, ic_buf, ks_buf, ks_len
 .import vs_buf, vs_len
@@ -55,10 +55,11 @@
 .importzp sha2_src, sha2_len
 .import ssh_kex_reset, ssh_kex_set_server_version
 .import ssh_kex_build_kexinit, ssh_kex_parse_kexinit
-.import ssh_kex_ecdh_init, ssh_kex_ecdh_reply, ssh_kex_build_newkeys
+.import ssh_kex_ecdh_prepare, ssh_kex_ecdh_init, ssh_kex_ecdh_reply, ssh_kex_build_newkeys
 .import ssh_kex_derive_transport_keys
 .import ssh_pubkey_prepare, ssh_pubkey_build_request
 .import login_init, login_edit, login_build_request
+.import kh_prompt
 .import lg_method
 .import str_ver_client
 .import w_u8, w_len32, w_str, w_cstr, w_mem, r_u8, r_u32, r_str
@@ -364,9 +365,19 @@ run_connection:
     lda #0
     sta rng_len+1
     jsr rng_fill
-    ; open TCP socket
+    ; Compute our ephemeral public key Q_C BEFORE the TCP connection: X25519
+    ; base-point scalar multiplication takes ~7 s at 64 MHz and would
+    ; otherwise run inside the server's LoginGraceTime window (OpenSSH closes
+    ; a connection whose authentication has not finished in time; some
+    ; servers set LoginGraceTime 20).
+    PUTS s_kex
+    jsr render_dirty
+    jsr ssh_kex_ecdh_prepare
+    ; open TCP socket (fresh per-connection transport state: seq 0, plaintext
+    ; until this connection's NEWKEYS)
     PUTS s_open
     jsr render_dirty
+    jsr transport_reset
     jsr net_open
     cmp #0
     beq @opened
@@ -378,8 +389,6 @@ run_connection:
     lda #3
     jmp @ret
 @ver_ok:
-    PUTS s_kex
-    jsr render_dirty
     jsr kex_phase
     bcs @ret
     PUTS s_auth
@@ -569,7 +578,7 @@ recv_fail:
 ; ---------------------------------------------------------------------------
 ; version exchange (RFC 4253 section 4.2)
 ; ---------------------------------------------------------------------------
-var_line: .byte "SSH-2.0-C64U_SSH_0.4.0", $0D, $0A
+var_line: .byte "SSH-2.0-C64U_SSH_0.4.1", $0D, $0A
 var_line_e:
 
 ; net_getc: read one raw byte from the socket; C=1 on EOF/error
@@ -825,26 +834,10 @@ tofu_prompt:
     lda #>hostkey_b64
     sta t_pp+1
     jsr t_puts
-    PUTS s_tofu2
-    jsr render_dirty
-@wait:
-    jsr kbd_wait_ascii
-    bcc @no
-    cmp #'y'
-    beq @yes
-    cmp #'Y'
-    beq @yes
-    cmp #'n'
-    beq @no
-    cmp #'N'
-    beq @no
-    jmp @wait
-@yes:
-    clc
-    rts
-@no:
-    sec
-    rts
+    ; known-host memory (REU bank 3) + prompt: a host:port whose key was
+    ; accepted before does not prompt again; a changed key warns first;
+    ; C=0 accept, C=1 reject (hostkeys.s kh_prompt)
+    jmp kh_prompt
 
 ; ---------------------------------------------------------------------------
 ; base64 of the 32-byte hostkey_hash -> hostkey_b64 (43 chars + NUL)
@@ -1557,7 +1550,7 @@ ssh_key_d:    SSH_EMIT_KEY_D
 ; (The 40-column build boots straight into the login form in login.s.)
 s_menu:
     .byte $0D, $0A
-    .byte "  C64SSH 0.4.0 - C64 Ultimate SSH", $0D, $0A
+    .byte "  C64SSH 0.4.1 - C64 Ultimate SSH", $0D, $0A
     .byte $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
     .byte "   2=80x25 green   3=80x25 amber", $0D, $0A
@@ -1586,8 +1579,7 @@ s_chan:
     .byte "Opening channel...", $0D, $0A, 0
 s_tofu1:
     .byte $0D, $0A, "Host key:", $0D, $0A, "SHA256:", 0
-s_tofu2:
-    .byte $0D, $0A, $0D, $0A, "Trust this host key? (Y/N) ", 0
+
 s_res_hdr:
     .byte $0D, $0A, 0
 s_press_key:

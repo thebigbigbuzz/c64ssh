@@ -39,7 +39,8 @@
 
 .import ssh_kex_reset, ssh_kex_set_server_version
 .import ssh_kex_build_kexinit, ssh_kex_parse_kexinit
-.import ssh_kex_ecdh_init, ssh_kex_ecdh_reply, ssh_kex_build_newkeys
+.import ssh_kex_ecdh_prepare, ssh_kex_ecdh_init, ssh_kex_ecdh_reply
+.import ssh_kex_build_newkeys
 .import ssh_kex_derive_keys
 
 .import tx_buf, ic_buf, ic_len, vs_buf, vs_len
@@ -50,6 +51,7 @@
 .import ssh_pubkey_prepare, ssh_pubkey_sign, ssh_pubkey_build_request
 
 .export tin_kexinit, tin_kexinit_len, tin_reply, tin_reply_len
+.export qc_pre
 .export tin_reply_bad, tin_reply_bad_len, tout_kex_bad
 .export tin_vs, tin_vs_len, tin_xscalar_a, tin_xscalar_b, tin_verify
 .export tout_sha, tout_xpub_a, tout_xpub_b, tout_xshared
@@ -69,6 +71,7 @@ tin_vs:           .res 255
 tin_vs_len:       .res 2
 tin_xscalar_a:    .res 32
 tin_xscalar_b:    .res 32
+qc_pre:           .res 32   ; Q_C precomputed by ssh_kex_ecdh_prepare
 tin_verify:       .res 160
 tout_sha:         .res 32
 tout_xpub_a:      .res 32
@@ -328,7 +331,13 @@ start:
     jmp @kex_fail
 :
 
-    ; client ephemeral key: x25_priv_copy is injected directly by the runner
+    ; client ephemeral key: x25_priv_copy is injected directly by the runner.
+    ; The client precomputes Q_C (ssh_kex_ecdh_prepare) before connecting;
+    ; ssh_kex_ecdh_init then only copies it and builds ECDH_INIT.
+    jsr ssh_kex_ecdh_prepare
+    bcc :+
+    jmp @kex_fail
+:
     jsr ssh_kex_ecdh_init
     bcc :+
     jmp @kex_fail

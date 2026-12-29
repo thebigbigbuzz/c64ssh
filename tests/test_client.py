@@ -857,8 +857,9 @@ class MockSshd:
 # ---------------------------------------------------------------------------
 CLIENT_OBJS = ["c64ssh", "ssh_transport", "terminal", "render", "keyboard",
                "client_data", "client_buffers", "client_zp", "chacha_zp",
-               "ssh_net", "hwcheck", "reu_cache", "amber", "ssh_cipher", "ssh_kex",
-               "ssh_pubkey", "ssh_wire", "ssh_strings", "login", "ssh_zp"]
+               "ssh_net", "hwcheck", "reu_cache", "hostkeys", "amber",
+               "ssh_cipher", "ssh_kex", "ssh_pubkey", "ssh_wire",
+               "ssh_strings", "login", "ssh_zp"]
 CLIENT_LIBS = ["nistcurves-p256-comb-onchip.a", "x25519.a", "sha2-sha256.a",
                "chacha20poly1305-compact.a"]
 
@@ -1684,7 +1685,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.0 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.1 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -2227,6 +2228,100 @@ def test_reconnect_after_abort() -> None:
 
 
 # ---------------------------------------------------------------------------
+# layer 2g: known-host memory (REU bank 3) skips the repeat TOFU prompt
+# ---------------------------------------------------------------------------
+def test_known_host() -> None:
+    """After the user accepts a host key at the TOFU prompt, (host, port,
+    SHA-256 of K_S) is remembered in REU bank 3: the next connection to the
+    same host:port with the same key from the login form (same PRG, no
+    reload) skips the prompt and goes straight to authentication.  That keeps
+    the handshake inside a server's short LoginGraceTime (the KEX already
+    takes ~15 s on a 64 MHz C64).  The mock server accepts two connections on
+    the same port with the same host key and rejects the password, so the
+    second attempt proves the prompt was skipped only if it reaches
+    USERAUTH (auth_requests == 2) with no key pressed.  A third attempt to a
+    different port is a new host:port and must prompt again.
+
+    Together with attempt 2 this is also the regression test for the
+    per-connection transport reset: after attempt 1 reached NEWKEYS,
+    tx_enc/rx_enc are 1; without transport_reset the next connection would
+    encrypt its plaintext KEXINIT with the old keys and die with
+    'Protocol error / link lost.'."""
+    work = Path(tempfile.mkdtemp(prefix="c64known_"))
+    mock = MockSshd(user="alice", password="s3cret!", accept=False,
+                    connections=2)
+    mock2 = MockSshd(user="alice", password="s3cret!", accept=False,
+                     connections=1)
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+
+        emu = EmuRun(prg, lbl)
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_set_login(emu, "alice", "s3cret!")
+        emu.wait_for("Trust this host key?", timeout=240)
+        emu.tap("y")
+        emu.wait_for("Authentication failed.", timeout=240)
+        emu.wait_for(RESULT_KEY, timeout=60)
+        print("  PASS attempt 1: TOFU accept remembers the host key")
+        emu.tap("x")
+        emu.wait_for(LOGIN_FORM, timeout=60)
+
+        # same host:port, same host key: no prompt, straight to auth
+        emu.tap("return")
+        prompted = False
+        deadline = time.time() + 240
+        txt = ""
+        while time.time() < deadline:
+            txt = flatten(emu.screen_text())
+            if "Trust this host key?" in txt:
+                prompted = True
+                break
+            if "Authentication failed." in txt:
+                break
+            time.sleep(0.05)
+        assert not prompted, \
+            "TOFU prompt shown again for a remembered host:port"
+        assert "Authentication failed." in txt, emu.screen_text()
+        assert len(mock.auth_requests) == 2, mock.auth_requests
+        assert mock.auth_requests[1]["method"] == b"password", mock.auth_requests
+        print("  PASS attempt 2 skips the TOFU prompt and authenticates")
+
+        # different port = new host:port: the prompt must come back
+        emu.tap("x")
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Port")
+        _ui_set_field(emu, "srv_port", 6, str(mock2.port))
+        emu.tap("return")
+        emu.wait_for("Trust this host key?", timeout=240)
+        emu.tap("y")
+        emu.wait_for("Authentication failed.", timeout=240)
+        assert len(mock2.auth_requests) == 1, mock2.auth_requests
+        print("  PASS attempt 3 (new port) prompts again and authenticates")
+        emu.quit()
+        emu = None
+        mock.stop()
+        mock2.stop()
+        assert mock.connections_served == 2, mock.connections_served
+        assert mock.error is None, f"mock server error: {mock.error!r}"
+        assert mock2.error is None, f"mock2 server error: {mock2.error!r}"
+        print("  PASS known-host memory")
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        mock2.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # layer 3: P-256 Lim-Lee comb-table persistence in REU bank 2
 # ---------------------------------------------------------------------------
 REU_BANK2 = 0x020000
@@ -2584,6 +2679,12 @@ def main() -> int:
             test_reconnect_after_abort()
         except AssertionError as e:
             print(f"  FAIL reconnect-after-abort layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_known_host()
+        except AssertionError as e:
+            print(f"  FAIL known-host layer: {e}")
             ok = False
     if ok:
         try:

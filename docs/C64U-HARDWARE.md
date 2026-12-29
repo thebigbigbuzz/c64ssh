@@ -98,6 +98,14 @@ instruction-rate emulator (about 1 G instructions for the emulated handshake).
   for a 48-byte format/library-version/SHA-256 cache header, and
   `$027FFC`–`$027FFF` for probe scratch. `src/reu_cache.s` validates every
   table byte before reuse and rebuilds on any mismatch.
+- REU bank 3 (`$030000`–`$03005B`, 92 bytes) holds the known-host record
+  (`src/hostkeys.s`): magic `C64KHOST`, format version, `srv_host` text,
+  port, SHA-256 of the accepted host key `K_S`, and a SHA-256 over the
+  preceding 60 bytes. It is written with STASH only when the user accepts a
+  host key with `Y` and read with FETCH at the TOFU prompt on every
+  connection. REU contents survive C64U resets and PRG reloads (the bank-2
+  cache does), so the accepted host key is remembered across power-off as
+  long as the REU is enabled; banks 0–2 are used by c64-nist-curves.
 - **The address and length registers advance during a transfer and keep the
   advanced values.** After a block the C64 address (`$DF02/$DF03`) and the REU
   address (`$DF04-$DF06`) point one past the last byte and the length register
@@ -272,6 +280,27 @@ with `K_S‖Q_C‖Q_S‖K`) and bounds a server KEXINIT only by `RX_MAX_PLEN`
 (1452). `tests/test_client.py` now has a stock-config e2e layer whose
 `kexinit_probe` asserts the server KEXINIT payload is >1024 bytes
 (measured 1035 on OpenSSH 10.5).
+
+**LoginGraceTime 20 finding (fixed):** OpenSSH ends any connection whose
+authentication has not finished within `LoginGraceTime` (default 120 s;
+`server.local` had ~20 s). The C64 handshake took ~22–24 s from `net_open`
+(X25519 base ~7 s + X25519 scalarmult/ECDSA verify ~15 s), so the server
+hung up before the password was sent: `Protocol error / link lost.` /
+`Closed during handshake.` Three fixes (see [CLIENT.md](CLIENT.md#short-logingracetime-servers-q_c-precompute-and-known-host-memory)):
+(1) `ssh_kex_ecdh_prepare` computes `Q_C` *before* `net_open` (only ~15.5 s
+of KEX remains after TCP connect); (2) `transport_reset` clears per-connection
+transport state before each connection (a retry after an accepted host key
+otherwise sent its KEXINIT encrypted with the previous connection's keys);
+(3) the accepted host key is stored in REU bank 3 so the next connection to
+the same host:port prints ` (known host)` and skips the TOFU prompt (no
+key-press race inside the grace window; a changed key prints `WARNING: host
+key changed!`). Verified on hardware: local LAN sshd with `LoginGraceTime
+20` — TOFU prompt 15.5 s after connect, `y`, `Failed password` in the sshd
+log (no `Timeout before authentication`); `server.local:22` — prompt at
+24.25 s after RETURN, `Authentication failed.` at 26.87 s; second connect
+skipped the prompt (`(known host)`). If a server's grace time is still too
+short for the first connect, set `LoginGraceTime 120` in `sshd_config` and
+reload sshd.
 
 **Two-build split:** to recover memory the client is built as
 `build/c64ssh40.prg` (40×25 colour: `font8` 1 KB, 3 × 1000-byte grids,

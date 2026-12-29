@@ -124,6 +124,22 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   `net_open` and `net_close` now clear `net_pos`/`net_len`. Verified on the
   device against a stock OpenSSH 10.6 server: attempt 1 reaches TOFU, reject
   (`n`), `net_pos`/`net_len` read back 0, RETURN again reaches TOFU in ~23 s.
+  A fourth hardware finding — **"hanging on authentication"** — was a server
+  `LoginGraceTime` race: OpenSSH closes a connection whose authentication has
+  not finished in time, and `server.local` allows ~20 s while the C64
+  handshake from `net_open` took ~22–24 s. Fixed by computing the ephemeral
+  X25519 public key `Q_C` *before* the TCP socket opens
+  (`ssh_kex_ecdh_prepare`), resetting the per-connection transport state
+  (`transport_reset`, also fixing retries that sent KEXINIT encrypted with
+  the previous connection's keys → `Protocol error / link lost.`), and
+  remembering an accepted host key (`host:port` + SHA-256 of `K_S`) in REU
+  bank 3 (`src/hostkeys.s`) so the next connect shows ` (known host)` and
+  skips the TOFU prompt (a changed key prints `WARNING: host key changed!`).
+  Verified on the device against a LAN sshd with `LoginGraceTime 20` and
+  against `server.local:22` with password auth: the password request reached
+  the server ~16 s after TCP connect (sshd logged `Failed password` for the
+  dummy test password, no timeout), and a second connect skipped the prompt
+  and reached auth again.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a
@@ -305,6 +321,13 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   buffer); the client must clear `net_pos`/`net_len` and attempt 2 from the
   same login form (no PRG reload) must complete a fresh handshake, TOFU and
   password login instead of failing with `Closed during handshake.` /
+  `Protocol error / link lost.`. **Known-host memory layer** (stdlib
+  `MockSshd`): attempt 1 accepts `y` at the TOFU prompt and fails
+  authentication — the accepted key is stored in REU bank 3; attempt 2 to
+  the same host:port must skip the prompt (`(known host)`) and reach
+  authentication, and attempt 3 to a different port must prompt again. This
+  layer also regression-tests `transport_reset`: without it, attempt 2 would
+  encrypt its plaintext KEXINIT with attempt 1's keys and die with
   `Protocol error / link lost.`. **REU cache layer** (no server): a cold zeroed
   bank builds and saves the real 16 KB table; a warm preload must skip
   `ec_precompute_256` and still derive the exact configured public key. Stale
@@ -388,6 +411,8 @@ src/
   ssh_net.s            UCI Network target driver (TCP socket, GET_RANDOM)
   hwcheck.s            C64U prerequisites: $D031 turbo check, REU bank-2 probe
   reu_cache.s          versioned, SHA-256-checked P-256 comb-table REU cache
+  hostkeys.s           known-host memory (host, port, K_S hash) in REU bank 3;
+                       kh_check / kh_store / kh_prompt ((known host), WARNING)
   amber.s              UCI Control palette: GET/SET_PALETTE_COLOR, restore
   terminal.s           VT100/ANSI parser + 40x25/80x25 cell grid
   render.s             VIC-II hires bitmap renderer (40-col colour, 80-col mono)
@@ -483,9 +508,11 @@ build/                 generated (fonts/, cards/, preview/, *.prg, *.map, *.lbl,
    on-hardware timings (cold P-256 table build ≈ 32 s at 64 MHz, cached rebuild
    avoidance, KEX, per-keystroke latency). Verify cache survival over a real
    C64U reset and a full power cycle.
-2. Persist host keys (`known_hosts`-style) instead of TOFU every connection.
+2. Known-host memory holds one `(host, port, key)` record in REU bank 3
+   (accepted keys skip the TOFU prompt and a changed key warns). A
+   `known_hosts`-style list or import would be a natural extension.
 3. Optional protocol width: rekeying, Ed25519/RSA host and user keys,
-   `known_hosts` import, password/keyboard-interactive auth, scrollback or
+   `known_hosts` import, keyboard-interactive auth, scrollback or
    IL/DL terminal support.
 4. Run `m0_uci.prg` on hardware as well if a standalone UCI timing check is
    wanted (real DNS/TCP timing, FPGA fence timing, READ_SOCKET 40 ms empty

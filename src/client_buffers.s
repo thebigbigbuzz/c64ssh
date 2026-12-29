@@ -172,3 +172,11 @@ rng_seed:       .res 32
 .export auth_user, auth_priv
 auth_user:      .res 64       ; user name (NUL-terminated, edited at runtime)
 auth_priv:      .res 32       ; user private key (copied from ssh_key_d)
+
+; --- precomputed ephemeral X25519 public key Q_C ------------------------------
+; Computed by ssh_kex_ecdh_prepare BEFORE the TCP socket is opened (the base
+; point multiply takes ~7 s at 64 MHz; doing it before connecting keeps it out
+; of the server's LoginGraceTime window).  Lives outside BSS_UNION so the
+; version exchange (vs_buf) cannot clobber it.
+.export qc_pre
+qc_pre:         .res 32

@@ -18,7 +18,10 @@ login form, where the server IPv4 address and port are also edited at runtime;
 the public-key userauth code in `src/ssh_pubkey.s` is kept in the tree but
 **hidden from the UI for now** — `login_init` forces `lg_method = 1`),
 `chacha20-poly1305@openssh.com` session records, and an interactive pty shell
-over the UCI Network target. The 80-column build additionally has the amber
+over the UCI Network target. A host key accepted at the TOFU prompt is
+remembered per host:port in REU bank 3 (`src/hostkeys.s`): the next connection
+to the same server skips the prompt (and warns if the key has changed). The
+80-column build additionally has the amber
 CRT palette override through the C64 Ultimate's UCI Control target
 (`src/amber.s` is linked into `c64ssh80` only).
 
@@ -34,9 +37,9 @@ with `-D BUILD40` / `-D BUILD80` (`src/render.s`, `src/c64ssh.s`,
 | File | Role |
 |---|---|
 | `src/c64ssh.s` | Boot, main menu, profile select, connection flow (`run_connection`), version exchange, `kex_phase`, `tofu_prompt`, `auth_phase`, `channel_phase`, `session_loop`, `send_keys`, message dispatch (`session_msg`), result screen, strings |
-| `src/ssh_transport.s` | SSH binary packet protocol: `transport_send` / `transport_recv`, padding rules, sequence numbers, strict-KEX sequence reset, AEAD/EtM length handling |
+| `src/ssh_transport.s` | SSH binary packet protocol: `transport_send` / `transport_recv`, `transport_reset` (per-connection state: ciphers off, sequence numbers 0 — called before `net_open`), padding rules, sequence numbers, strict-KEX sequence reset, AEAD/EtM length handling |
 | `src/ssh_cipher.s` | OpenSSH `chacha20-poly1305@openssh.com` record cipher glue (length key / payload key, Poly1305 tag, nonce = seq) |
-| `src/ssh_kex.s` | KEXINIT, X25519 ECDH, exchange hash `H`, mpint `K`, host-signature verification, RFC 4253 KDF A–F, NEWKEYS |
+| `src/ssh_kex.s` | KEXINIT, X25519 ECDH (`ssh_kex_ecdh_prepare` computes the ephemeral public key `Q_C` before the TCP connection opens; `ssh_kex_ecdh_init` builds `ECDH_INIT` from it), exchange hash `H`, mpint `K`, host-signature verification, RFC 4253 KDF A–F, NEWKEYS |
 | `src/ssh_pubkey.s` | User public-key blob, RFC 6979 ECDSA P-256 signing, `SSH_MSG_USERAUTH_REQUEST` |
 | `src/login.s` | **Login form** (boot screen of the 40-col build, after the profile choice in the 80-col build): Host, Port, User, Password (no Auth row), IPv4/port validation (`srv_validate`, `sp_num`), and password authentication: `login_init`, `login_edit` + `lg_key`/`lg_render`/`lg_ret`, `login_build_request` (`SSH_MSG_USERAUTH_REQUEST` method `password`, RFC 4252 §8) |
 | `src/ssh_wire.s` | SSH wire encode/decode (`w_u8`, `w_u32`, `w_str`, `w_mpint_be32`, `r_u32`, `r_str`, `r_mpint32`, …) |
@@ -44,11 +47,12 @@ with `-D BUILD40` / `-D BUILD80` (`src/render.s`, `src/c64ssh.s`,
 | `src/ssh_net.s` | UCI Network target driver: IDENTIFY, OPEN_TCP, READ_SOCKET, WRITE_SOCKET, CLOSE_SOCKET, GET_RANDOM, timeouts |
 | `src/hwcheck.s` | C64U prerequisites: `$D031` turbo-register readback (`print_turbo_hint`, shown on the login form and the 80-col chooser) and REU bank-2 STASH/FETCH probe (`check_prereqs`, result code 12); 80-col-only `print_menu` profile chooser |
 | `src/reu_cache.s` | Versioned P-256 comb-table cache in REU bank 2; full-table SHA-256 validation and header store (`comb_cache_valid`, `comb_cache_store`) |
+| `src/hostkeys.s` | Known-host memory in REU bank 3 (`KH_REC` 92 bytes): `kh_check` (KH_NONE / KH_MATCH / KH_CHANGED), `kh_store`, and `kh_prompt` (the TOFU prompt, `(known host)`, `WARNING: host key changed!`); code and strings live in the `CLIENT_HIGH2` segment (HIGH) |
 | `src/amber.s` | UCI Control target palette: `GET_PALETTE`, `SET_PALETTE_COLOR` (colour 7 → `FF B0 00`), restore / `RESET_PALETTE` (80-column build only) |
 | `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes, scrolling, DEC graphics, UTF-8 → Latin-1 |
 | `src/render.s` | VIC-II hires bitmap renderer, conditional per build: `-D BUILD40` keeps only the 8×8 glyph path with per-cell fg/bg (`r_expand40`/`r_draw40`, `font8`); `-D BUILD80` keeps only the 4×8 glyph path with one theme (`r_expand4`/`r_draw80`/`r_xtab`, `font4`). Dirty-row incremental redraw; writes the bitmap character-major as the VIC fetches it (8 contiguous bytes per cell, `bitmap + row*320 + col*8 + py`; `r_cell_ptr`/`r_blit8`) |
 | `src/keyboard.s` | CIA1 matrix scanner, edge detection, 10 Hz auto-repeat, key map to ANSI/VT byte sequences, C= + RUN/STOP disconnect |
-| `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`, incl. `auth_user`, `auth_priv`) |
+| `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`, incl. `auth_user`, `auth_priv`, `qc_pre` 32 B for the precomputed `Q_C`) |
 | `src/client_data.s` | KEX/auth buffers (`BSS_UNION`, at `$F500` in the 40-col build and `$F8E8` in the 80-col build), compact transport `keys[128]` (KDF C/D), session ID, tx buffer |
 | `src/client_zp.s`, `src/chacha_zp.s`, `src/ssh_zp.s` | Zero-page allocations (`$84`–`$BA`) |
 | `src/c64ssh.cfg` | ld65 memory map |
@@ -81,7 +85,7 @@ in BSS2 (`hw_flags`/`reu_probe` live at the end of the BSS2 area).
 | LOW | `$0801`–`$1FFF` | Boot stub, `client_main`/connection flow (`CLIENT_LOW`), terminal parser (`TERM_CODE`), cipher glue (`CIPHER_CODE`); always visible |
 | BITMAP | `$2000`–`$3F3F` | VIC-II hires bitmap (8000 B = 25 rows × 40 cells × 8 bytes, character-major: cell `(row, col)` pixel row `py` at `$2000 + row*320 + col*8 + py`; $3F40–$3FFF is never fetched) |
 | SPARE | `$3F40`–`$3FFF` | Bitmap tail: `CLIENT_SPARE` — login-form UI (`login_init`, `lg_draw`, `lg_rows`, `lg_render`, `lg_value`, `lg_ret`) |
-| HIGH | `$4000`–`$9BFF` | Crypto libraries, fonts, public-key code, one-time crypto/cache initialization; the two alignment holes in front of the `$100`-aligned `LIB_X25519_DATA` (`$4D53`–`$4DFF`) and `LIB_NISTCURVES_TABLES` (`$84A3`–`$84FF`) hold `CLIENT_HIGHB` (`lg_put`, `lg_key`, `lg_del`) / `CLIENT_HIGHC` (`lg_esc`); `CLIENT_HIGH` ends with `lg_mask` and `c64ssh.s` code |
+| HIGH | `$4000`–`$9BFF` | Crypto libraries, fonts, public-key code, one-time crypto/cache initialization; the two alignment holes in front of the `$100`-aligned `LIB_X25519_DATA` (`$4D53`–`$4DFF`) and `LIB_NISTCURVES_TABLES` (`$84A3`–`$84FF`) hold `CLIENT_HIGHB` (`lg_put`, `lg_key`, `lg_del`) / `CLIENT_HIGHC` (`lg_esc`); `CLIENT_HIGH` ends with `lg_mask` and `c64ssh.s` code, followed by `CLIENT_HIGH2` (known-host memory, `hostkeys.s`) |
 | SQTAB | `$9C00`–`$9FFF` | Shared quarter-square multiply table, rebuilt at boot by `mul_tables_init` |
 | BANK | `$A000`–`$CFFF` | ChaCha20-Poly1305 library, KEX/transport/net/render/keyboard/amber/REU-cache code, RODATA, persistent data |
 | BSS | `$E000`–`$FFF9` | Terminal grid, packet buffers, crypto union |
@@ -93,10 +97,10 @@ End of each area and bytes left free (from `build/c64ssh40.map` /
 
 | Area | Range | 40-col build ends / free | 80-col build ends / free |
 |---|---|---|---|
-| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FD0` / 48 B | `$1FF4` / 11 B |
-| HIGH (`CLIENT_HIGH`) | `$4000`–`$9BFF` | `$99FF` / 512 B (`font8` 1 KB linked; `font4` absent) | `$97FF` / 1024 B (`font4` 512 B linked; `font8` absent) |
-| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CB52` / ~1197 B | `$CE20` / ~480 B |
-| BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / ~1207 B | `$FF29` / 208 B |
+| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FAF` / 80 B | `$1FD3` / 44 B |
+| HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9BB3` / 76 B (`font8` 1 KB linked; `font4` absent) | `$99B3` / 588 B (`font4` 512 B linked; `font8` absent) |
+| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CBAC` / 1107 B | `$CE7C` / 387 B |
+| BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / 1208 B | `$FF29` / 208 B |
 
 BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
 
@@ -119,6 +123,9 @@ BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
   exchange hash is streamed into SHA-256 straight from `rx_pkt` (see below).
 - Persistent KEX/auth data (`APP`): `session_id` 32, `keys` 128 (KDF C/D,
   64 B each), `pubkey_blob` 128, `tx_buf` 320.
+- `qc_pre` 32 B at the end of BSS (`client_buffers.s`): the precomputed
+  X25519 ephemeral public key `Q_C`. It lives outside `BSS_UNION` so the
+  version exchange (`vs_buf`) cannot clobber it before `ECDH_INIT` is built.
 - Authentication identity and server address edited in `login.s`:
   `srv_host` (16-byte writable text buffer in RODATA: `SSH_HOST` + slack) and
   `srv_port` (6 bytes: `SSH_PORT_STR` + slack) hold the NUL-terminated
@@ -218,12 +225,18 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    `ec_precompute_256` only on a miss → (public-key mode only) user public-key
    derivation; password mode skips it, saving the ~12 s P-256 key derivation;
    the private key copy from `ssh_config.inc` is only used by public-key auth →
-   open TCP socket (both `net_open` and `net_close` reset `net_pos`/`net_len`
-   to 0 so the UCI receive buffer is empty at the start of every connection:
-   bytes left unread by an aborted attempt — TOFU reject, auth failure,
-   disconnect, timeout — can never be replayed as the next connection's
-   server banner or packets) → **version exchange**
-   (`SSH-2.0-C64U_SSH_0.4.0`) → **`kex_phase`**: send KEXINIT
+   **`ssh_kex_ecdh_prepare`**: generate the ephemeral X25519 public key `Q_C`
+   now, *before* the TCP socket exists (the base-point multiply takes ~7 s at
+   64 MHz; doing it before connecting keeps it out of the server's
+   `LoginGraceTime` window — see "Short LoginGraceTime servers" below) →
+   `transport_reset` (ciphers off, `tx_seq`/`rx_seq`/`rx_have`/`rx_need`/
+   `rx_total`/`tr_err` zeroed, so a second connection in the same PRG run
+   starts in plaintext again) → open TCP socket (both `net_open` and
+   `net_close` reset `net_pos`/`net_len` to 0 so the UCI receive buffer is
+   empty at the start of every connection: bytes left unread by an aborted
+   attempt — TOFU reject, auth failure, disconnect, timeout — can never be
+   replayed as the next connection's server banner or packets) → **version
+   exchange** (`SSH-2.0-C64U_SSH_0.4.1`) → **`kex_phase`**: send KEXINIT
    (`curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com`;
    host key `ecdsa-sha2-nistp256`; cipher `chacha20-poly1305@openssh.com`;
    MAC `hmac-sha2-256`; compression `none`), receive server KEXINIT, send
@@ -233,8 +246,13 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    see "Exchange hash streaming" in §2; a server KEXINIT is bounded only by
    `RX_MAX_PLEN`), verify the
    P-256 host signature over `SHA256(H)`, **TOFU prompt** showing
-   `SHA256:` fingerprint (base64 of `SHA256(K_S)`), send NEWKEYS, derive the
-   production transport KDF C/D (strict KEX resets sequence numbers at NEWKEYS).
+   `SHA256:` fingerprint (base64 of `SHA256(K_S)`): `kh_prompt` looks the
+   host up in the known-host memory (REU bank 3) — a never-seen host shows
+   `Trust this host key? (Y/N) `, an accepted host:port with the same key
+   prints ` (known host)` and goes straight on (no key press), and a changed
+   key prints `WARNING: host key changed!` before asking. `Y` also stores the
+   record. Then send NEWKEYS, derive the production transport KDF C/D (strict
+   KEX resets sequence numbers at NEWKEYS).
    The REU cache occupies `$020000`–`$023FFF` (16 KB table),
    `$024000`–`$02402F` (48-byte header), and `$027FFC`–`$027FFF` (probe
    scratch). The header contains the `C64P256` identity, cache format,
@@ -270,6 +288,64 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    the result screen shows `Disconnected.` (any other return maps to a message
    in `r_messages`). Any printable key returns to the login form (40-col
    build, fields kept) or the profile chooser (80-col build).
+
+### Short LoginGraceTime servers, Q_C precompute, and known-host memory
+
+OpenSSH closes a connection whose authentication has not completed within
+`LoginGraceTime` (default 120 s, but some servers set it to **20 s**; the
+user's `server.local` does). On a 64 MHz C64 the handshake is slow: the
+X25519 base-point multiply (`ssh_kex_ecdh_prepare`, ~7 s) used to run after
+`net_open`, and the rest of KEX (scalar multiply, ECDSA host-signature
+verification, key derivation) is another ~8 s, so the connection was being
+closed at ~20 s before authentication could start → `Protocol error / link
+lost.` or `Closed during handshake.`.
+
+Three changes fixed the "hanging on authentication" report:
+
+1. **`Q_C` is computed before the socket is opened.** `run_connection` calls
+   `ssh_kex_ecdh_prepare` (stores `qc_pre` in BSS) before `net_open`, so the
+   ~7 s base-point multiply is outside the server's grace window. Only
+   ~15.5 s of KEX remains after the TCP connection exists, and the password
+   `USERAUTH_REQUEST` reaches the server at ~16 s. `ssh_kex_ecdh_init` only
+   copies `qc_pre` → `qc_buf` (and re-checks for the all-zero shared secret).
+   The screen order is `Key exchange...` → `Opening socket...` → `Host key:`.
+2. **`transport_reset` before every connection.** After a connection that
+   reached NEWKEYS, `tx_enc`/`rx_enc` stay 1 and `tx_seq`/`rx_seq` keep
+   their values. Without the reset, the next connection in the same PRG run
+   encrypted its plaintext KEXINIT with the *previous* connection's keys, so
+   the server saw garbage and hung up (`Protocol error / link lost.`).
+   `transport_reset` (in `ssh_transport.s`) zeroes `tx_enc`, `rx_enc`,
+   `rx_need`, `rx_have`, `rx_total`, `tr_err`, `tx_seq[0..3]`, `rx_seq[0..3]`;
+   `run_connection` calls it just before `net_open`.
+3. **Known-host memory in REU bank 3** (`src/hostkeys.s`). The window after
+   the `Host key:` prompt appears is only a few seconds on a 20 s server
+   (~4.5 s), so a human `Y` is tight on the first connect. After `Y` the
+   client stores a 92-byte record in REU bank 3 offset 0 (banks 0–2 belong to
+   c64-nist-curves):
+
+   | Offset | Size | Field |
+   |---|---|---|
+   | +0 | 8 | magic `"C64KHOST"` |
+   | +8 | 1 | format version (1) |
+   | +9 | 1 | reserved (0) |
+   | +10 | 16 | host text (`srv_host`, NUL padded) |
+   | +26 | 2 | port (little-endian) |
+   | +28 | 32 | SHA-256 of the host key blob `K_S` (`hostkey_hash`) |
+   | +60 | 32 | SHA-256 over bytes +0..+59 (rejects partial/garbage REU) |
+
+   `kh_check` returns `KH_NONE` (no valid record for this host:port),
+   `KH_MATCH` (same key → ` (known host)`, no prompt, no key press),
+   `KH_CHANGED` (same host:port, different key → `WARNING: host key changed!`
+   then the prompt). The record is written with the REU STASH command
+   (`$90`) only on `Y`; `rx_pkt` is the 92-byte DMA staging buffer (dead at
+   that point; `resp_buf` is not safe because it can hold already-buffered
+   packets). REU contents survive C64U resets and PRG reloads, so on a real
+   device the second connection to the same server skips the prompt entirely
+   — verified on hardware against `server.local:22` (first connect: prompt at
+   ~15.5 s after TCP connect, `Y` at ~15.6 s, password auth at ~16 s;
+   second connect: `SHA256:… (known host)` and straight to auth). If the
+   server's grace time is still too short for the first-accept flow, raise it
+   on the server (`LoginGraceTime 120` in `sshd_config`, then reload sshd).
 
 ### Protocol details verified against OpenSSH 10.5
 
@@ -396,9 +472,15 @@ default** on the C64U:
    `4` white) and then shows the same form. The Host field is active first:
    check/edit Host and Port (defaults come from `ssh_config.inc`), move to
    User and type the password, then `RETURN` validates and connects.
-   Accept the host-key fingerprint at the TOFU prompt (`Y`), and type
-   commands. C= + RUN/STOP disconnects; any key returns to the login form
-   (40-col) or the profile chooser (80-col).
+   Accept the host-key fingerprint at the TOFU prompt (`Y`) — compare it
+   with `ssh-keygen -lf` out of band the first time; on a server with a short
+   `LoginGraceTime` (e.g. 20 s) answer **promptly** (~4 s after the prompt
+   appears), or raise `LoginGraceTime` to 120 on the server. The accepted key
+   is remembered in REU bank 3, so later connections to the same host:port
+   print ` (known host)` and skip the prompt (a changed key prints
+   `WARNING: host key changed!`). Then type commands. C= + RUN/STOP
+   disconnects; any key returns to the login form (40-col) or the profile
+   chooser (80-col).
 6. Amber (`3`, `c64ssh80` only) requires firmware with the UCI Control palette
    commands (`GET_PALETTE`/`SET_PALETTE_COLOR`); otherwise it uses stock
    yellow.
@@ -407,14 +489,22 @@ If the REU is enabled while the client is at the login form (the C64U menu
 can be opened at any time and pauses the program), simply press `RETURN`
 again: the REU probe runs on every connection attempt.
 
-Host-key trust is trust-on-first-use only: the fingerprint is shown and must
-be compared out of band (e.g. `ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub`)
-— there is no known_hosts file.
+Host-key trust is trust-on-first-use: the fingerprint is shown the first time
+and must be compared out of band (e.g. `ssh-keygen -lf
+/etc/ssh/ssh_host_ecdsa_key.pub`). One accepted key is remembered in REU
+bank 3 (per host:port); there is no `known_hosts` file — clearing the record
+means running the client on a device with REU bank 3 cleared (or overwriting
+REU bank 3), after which the prompt returns.
 
 ## 8. Known limitations
 
 - No rekeying (`SSH_MSG_KEXINIT` during a session shows "Rekey not
-  supported"), no `known_hosts` persistence, no compression (`none`).
+  supported"), no compression (`none`). Known-host memory holds a single
+  `(host, port, key)` record in REU bank 3 (not a `known_hosts` list); REU
+  contents are lost if the device's REU is disabled/cleared.
+- Servers with a very short `LoginGraceTime` need a quick `Y` on the first
+  connect (the ~15.5 s handshake leaves only a few seconds); the remembered
+  host key removes that race on later connects.
 - Host keys: `ecdsa-sha2-nistp256` only (no Ed25519/RSA). User keys:
   `ecdsa-sha2-nistp256` only — and public-key userauth is hidden from the UI
   for now (password login only; the code stays in the build and is enabled
@@ -495,6 +585,15 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   prompt again (not `Closed during handshake.` / `Protocol error / link
   lost.`), accept `y`, authenticate by password and open the session (two
   connections served, one completed session).
+  **Known-host memory layer** (stdlib `MockSshd`, no sshd needed): attempt 1
+  reaches the TOFU prompt, accepts `y` and ends on `Authentication failed.`
+  (the record is now in REU bank 3); attempt 2 to the same host:port from the
+  login form (same PRG, no reload) must **not** prompt and must reach
+  authentication (`auth_requests == 2`); attempt 3 to a different port
+  (Port field edited on the form) is a new host:port and must prompt again.
+  Attempt 2 is also the regression test for `transport_reset` (without it
+  the second connection would encrypt its KEXINIT with the first connection's
+  keys and die with `Protocol error / link lost.`).
   **Profiles layer** (no server): boots each build with the mock UCI device.
   `c64ssh40`: boots in 40 columns straight into the login form with **no
   display-profile chooser** and no settings block (no `Select display
@@ -521,6 +620,22 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   password-only, so both real-sshd layers enable the retained (hidden)
   public-key path with a RAM-only `lg_method = 0` write (the emulator's
   `poke`); the password path is covered by the MockSshd layer.
+- `tests/test_hw_c64u.py` (real hardware) gives the 80-col build its own
+  sshd (fresh port and host key), because the 40-col run's accepted host key
+  is remembered in REU bank 3 across the PRG reload; a fresh host:port keeps
+  the 80-col run on the TOFU prompt path.
+- Hardware verification of the "hanging on authentication" fix (C64 Ultimate
+  at `c64u.local`, firmware 1.2.1s2p24):
+  * local LAN sshd with `LoginGraceTime 20`: TOFU prompt 15.5 s after TCP
+    connect, `y` accepted, `Authentication failed.` (wrong test password) —
+    sshd logged `Failed password for user`, no `Timeout before
+    authentication`; a second connect from the login form printed
+    ` (known host)` and reached auth with no prompt.
+  * the user's `server.local:22`: same result — TOFU prompt at 24.25 s after
+    RETURN (15.5 s after `Opening socket...`), `y` → `Authentication failed.`
+    at 26.87 s; second connect: `SHA256:<redacted>… (known host)` → auth with no
+    prompt. The remembered fingerprint matches `ssh-keyscan -t ecdsa
+    server.local` (`SHA256:<redacted>`).
 - `tests/test_crypto.py` — SHA-256, X25519, ECDSA verification, full KEX
   transcript/H/KDF, RFC 6979 signing and `USERAUTH_REQUEST` against a
   pure-Python oracle.
