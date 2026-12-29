@@ -1000,9 +1000,11 @@ def _cell_colors(emu: EmuRun, needle: str) -> list[int] | None:
 # build/emu6502 models the VIC-II at picture level ($D011/$D016/$D018/$DD00
 # and `frame FILE` renders the 320x200 hires bitmap the chip would fetch).
 # These helpers compare that picture with the client's terminal model and
-# decode the text the user actually sees, so a wrong bitmap layout (the VIC
-# wants it row-interleaved: 40 bytes per pixel row, 320 per character row)
-# or a wrong VIC mode fails the test instead of only checking term_chars.
+# decode the text the user actually sees, so a wrong bitmap layout (a hires
+# cell is 8 contiguous bytes, bitmap + row*320 + col*8 + py, exactly like a
+# character fetch) or a wrong VIC mode fails the test instead of only
+# checking term_chars.  The emulator's VIC model and the renderer could drift
+# together, so test_vic_display also pins the bitmap bytes in memory.
 FONT8_BIN = BUILD / "fonts" / "font8x8_c64_128.bin"
 FONT4_BIN = BUILD / "fonts" / "font4x8_c64_128.bin"
 
@@ -1185,8 +1187,10 @@ def _vic_settle(emu: EmuRun) -> list[list[int]]:
 def test_vic_display() -> None:
     """The VIC-II picture the emulator renders from the client's memory and
     registers is the terminal screen: hires bitmap mode on (D011=$3B),
-    $D016=$08, $D018=$18, VIC bank 0, bitmap stored row-interleaved; the
-    40-col menu and the 80-col mono profiles all decode to the same text."""
+    $D016=$08, $D018=$18, VIC bank 0, bitmap stored character-major (8
+    contiguous bytes per cell); the 40-col menu and the 80-col mono profiles
+    all decode to the same text.  The bitmap bytes themselves are checked
+    too, so the emulator model cannot drift along with the renderer."""
     work = Path(tempfile.mkdtemp(prefix="c64vic_"))
     emu: EmuRun | None = None
     try:
@@ -1215,6 +1219,31 @@ def test_vic_display() -> None:
         assert "Select display profile" in txt, f"menu not readable on the VIC picture:\n{txt}"
         assert "5 = Login settings" in txt, f"login line missing on the VIC picture:\n{txt}"
         print("  PASS 40-col VIC picture matches the terminal and is readable")
+
+        # The layout itself, independent of the emulator's VIC model: the VIC
+        # reuses its character fetch for hires bitmaps, so a cell is 8
+        # consecutive bytes (bitmap + row*320 + col*8 + py).  A 40-bytes-per-
+        # pixel-row layout scrambles every glyph on the real chip.  Pin the
+        # whole title row byte for byte.
+        f8 = FONT8_BIN.read_bytes()
+        chars = emu.dump(emu.labels["term_chars"], 40 * 25)
+        attrs = emu.dump(emu.labels["term_attr"], 40 * 25)
+        want = bytearray()
+        for c in range(40):
+            ch, at = chars[40 + c], attrs[40 + c]
+            idx = ch - 0x20 if 0x20 <= ch <= 0x9F else 0x7F
+            g = list(f8[idx * 8:idx * 8 + 8])
+            if at & 2:
+                g = [(v | (v >> 1)) & 0xFF for v in g]
+            if at & 4:
+                g[7] = 0xFF
+            want += bytes(g)
+        got = emu.dump(0x2000 + 320, 320)
+        assert got == bytes(want), (
+            "bitmap row 1 is not character-major (bitmap + row*320 + col*8 + "
+            "py): the VIC-II fetches a hires cell as 8 consecutive bytes, like "
+            "a character; got " + got[:32].hex() + " want " + bytes(want)[:32].hex())
+        print("  PASS bitmap layout: cell = 8 contiguous bytes (character-major)")
 
         # 80-col profiles: green, amber, white; then back to 40-col colour.
         for key, theme, label in (("2", 0xD0, "green"), ("3", 0x70, "amber"),

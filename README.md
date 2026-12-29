@@ -193,9 +193,12 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   that renders the 320×200 hires bitmap the chip would fetch), and the test
   asserts that picture — every pixel of the 40-column menu and of the 80-col
   green/amber/white screens — equals the terminal model and decodes back to
-  the readable screen text.  This is what catches bitmap-layout bugs: the VIC
-  wants the bitmap row-interleaved (40 bytes per pixel row, 320 bytes per
-  character row), not character-major.  `build/emu6502` also models the
+  the readable screen text.  This is what catches bitmap-layout bugs: a VIC-II
+  hires cell is 8 contiguous bytes, `bitmap + row*320 + col*8 + py` (the chip
+  reuses its character fetch), not 40 bytes per pixel row - that scrambles
+  every glyph on real hardware.  The same test also pins the bitmap bytes in
+  memory so the emulator model and the renderer cannot drift together.
+  `build/emu6502` also models the
   PLA gate on the CPU port (`$01`): with LORAM=HIRAM=0 the whole
   `$D000-$DFFF` I/O area is plain RAM, which is what an `$01 = $34` boot
   stub gets on real hardware (VIC/CIA/REU/UCI all unreachable, the screen

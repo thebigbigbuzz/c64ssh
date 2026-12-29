@@ -153,13 +153,19 @@ second VIC, no additional video mode and no extended VIC registers**, so the
 - 40×25 with 8×8 glyphs and per-cell foreground/background colour through the
   1000-byte colour matrix at `$0400`.
 
-The hires bitmap is stored the way the VIC-II fetches it: row-interleaved,
-40 bytes per pixel row and 320 bytes per character row, so pixel row `py` of
-cell `(row, col)` lives at `$2000 + row*320 + py*40 + col` (`r_blit8` in
-`src/render.s`). A character-major layout (8 contiguous bytes per glyph) looks
-right in a naive memory dump but produces scrambled glyphs on a real VIC-II;
-`build/emu6502` therefore models the VIC-II picture (`frame FILE`) and the
-tests check the picture the chip would show, not just the terminal grid.
+The hires bitmap is stored the way the VIC-II fetches it: the chip reuses its
+character fetch for bitmap cells, so a cell is **8 consecutive bytes**, one per
+pixel row — pixel row `py` of cell `(row, col)` lives at
+`$2000 + row*320 + col*8 + py` (`r_cell_ptr`/`r_blit8` in `src/render.s`).
+That is character-major, the same addressing as the character modes. A
+40-byte-per-pixel-row layout ("row-interleaved") looks tidier in a memory dump
+but every glyph comes out sliced across cells on real hardware — the
+second C64U photo showed exactly that: the correct menu layout with the ink
+of each row smeared into full-width bands, which is what a character-major
+fetch of a row-interleaved bitmap produces. `build/emu6502` models the VIC-II
+picture (`frame FILE`) with the character-major fetch, and `test_vic_display`
+also pins the bitmap bytes in memory so the emulator and the renderer cannot
+drift together again.
 
 ### The CPU-port (`$01`) trap — real-hardware only
 

@@ -2,9 +2,12 @@
 ; render.s - VIC-II hires bitmap terminal renderer (40x25 colour / 80x25 mono)
 ;
 ; VIC bank 0: screen matrix $0400, bitmap $2000, screen byte = (fg<<4)|bg.
-; The hires bitmap is stored the way the VIC fetches it: row-interleaved,
-; 40 bytes per pixel row, 320 bytes per character row; glyph row py of
-; cell (row, col) is at BITMAP + row*320 + py*40 + col (r_blit8).
+; The hires bitmap is stored the way a VIC-II fetches a character cell: the
+; eight pixel-row bytes of one cell are CONTIGUOUS, so glyph row py of
+; cell (row, col) is at BITMAP + row*320 + col*8 + py (r_blit8) - the same
+; char-major addressing the VIC uses for character modes.  (A 40-byte per
+; pixel-row layout looks tidier in a memory dump but every glyph comes out
+; scrambled on real hardware.)
 ; Dirty rows (t_dirty bit mask) are redrawn on demand; the cursor cell is
 ; drawn reversed (bit0 of the cell attribute toggled).  The renderer tracks
 ; the last drawn cursor position and marks old/new cursor rows dirty by
@@ -525,14 +528,8 @@ r_draw40:
     ; glyph -> r_buf
     lda cz_a
     jsr r_expand40
-    ; r_buf -> bitmap cell (VIC hires layout: 40 bytes per pixel row)
-    lda cz_p1
-    clc
-    adc r_col
-    sta cz_q
-    lda cz_p1+1
-    adc #0
-    sta cz_q+1
+    ; r_buf -> bitmap cell: cell address = row base + col*8
+    jsr r_cell_ptr
     jsr r_blit8
     ; advance screen matrix pointer
     inc cz_p0
@@ -548,27 +545,40 @@ r_draw40:
     jmp @loop
 
 ; ---------------------------------------------------------------------------
-; r_blit8: r_buf[0..7] -> VIC hires bitmap cell at (cz_q), stride 40 bytes
-;   The VIC fetches a hires bitmap row-interleaved: 40 bytes per pixel
-;   row, 320 bytes per character row.  A glyph's row py lives at
-;   bitmap + row*320 + py*40 + col.
+; r_cell_ptr: cz_q = cz_p1 + r_col*8 (address of the bitmap cell's first
+;   byte: BITMAP + row*320 + col*8)
+; ---------------------------------------------------------------------------
+r_cell_ptr:
+    lda #0
+    sta cz_q+1
+    lda r_col
+    asl a
+    rol cz_q+1
+    asl a
+    rol cz_q+1
+    asl a
+    rol cz_q+1
+    clc
+    adc cz_p1
+    sta cz_q
+    lda cz_q+1
+    adc cz_p1+1
+    sta cz_q+1
+    rts
+
+; ---------------------------------------------------------------------------
+; r_blit8: r_buf[0..7] -> VIC hires bitmap cell at (cz_q), 8 consecutive bytes
+;   The VIC-II fetches a hires bitmap cell exactly like a character: eight
+;   consecutive bytes, one per pixel row.  Glyph row py of cell (row, col)
+;   therefore lives at bitmap + row*320 + col*8 + py.
 ; ---------------------------------------------------------------------------
 r_blit8:
-    ldx #0
+    ldy #7
 @l:
-    ldy #0
-    lda r_buf,x
+    lda r_buf,y
     sta (cz_q),y
-    lda cz_q
-    clc
-    adc #40
-    sta cz_q
-    bcc @n
-    inc cz_q+1
-@n:
-    inx
-    cpx #8
-    bne @l
+    dey
+    bpl @l
     rts
 
 ; ---------------------------------------------------------------------------
@@ -762,7 +772,7 @@ r_draw80:
     sta cz_q+1
     lda cz_a
     jsr r_expand4
-    ; combine nibbles into r_buf, then blit the cell (stride 40)
+    ; combine nibbles into r_buf, then blit the cell (8 contiguous bytes)
     ldy #0
 @comb:
     lda r_buf,y
@@ -775,13 +785,7 @@ r_draw80:
     iny
     cpy #8
     bne @comb
-    lda cz_p1
-    clc
-    adc r_col
-    sta cz_q
-    lda cz_p1+1
-    adc #0
-    sta cz_q+1
+    jsr r_cell_ptr
     jsr r_blit8
     inc r_col
     lda r_col

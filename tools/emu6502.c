@@ -22,8 +22,10 @@
  *     border/background colours) as a 320x200 PPM using the UCI palette.
  *     Character modes fetch glyphs from the `--charrom FILE` image when the
  *     character base is $1000/$1800 (the C64 character ROM), else from RAM.
- *     This is what catches renderer layout bugs: the bitmap must be stored
- *     row-interleaved (40 bytes per pixel row), not character-major.
+ *     This is what catches renderer layout bugs: a hires bitmap cell is 8
+ *     consecutive bytes (bitmap + row*320 + col*8 + py), exactly like a
+ *     character fetch - NOT 40 bytes per pixel row, which scrambles every
+ *     glyph on a real VIC-II.
  *   - the CPU port ($01) PLA gate for $D000-$DFFF: with LORAM=HIRAM=0 the
  *     whole I/O area is plain RAM (CHAREN is ignored), so an $01 = $34 boot
  *     stub leaves the VIC/CIA/REU/UCI unreachable on a real C64/C64U.  That
@@ -1047,8 +1049,12 @@ static int vic_frame(const char *path) {
                 uint8_t bits = 0;
                 uint8_t fg = 0, cellbg = bg[0];
                 if (bmm) {
-                    /* hires/multicolour bitmap: row-interleaved, 40 bytes per row */
-                    bits = mem[(uint16_t)(bmp + r * 320 + py * 40 + c) & 0xFFFF];
+                    /* hires/multicolour bitmap: the VIC reuses its character
+                     * fetch, so a cell is 8 consecutive bytes, one per pixel
+                     * row: bitmap + row*320 + col*8 + py (char-major).  A
+                     * 40-bytes-per-pixel-row layout scrambles every glyph on
+                     * real hardware. */
+                    bits = mem[(uint16_t)(bmp + r * 320 + c * 8 + py) & 0xFFFF];
                     fg = sc >> 4;
                     cellbg = sc & 0x0F;
                     if (mcm) {
