@@ -115,7 +115,15 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   advance). The login form was also driven on the device (`machine:input`:
   `cursor_up_down`, `inst_del`, digits, `return`): invalid Host `10.0.0.` →
   `! Bad IP`, invalid Port `99999` → `! Port 1-65535` (form stays open, old
-  port kept), valid Host/Port saved to `srv_host`/`srv_port_num`.
+  port kept), valid Host/Port saved to `srv_host`/`srv_port_num`. A third
+  hardware-only bug was found and fixed: unread bytes of the UCI receive
+  buffer (`resp_buf`/`net_pos`/`net_len`) survived an aborted attempt (TOFU
+  reject, auth failure, disconnect) and were replayed as the next
+  connection's server banner, so every retry without reloading the PRG failed
+  with `Closed during handshake.` or `Protocol error / link lost.`;
+  `net_open` and `net_close` now clear `net_pos`/`net_len`. Verified on the
+  device against a stock OpenSSH 10.6 server: attempt 1 reaches TOFU, reject
+  (`n`), `net_pos`/`net_len` read back 0, RETURN again reaches TOFU in ~23 s.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a
@@ -292,7 +300,12 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   `SSH_MSG_USERAUTH_REQUEST` (method `password`, boolean FALSE, user/password
   from the login form), that password mode skips the public-key derivation,
   that channel data is echoed, and that a rejected password shows
-  `Authentication failed.`. **REU cache layer** (no server): a cold zeroed
+  `Authentication failed.`. **Reconnect-after-abort layer**: attempt 1 is
+  rejected at the TOFU prompt (leaving unread bytes in the UCI receive
+  buffer); the client must clear `net_pos`/`net_len` and attempt 2 from the
+  same login form (no PRG reload) must complete a fresh handshake, TOFU and
+  password login instead of failing with `Closed during handshake.` /
+  `Protocol error / link lost.`. **REU cache layer** (no server): a cold zeroed
   bank builds and saves the real 16 KB table; a warm preload must skip
   `ec_precompute_256` and still derive the exact configured public key. Stale
   library metadata, deterministic garbage, and a table flip behind a valid

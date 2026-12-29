@@ -353,6 +353,16 @@ uci_status_cmp2:
 net_open:
     lda #$FF
     sta sock_handle
+    ; Drop any receive state left over from a previous connection.  The UCI
+    ; receive buffer (resp_buf/net_pos/net_len) survives across attempts, so
+    ; bytes not consumed by an aborted attempt (TOFU reject, auth failure,
+    ; disconnect, timeout) would otherwise be replayed as the first bytes of
+    ; the new connection and corrupt the version exchange / packet stream.
+    lda #0
+    sta net_pos
+    sta net_pos+1
+    sta net_len
+    sta net_len+1
     lda UCI_ID
     cmp #UCI_ID_VALUE
     bne @no_uci
@@ -440,6 +450,13 @@ net_close:
 @done:
     lda #$FF
     sta sock_handle
+    ; Invalidate the receive buffer so nothing from this connection can be
+    ; read after the socket is closed.
+    lda #0
+    sta net_pos
+    sta net_pos+1
+    sta net_len
+    sta net_len+1
     rts
 
 ; ---------------------------------------------------------------------------

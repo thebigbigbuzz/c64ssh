@@ -218,7 +218,11 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    `ec_precompute_256` only on a miss → (public-key mode only) user public-key
    derivation; password mode skips it, saving the ~12 s P-256 key derivation;
    the private key copy from `ssh_config.inc` is only used by public-key auth →
-   open TCP socket → **version exchange**
+   open TCP socket (both `net_open` and `net_close` reset `net_pos`/`net_len`
+   to 0 so the UCI receive buffer is empty at the start of every connection:
+   bytes left unread by an aborted attempt — TOFU reject, auth failure,
+   disconnect, timeout — can never be replayed as the next connection's
+   server banner or packets) → **version exchange**
    (`SSH-2.0-C64U_SSH_0.2`) → **`kex_phase`**: send KEXINIT
    (`curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com`;
    host key `ecdsa-sha2-nistp256`; cipher `chacha20-poly1305@openssh.com`;
@@ -482,6 +486,15 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   `password`, user `alice`, boolean FALSE and password `s3cret!`, that typed
   channel data is echoed back, and that a rejected password ends on the
   `Authentication failed.` result screen.
+  **Reconnect-after-abort layer** (no sshd needed, stdlib `MockSshd` accepting
+  two connections): attempt 1 reaches the TOFU prompt and is rejected (`n` →
+  `Host key not trusted.`), which leaves part of the server's KEXINIT unread
+  in the UCI receive buffer; the test asserts `net_pos == 0` and `net_len == 0`
+  after the abort, then returns to the login form (same PRG, no reload) and
+  presses RETURN: attempt 2 must do a fresh version exchange, reach the TOFU
+  prompt again (not `Closed during handshake.` / `Protocol error / link
+  lost.`), accept `y`, authenticate by password and open the session (two
+  connections served, one completed session).
   **Profiles layer** (no server): boots each build with the mock UCI device.
   `c64ssh40`: boots in 40 columns straight into the login form with **no
   display-profile chooser** and no settings block (no `Select display

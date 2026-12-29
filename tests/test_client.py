@@ -604,11 +604,14 @@ class MockSshd:
     X25519_SECRET = bytes(range(0x40, 0x60))
 
     def __init__(self, user: str = "alice", password: str = "s3cret!",
-                 accept: bool = True) -> None:
+                 accept: bool = True, connections: int = 1) -> None:
         self.port = free_port()
         self.user = user.encode()
         self.password = password.encode()
         self.accept = accept
+        self.connections = connections
+        self.connections_served = 0
+        self.sessions_ok = 0
         self.auth_requests: list[dict] = []
         self.shell_rx = b""
         self.echo = b"C64SSH_PW_OK"
@@ -639,13 +642,26 @@ class MockSshd:
         srv.settimeout(300)
         self._sock = srv
         try:
-            conn, _ = srv.accept()
-            conn.settimeout(300)
-            try:
-                self._session(conn)
-            finally:
-                conn.close()
-        except BaseException as e:      # surfaced by the test via self.error
+            for i in range(self.connections):
+                conn, _ = srv.accept()
+                conn.settimeout(300)
+                try:
+                    self._session(conn)
+                except (EOFError, ConnectionError, OSError) as e:
+                    # The client may abort an attempt (TOFU reject, auth
+                    # failure, disconnect) and reconnect.  Only an abort on
+                    # the last accepted connection is a test failure.
+                    if i == self.connections - 1 and not self._stop:
+                        self.error = e
+                except BaseException as e:  # surfaced by the test via self.error
+                    if not self._stop:
+                        self.error = e
+                else:
+                    self.sessions_ok += 1
+                finally:
+                    conn.close()
+                    self.connections_served += 1
+        except BaseException as e:
             if not self._stop:
                 self.error = e
         finally:
@@ -2139,6 +2155,78 @@ def test_password_auth() -> None:
 
 
 # ---------------------------------------------------------------------------
+# layer 2f: a second connection attempt after an aborted first one
+# ---------------------------------------------------------------------------
+def test_reconnect_after_abort() -> None:
+    """Regression: an aborted attempt must not poison the next connection.
+
+    The UCI receive buffer (resp_buf with net_pos/net_len) survives between
+    connection attempts.  Attempt 1 stops at the TOFU prompt (user answers
+    'n', leaving part of the server's KEXINIT unread in resp_buf); attempt 2
+    from the same login form (same PRG, no reload) must perform a fresh
+    version exchange, reach TOFU again, accept the host key, authenticate by
+    password and open the session.  Before the fix the stale bytes were
+    served as attempt 2's server banner, giving 'Closed during handshake.'
+    or 'Protocol error / link lost.'
+    """
+    work = Path(tempfile.mkdtemp(prefix="c64reconn_"))
+    mock = MockSshd(user="alice", password="s3cret!", connections=2)
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+
+        emu = EmuRun(prg, lbl)
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_set_login(emu, "alice", "s3cret!")
+        emu.wait_for("Trust this host key?", timeout=240)
+        print("  PASS attempt 1 reaches the TOFU prompt")
+        emu.tap("n")
+        emu.wait_for("Host key not trusted.", timeout=120)
+        emu.wait_for(RESULT_KEY, timeout=60)
+        # net_close must discard the unread tail of the receive buffer
+        assert emu.dump(emu.labels["net_pos"], 2) == b"\x00\x00", \
+            "net_pos not reset after an aborted attempt"
+        assert emu.dump(emu.labels["net_len"], 2) == b"\x00\x00", \
+            "net_len not reset after an aborted attempt"
+        print("  PASS TOFU reject clears net_pos/net_len")
+
+        emu.tap("x")
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        # same form, same PRG: RETURN reconnects with the kept fields
+        emu.tap("return")
+        emu.wait_for("Trust this host key?", timeout=240)
+        flat = flatten(emu.screen_text())
+        assert "Closed during handshake" not in flat, emu.screen_text()
+        print("  PASS attempt 2 reaches the TOFU prompt with a fresh handshake")
+
+        emu.tap("y")
+        emu.wait_for("mock$", timeout=240)
+        assert len(mock.auth_requests) == 1, mock.auth_requests
+        assert mock.auth_requests[0]["method"] == b"password", mock.auth_requests
+        assert mock.auth_requests[0]["password"] == b"s3cret!", mock.auth_requests
+        print("  PASS attempt 2 authenticates and opens the session")
+        emu.quit()
+        emu = None
+        mock.stop()
+        assert mock.connections_served == 2, mock.connections_served
+        assert mock.sessions_ok == 1, mock.sessions_ok
+        assert mock.error is None, f"mock server error: {mock.error!r}"
+        print("  PASS reconnect after an aborted attempt")
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # layer 3: P-256 Lim-Lee comb-table persistence in REU bank 2
 # ---------------------------------------------------------------------------
 REU_BANK2 = 0x020000
@@ -2490,6 +2578,12 @@ def main() -> int:
             test_password_auth()
         except AssertionError as e:
             print(f"  FAIL password auth layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_reconnect_after_abort()
+        except AssertionError as e:
+            print(f"  FAIL reconnect-after-abort layer: {e}")
             ok = False
     if ok:
         try:
