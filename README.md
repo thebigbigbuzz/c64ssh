@@ -1,0 +1,333 @@
+# C64SSH — SSH client for the Commodore 64 Ultimate
+
+A native 6502-assembly SSH-2 client for the **Commodore 64 Ultimate (C64U)**, with two
+display profiles built on the VIC-II hires bitmap mode:
+
+| Profile | Grid | Glyph | Colour |
+|---|---|---|---|
+| **Full-colour 40** | 40×25 | 8×8 | 16 foreground × 16 background per cell |
+| **Monochrome 80** | 80×25 | 4×8 | one screen-wide theme, per-character reverse |
+
+The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
+
+## Status
+
+- **Plan:** written and agreed in substance.
+- **M0 video feasibility spike:** complete and emulator-verified.
+  - Source: [src/m0_video.s](src/m0_video.s), linker config: [src/m0_video.cfg](src/m0_video.cfg)
+  - Build: `build/m0_video.prg` (21,505 bytes, BASIC `SYS 2061`, load address `$0801`)
+  - Amber CRT option: key `3` redefines C64 colour 7 to RGB `FF B0 00` via
+    UCI Control `SET_PALETTE_COLOR`, restoring the saved RGB when leaving
+    amber (falls back to stock yellow `$70` when UCI palette commands are
+    unavailable).
+  - Result: [docs/M0.md](docs/M0.md)
+- **M0(a) UCI socket spike:** assembled and mock-verified; hardware run pending.
+  - Source: [src/m0_uci.s](src/m0_uci.s), config: [src/m0_uci_config.inc](src/m0_uci_config.inc)
+  - Build: `build/m0_uci.prg` (6,145 bytes, BASIC `SYS 2061`, load address `$0801`)
+  - Result: [docs/M0-UCI.md](docs/M0-UCI.md)
+- **Crypto, KEX, and public-key auth:** implemented in 6502 assembly and
+  emulator-verified against a pure-Python oracle (`curve25519-sha256`,
+  `ecdsa-sha2-nistp256` host verification, RFC 4253 KDF A–F, RFC 6979
+  `ecdsa-sha2-nistp256` public-key userauth).
+  - Sources: `src/ssh_defs.inc`, `src/ssh_zp.s`, `src/ssh_data.s`,
+    `src/ssh_strings.s`, `src/ssh_wire.s`, `src/ssh_kex.s`, `src/ssh_pubkey.s`
+  - Test build: `build/crypto_test.prg` + `build/emu6502`
+  - Result: [docs/CRYPTO-KEX-AUTH.md](docs/CRYPTO-KEX-AUTH.md)
+- **C64SSH client (SSH-2):** **complete** — `make client` builds
+  `build/c64ssh.prg` (51,201 bytes, load `$0801`, BASIC `SYS 2061`).
+  - Sources: `src/c64ssh.s`, `ssh_transport.s`, `ssh_cipher.s`, `ssh_kex.s`,
+    `ssh_pubkey.s`, `ssh_wire.s`, `ssh_strings.s`, `ssh_net.s`, `amber.s`,
+    `terminal.s`, `render.s`, `keyboard.s`, `client_*.s`; documentation:
+    [docs/CLIENT.md](docs/CLIENT.md)
+  - Features: 40×25 full-colour and 80×25 monochrome profiles (green / amber
+    CRT / white), amber palette override via UCI Control (`FF B0 00`,
+    restored on leaving amber), `curve25519-sha256` KEX, TOFU host-key
+    fingerprint prompt with `ecdsa-sha2-nistp256` verification, RFC 6979
+    `ecdsa-sha2-nistp256` public-key userauth, `chacha20-poly1305@openssh.com`
+    record cipher, pty + shell session, VT100/ANSI terminal, C64 keyboard map,
+    C= + RUN/STOP disconnect.
+  - Verified end-to-end in `build/emu6502` against a real OpenSSH `sshd`
+    (`tests/test_client.py`): menu, 80-column amber profile, KEX, TOFU, auth,
+    shell echo, disconnect, menu return, `Accepted publickey` in the sshd log;
+    plus the four-profile + amber palette restore layer.
+  - C64U hardware prerequisites are checked at runtime ([src/hwcheck.s](src/hwcheck.s)):
+    the boot menu hints when `$D031` is not writable (Turbo Control not
+    `C64U Turbo Registers`), and a connection attempt probes REU bank 2 and
+    stops with setup instructions when the RAM Expansion Unit is disabled.
+  - Configure with `tools/sshconfig.py` (host, port, user, key →
+    `src/ssh_config.inc` + `authorized_keys` line), then `make client`.
+  - C64U specs, required settings and what the hardware does (and does not)
+    do for 80-column mode: [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md).
+- **Remaining hardware checks** (real C64 Ultimate: display legibility on HDMI,
+  UCI timing/fences, UCI palette commands, UCI DOS, REU DMA, `GET_RANDOM`,
+  turbo speed): need a C64 Ultimate. The client targets 64 MHz turbo
+  (`$D031 = $8F`); the one-time P-256 table build is ~32 s at 64 MHz.
+
+The M0 PRGs remain as the standalone feasibility proofs (`m0_video.prg`
+display card, `m0_uci.prg` UCI socket spike).
+
+## Build
+
+Requirements:
+
+- `ca65` and `ld65` from **cc65 2.19** (only used as assembler/linker; the client is pure assembly)
+- Python 3 (standard library only) for font/card generation and previews
+- Optional for the M0 host tests: `py65` (`python3 -m pip install py65`); the
+  crypto test needs only the Python standard library
+
+```sh
+make          # c64ssh.prg, m0_video.prg, m0_uci.prg, crypto/cipher test PRGs, emu6502, previews
+make client   # just build build/c64ssh.prg (the SSH client)
+make test     # every host harness (py65 for M0, emu6502 for crypto/cipher/client/emulator;
+              # the client end-to-end layer needs sshd + ssh-keygen)
+make crypto   # just build build/crypto_test.prg
+make ciphers  # just build build/cipher_test.prg
+make emu      # just build build/emu6502
+make clean
+```
+
+If `ca65`/`ld65` are not on `PATH`, pass `CA65=/path/to/ca65 LD65=/path/to/ld65`.
+
+### Configure and build the SSH client
+
+`src/ssh_config.inc` (server host/port, user name, and the client's ECDSA
+private key) is generated by `tools/sshconfig.py` — edit the tool, not the file.
+It is **git-ignored** because it holds the C64's private key; a fresh clone has
+no such file and `make` creates a default one (placeholder host, new random
+key) on first build. To configure a real server:
+
+```sh
+python3 tools/sshconfig.py --host 192.168.1.10 --port 22 --user alice --new-key \
+        --pub authorized_keys          # or --show
+make client
+```
+
+Add the printed `authorized_keys` line to `~/.ssh/authorized_keys` on the server
+(public-key auth only; no password auth). The include embeds the private key:
+keep it and the built PRG secret. On the C64 Ultimate (all three settings are
+off by default; see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)):
+
+1. **Command Interface** = Enabled (F2 settings, *C64 and Cartridge Settings*).
+2. **RAM Expansion Unit** = Enabled, **REU Size** 256 KB or more — default is
+   2 MB (*Memory & ROMs*); the P-256 comb table is built in REU bank 2.
+3. **Turbo Control** = **C64U Turbo Registers** (*U64 Specific Settings*) so
+   the client's `$D031 = $8F` write takes effect (64 MHz, no badline stalls).
+4. Connect Ethernet or Wi-Fi. Exit the menu and press `Y` to save.
+
+Run `build/c64ssh.prg` from the file browser, pick a profile with `1`–`4`,
+accept the TOFU fingerprint with `Y`, and use the shell; `C=` + `RUN/STOP`
+disconnects and any key returns to the menu. The client checks these settings
+itself: a missing turbo mode adds a hint to the boot menu, and a disabled REU
+stops the connection with the exact menu steps instead of failing inside KEX.
+See [docs/CLIENT.md](docs/CLIENT.md) for the architecture, memory map, keyboard
+map, protocol details, limitations and emulator harness.
+
+### Host verification
+
+`make test` runs the M0 harnesses in [py65](https://github.com/mnaberez/py65)
+(install with `python3 -m pip install py65`; the tests exit with a clear message if
+it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
+
+- [tests/test_m0_video.py](tests/test_m0_video.py) executes the real 6502 code from
+  `$080D`, emulates CIA1 keyboard columns for keys `1`–`4`, and compares the resulting
+  8000-byte bitmap and 1000-byte screen matrix byte-for-byte against the model in
+  `tools/gen_cards.py`. It also checks the VIC configuration registers (`$D011`,
+  `$D016`, `$D018`, `$DD00`, `$D031`, …).
+- [tests/test_m0_uci.py](tests/test_m0_uci.py) runs `m0_uci.prg` against a mock UCI
+  register state machine and Network target, checks the exact commands issued
+  (host, port, request bytes, 512-byte read lengths, close), and compares the full
+  40×25 text screen for the present, short/EOF, and UCI-absent paths.
+- [tests/test_emu6502.py](tests/test_emu6502.py) verifies the emulator itself
+  with Klaus Dormann's NMOS 6502 functional test suite
+  (`tests/kd6502/6502_functional_test.bin`, GPL-3.0 test fixture): every
+  official opcode and addressing mode, binary and decimal ADC/SBC, flags,
+  stack and BRK/RTI. The test loads the 64 KiB image at `$0000`, starts at
+  `$0400` and requires execution to stop at the suite's success self-trap
+  `$3469` (`build/emu6502 --load 0 --trap 0x3469 ... 0x0400`), reporting the
+  instruction count (30,646,176); a deliberately wrong trap address is used
+  as a negative control.
+- [tests/test_crypto.py](tests/test_crypto.py) runs `build/crypto_test.prg`
+  under `tools/emu6502.c` (a fast functional 6502 + minimal REU emulator, built
+  as `build/emu6502`) and checks SHA-256, X25519, ECDSA verify, the full KEX
+  transcript + tampered host signature, KDF A–F, RFC 6979 public-key signing,
+  the signed `SSH_MSG_USERAUTH_REQUEST`, invalid-key rejection, and scalar
+  wiping against a dependency-free pure-Python oracle. No `cryptography`
+  package is needed.
+- [tests/test_cipher.py](tests/test_cipher.py) runs `build/cipher_test.prg` and
+  checks the OpenSSH `chacha20-poly1305@openssh.com` record framing (length
+  key / payload key, sequence number nonce, Poly1305 tag) against a pure-Python
+  oracle, including the worked example from
+  draft-ietf-sshm-chacha20-poly1305-04 and packets across the Poly1305 chunk
+  boundary; a tampered tag must be rejected.
+- [tests/test_client.py](tests/test_client.py) runs the real client
+  `build/c64ssh.prg` in `build/emu6502` with the mock UCI device. **Hardware
+  checks layer** (no server): simulates a default C64U with `--no-turbo`
+  (`$D031` reads `$FF`) and `--no-reu` (`$DF00`–`$DF0A` open bus), checks the
+  turbo hint on the boot menu and the REU-disabled setup message after a
+  profile is chosen (the client must not attempt KEX without a REU).
+  **Profiles layer** (no server): boots to the menu, walks the four display profiles and
+  checks the resulting `t_cols` and the mock Control-target palette (colour 7
+  → `FF B0 00` on profile 3, restored when leaving amber), plus the failed-
+  connection result screen. **End-to-end layer** (real OpenSSH `sshd` on
+  127.0.0.1 with an ECDSA host key and a fresh user key): 80-column amber
+  profile, `curve25519-sha256` KEX, TOFU fingerprint prompt, public-key auth,
+  shell prompt, `echo C64SSH_OK` echoed back, C= + RUN/STOP → `Disconnected.`
+  result screen → back to the menu, and `Accepted publickey` in the sshd log.
+  It builds its own client PRG with a temporary `ssh_config.inc` and never
+  touches `src/ssh_config.inc`; the end-to-end part is skipped when no
+  `sshd`/`ssh-keygen` is found (`--no-e2e` runs the profiles layer only).
+
+`tests/test_m0_video.py` also exercises the amber palette path against a mock
+UCI Control target (palette supported, palette unknown, and UCI absent).
+
+The preview PNGs are generated from the same model, and `build/preview/emu_*.png` are
+rendered from the emulated C64 RAM; the M0 card PNGs are identical by SHA-256.
+
+## Run the M0 test card on a C64 Ultimate
+
+1. Copy `build/m0_video.prg` to a USB/SD volume visible to the Ultimate.
+2. Run it from the Ultimate file browser (or `LOAD "M0_VIDEO.PRG",8,1` then `RUN`).
+3. Keys:
+   - `1` — 40×25 full-colour card (8×8 font, 16×16 fg/bg matrix, box drawing, attributes)
+   - `2` — 80×25 monochrome card, green theme (`$D0`)
+   - `3` — 80×25 monochrome card, amber CRT theme (`$FFB000` via UCI palette
+     command when supported, otherwise stock yellow `$70`)
+   - `4` — 80×25 monochrome card, white theme (`$F0`)
+
+For 64 MHz operation, set **Turbo Control = C64U Turbo Registers** (or Turbo Enable
+Bit) in the Ultimate menu. The PRG writes `$D031 = $8F` (64 MHz + badline/sprite CPU
+stalls disabled); the register write is ignored otherwise. The card still works at
+1 MHz, only slower (a full 80-column redraw is ~1.7 s at 1 MHz).
+
+### UCI socket spike (`build/m0_uci.prg`)
+
+1. In the Ultimate menu enable **Command Interface** and connect the network.
+2. Copy `build/m0_uci.prg` to USB/SD and run it.
+3. It shows `UCI: present, ID=$C9`, connects to `example.com:80`, sends
+   `GET / HTTP/1.0`, reads the response in 512-byte `READ_SOCKET` requests, closes
+   the socket, and displays the status lines plus the first 18 lines of text.
+4. To change host/port/path edit [src/m0_uci_config.inc](src/m0_uci_config.inc)
+   and run `make` again. Setting `UCI_PORT 22` against an SSH server displays its
+   `SSH-2.0-...` banner.
+5. With Command Interface disabled it shows the exact menu setup instructions.
+
+On real hardware the program writes `$0380 = $A5` immediately before halting (a
+cassette-buffer test sentinel); everything else is normal C64 memory.
+
+## Repository layout
+
+```
+SSH-CLIENT-PLAN.md     authoritative software plan
+README.md              this file
+Makefile               ca65/ld65 build, font/card generation, host test
+
+src/
+  m0_video.s           M0 dual-profile video test card + amber palette support
+  m0_video.cfg         ld65 memory layout for the M0 PRG
+  m0_uci.s             M0(a) UCI socket spike (6502 assembly)
+  m0_uci_config.inc    host / port / request path for the UCI spike
+  m0_uci.cfg           ld65 memory layout for the UCI spike PRG
+  ssh_defs.inc         SSH-2 message IDs, limits, status codes
+  ssh_zp.s             application zero page ($84–$BA)
+  ssh_data.s           KEX transcript, auth, signing, HMAC/DRBG buffers
+  ssh_strings.s        algorithm/version strings, P-256 n / p / n/2
+  ssh_wire.s           SSH wire encode/decode + canonical mpint parser
+  ssh_kex.s            KEXINIT, X25519 ECDH, H, host-key verify, KDF A–F
+  ssh_pubkey.s         public-key prepare, RFC 6979 sign, USERAUTH_REQUEST
+  ssh_transport.s      SSH binary packet layer, AEAD/EtM padding, seq, strict KEX
+  ssh_cipher.s         chacha20-poly1305@openssh.com record cipher glue
+  ssh_net.s            UCI Network target driver (TCP socket, GET_RANDOM)
+  hwcheck.s            C64U prerequisites: $D031 turbo check, REU bank-2 probe
+  amber.s              UCI Control palette: GET/SET_PALETTE_COLOR, restore
+  terminal.s           VT100/ANSI parser + 40x25/80x25 cell grid
+  render.s             VIC-II hires bitmap renderer (40-col colour, 80-col mono)
+  keyboard.s           CIA1 matrix scan, repeat, key map, C=+RUN/STOP disconnect
+  c64ssh.s             client boot, menu, flow, KEX/auth/channel/session loops
+  c64ssh.cfg           ld65 memory map for the client PRG
+  client_buffers.s     BSS layout (terminal grid, buffers, state)
+  client_data.s        KEX/auth data, keys, union scratch
+  client_zp.s          client zero page; chacha_zp.s cipher ZP
+  ssh_config.inc       GENERATED by tools/sshconfig.py (host/port/user/key)
+  crypto_test.s        vector-driven test harness (T1–T8)
+  ssh_client.cfg       unified ld65 layout for crypto/KEX/test builds
+
+tools/
+  make_fonts.py        font sources -> font8x8_c64.bin (2 KB) + font4x8_c64.bin (1 KB)
+  gen_cards.py         card definitions, render model, PNG previews, card binaries
+  sshconfig.py         generate ssh_config.inc + authorized_keys line
+  emu6502.c            fast functional 6502 + minimal REU + mock UCI emulator (tests);
+                       --no-reu / --no-turbo simulate a default C64U
+  fonts/               pinned font sources + licences (see tools/fonts/README.md)
+
+tests/
+  test_m0_video.py     py65-based byte-exact renderer/register/palette test
+  test_m0_uci.py       py65 + mock UCI state machine socket-spike test
+  test_emu6502.py      Klaus Dormann 6502 functional test against emu6502
+  test_crypto.py       emu6502 + pure-Python crypto/KEX/public-key oracle
+  test_cipher.py       emu6502 + OpenSSH ChaCha20-Poly1305 record-cipher oracle
+  test_client.py       profiles/amber palette + end-to-end vs a real sshd
+  kd6502/              Klaus Dormann 6502 functional test fixture (GPL-3.0)
+
+docs/
+  CLIENT.md            client architecture, memory map, usage, limitations
+  C64U-HARDWARE.md     C64U specs, required settings, what helps 80-column
+  M0.md                M0 video results, memory map, timing, next steps
+  M0-UCI.md            M0(a) UCI socket spike results and hardware checklist
+  CRYPTO-KEX-AUTH.md   crypto/KEX/public-key design, verification, limits
+
+vendor/crypto/         vendored c64-x25519, c64-sha2, c64-nist-curves and
+                       c64-ChaCha20-Poly1305 archives (+ provenance/rebuild
+                       notes in vendor/crypto/README.md)
+
+THIRD-PARTY-NOTICES.md font, crypto, c64-https and test-fixture attributions
+
+build/                 generated (fonts/, cards/, preview/, *.prg, *.map, *.lbl,
+                       vectors/, emu6502)
+```
+
+## M0 results in brief
+
+- Both profiles use one 320×200 hires bitmap at `$2000` and a 1000-byte screen matrix
+  at `$0400`; screen byte = `(fg << 4) | bg`; colour RAM is unused.
+- **40×25 colour:** 8×8 glyphs; per-cell fg/bg; reverse swaps colour nibbles; bold
+  thickens glyph; underline sets row 7.
+- **80×25 mono:** 4×8 glyphs; two characters share each 8-pixel colour cell; the
+  whole matrix is one theme byte; reverse/bold transform the 4-bit nibble and
+  underline sets row 7 — no colour clash by construction.
+- **Fonts:** both generated as 256 glyphs: ASCII, DEC Special Graphics (`0x80`–`0x9F`),
+  Latin-1 (`0xA0`–`0xFF`). The 8×8 font is 2 KB; the 4×8 font is 1 KB packed
+  (two row nibbles per byte).
+- **Timing (emulated 6502 cycles, 64 MHz, badlines off):** full 40-col redraw
+  ≈ 445k cycles (≈ 6.9 ms); full 80-col redraw ≈ 1.70M cycles (≈ 26.6 ms, including
+  the display-off blanking interval). A full 80-col redraw therefore does **not** fit
+  one PAL frame; the production renderer needs incremental dirty-cell updates.
+- **VICE is not installed on this machine**; the py65 harness is the automated runtime
+  check. A visual check on real C64U HDMI output (especially 4×8 legibility) is still
+  needed.
+
+## Font sources and licences
+
+- `tools/fonts/font8x8_*.h` — Daniel Hepper's `font8x8`, **public domain** (based on
+  Marcel Sondaar / IBM VGA fonts, public domain).
+- `tools/fonts/atari800-normal.bdf` — Atari800 4×8-oriented font, permissive licence
+  requiring the notice to be preserved; see `tools/fonts/atari800-LICENSE.txt` and the
+  BDF header.
+
+## Next steps
+
+1. **Hardware run of `build/c64ssh.prg` on a C64 Ultimate**: enable Command
+   Interface, the RAM Expansion Unit (RAM & ROMs) and Turbo Control =
+   C64U Turbo Registers (64 MHz), connect to an OpenSSH server, confirm the TOFU
+   fingerprint matches `ssh-keygen -lf`, public-key login, interactive typing
+   and 40-column colour / 80-column monochrome legibility over HDMI, the amber
+   palette override (`3`) and restore, and measure the on-hardware timings
+   (one-time P-256 table build ≈ 32 s at 64 MHz, KEX, per-keystroke latency).
+2. Cache the P-256 comb table in REU bank 2 to skip the one-time
+   `ec_precompute_256` cost; persist host keys (`known_hosts`-style) instead of
+   TOFU every connection.
+3. Optional protocol width: rekeying, Ed25519/RSA host and user keys,
+   `known_hosts` import, password/keyboard-interactive auth, scrollback or
+   IL/DL terminal support.
+4. Run `m0_uci.prg` on hardware as well if a standalone UCI timing check is
+   wanted (real DNS/TCP timing, FPGA fence timing, READ_SOCKET 40 ms empty
+   read, `GET_RANDOM`, UCI DOS, REU DMA).

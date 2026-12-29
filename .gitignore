@@ -1,0 +1,9 @@
+.DS_Store
+build/
+__pycache__/
+*.o
+
+# Generated C64SSH identity: contains the C64's ECDSA private key. Never commit.
+# `make` creates a default one (fresh key, placeholder host) if it is missing.
+src/ssh_config.inc
+authorized_keys

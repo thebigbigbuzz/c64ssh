@@ -1,0 +1,178 @@
+# Commodore 64 Ultimate hardware and what it means for C64SSH
+
+Research summary of the **Commodore 64 Ultimate (C64U)** hardware and firmware
+features that C64SSH can use, what it cannot use, and the settings the client
+requires. Sources are listed at the end; measurements taken by others are
+marked as such.
+
+## 1. Specification summary
+
+| Component | C64U |
+|---|---|
+| Core | AMD Xilinx Artix-7 FPGA implementing the C64 (6510 + VIC-II + SID + CIA) |
+| Turbo | CPU speed 1 MHz … **64 MHz** (index 15), register-controlled in the *C64U Turbo Registers* mode |
+| Memory | 128 MB DDR2 (16 MB system RAM, 16 MB REU, 16 MB GeoRAM, remainder RAM disk); 16 MB NOR flash |
+| Video | HDMI 1080p (50 Hz PAL / 60 Hz NTSC), DVI-compatible, "virtually zero-lag"; analog 8-pin DIN (CVBS / S-Video / RGB). **No second VIC, no extra video mode, no extended VIC registers** |
+| Audio | 2× SID sockets plus UltiSID (FPGA SID); 3.5 mm line-out (not a headphone amp per the manual) and optical S/PDIF |
+| Keyboard | 66-key mechanical (Gateron Pro 3.0), **N-key rollover**, macros, RGB lighting |
+| Storage | 3× USB-A 2.0, 1× USB-C (~10 MB/s), microSD (1-bit SPI, 25 Mbit/s), FAT/FAT32/exFAT; .D64/.D71/.D81/.G64/.T64/.TAP/.PRG/.ROM/ISO-9660; Ultimate-II+ functionality, DMA loader |
+| Network | 100 Mbps Ethernet (measured: about **600 kB/s over TCP**), built-in Wi-Fi (FPGA link limited to 5 Mbit/s, measured about **300 kB/s over TCP**) |
+| Expansion emulation | REU (1700/1764/1750 register set at `$DF00`–`$DF0A`, 128 KB … 16 MB), Command Interface (UCI, `$DF1C`–`$DF1F`), 6551 ACIA mapping, runtime 16-colour palette |
+
+The only 6502-visible memory is still the 64 KB C64 address space plus the REU
+and the I/O registers; the 128 MB of DDR2 is split internally (system, REU,
+GeoRAM, RAM disk).
+
+## 2. Settings C64SSH requires (all off by default)
+
+| C64U menu setting | Default | Required value | Why | Client check |
+|---|---|---|---|---|
+| **Command Interface** (`C64 and Cartridge Settings`) | Disabled | **Enabled** | Network target (TCP), Control target (amber palette), `GET_RANDOM` | `$DF1D == $C9`; failure → result code 1 with setup text |
+| **RAM Expansion Unit** (`Memory & ROMs`) | Disabled | **Enabled** | P-256 Lim-Lee comb table lives in REU bank 2 | 4-byte STASH/FETCH probe at REU `$020000`; failure → result code 12 with setup text |
+| **REU Size** (`Memory & ROMs`) | 2 MB | **256 KB or larger** (2 MB default is fine) | Table is REU bank 2 offset `$0000`–`$3FFF` (needs addresses ≥ `$020000`) | same probe |
+| **Turbo Control** (`U64 Specific Settings`) | Off | **C64U Turbo Registers** | Client writes `$D031 = $8F` = 64 MHz + badline/sprite stalls off; the write is ignored unless a registers mode is selected | `$D031` readback ≠ `$FF` after the write; failure → hint on the boot menu |
+
+Menu paths follow the C64U firmware 1.2.x naming: the C64U menu opens with
+the Multi Function Switch (tap up); `F2` opens *All settings*; after changing
+an option, exit the menu and press `Y` to save. The **Command Interface** and
+**RAM Expansion Unit** items are in the *C64 and Cartridge Settings* /
+*Memory & ROMs* groups; **Turbo Control** is in the *U64 Specific Settings*
+store (the C64U 1.2.1 label for the registers mode is **`C64U Turbo
+Registers`**, not `U64 Turbo Registers`).
+
+Notes:
+
+- The menu can be opened while the client is running. The REU probe runs on
+  **every connection attempt** (`check_prereqs` in [src/hwcheck.s](../src/hwcheck.s)),
+  so enabling the REU and re-selecting a profile works without reloading the PRG.
+  The turbo hint is evaluated once at boot.
+- **Turbo Control = Manual** with **CPU Speed = 64** also runs the client at
+  64 MHz, but `$D031` reads `$FF` in that mode, so the client cannot disable
+  badline/sprite stalls and shows the turbo hint on the menu. The connection
+  still works.
+- REU contents **survive C64 resets** on the C64U, which is why caching the
+  comb table across boots is a feasible future optimisation (not implemented).
+
+## 3. Turbo registers (`$D031`)
+
+- `$D031` (read/write, only in *C64U Turbo Registers* / *TurboEnable Bit*
+  modes; otherwise reads `$FF`): **bits 3–0 = CPU speed index**, **bit 7 = 1
+  disables badline and sprite CPU stalls**, bits 6–4 write 0.
+- C64U speed table: index 0 = 1 MHz, 1 = 2, 2 = 3, 3 = 4, 4 = 6, 5 = 8, 6 = 10,
+  7 = 12, 8 = 14, 9 = 16, 10 = 20, 11 = 24, 12 = 32, 13 = 40, 14 = 48,
+  **15 = 64 MHz**.
+- After a reset in registers mode `$D031` reads `$00` (1 MHz) and the CPU runs
+  at 1 MHz until a program writes it — the client's boot stub writes `$8F`
+  before anything else.
+- `$D030` bit 0 is the turbo enable bit in *TurboEnable Bit* mode only;
+  `$D07A` / `$D07B` are the SuperCPU-compatible normal/turbo speed select
+  registers. C64SSH uses none of these.
+- Badline timing has no effect on cartridge-port accesses (external bus runs
+  at 1 MHz), but the UCI and REU registers are internal FPGA resources.
+
+The client relies on 64 MHz: the one-time P-256 comb table build
+(`ec_precompute_256`) is about 2,061 M cycles ≈ 32 s at 64 MHz; at 1 MHz it
+would take over half an hour. `make test` runs the same code in the 1 MHz
+instruction-rate emulator (about 1 G instructions for the emulated handshake).
+
+## 4. REU
+
+- Registers `$DF00`–`$DF0A` (status `$DF00`, command `$DF01`, C64 address
+  `$DF02/$DF03`, REU address `$DF04–$DF06`, length `$DF07/$DF08`, IRQ mask
+  `$DF09`, address control `$DF0A`). `$DF01` bits 1–0 select the operation
+  (0 STASH, 1 FETCH, 2 SWAP, 3 COMPARE), bit 7 executes and bit 6 is the
+  FF00 autoload flag: `$90` STASH, `$91` FETCH, `$B0`/`$B1` the same with
+  autoload. `$DF00` bit 6 = END OF BLOCK.
+- REU DMA stalls the CPU. At 64 MHz a DMA moves roughly 7.8 B/µs (stash) or
+  4.3 B/µs (fetch), while the CPU can fill memory at about 15.75 B/µs, so the
+  on-chip crypto profiles deliberately avoid REU DMA for field arithmetic and
+  use the REU **only** for the P-256 comb table (`ec_precompute_256`, 16 KB at
+  REU bank 2 offset `$0000`).
+- The REU address wraps at the configured size; large transfers should be
+  split so `(addr & $07FFFF) + len <= $080000`.
+- C64SSH's probe (`hwcheck.s`) writes a 4-byte signature to REU `$020000`,
+  clears the RAM buffer, reads it back and compares. With the REU disabled the
+  registers are open bus, the DMA does nothing, and the probe fails cleanly.
+  Because the probe tests the exact bank the comb table uses, it also accepts
+  a 128 KB REU if the firmware aliases bank 2 into bank 0 and rejects any
+  configuration where the table could not be stored.
+
+## 5. Command Interface (UCI)
+
+- Registers `$DF1C`–`$DF1F`: `$DF1C` control (write `$01` PUSH_CMD, `$02`
+  DATA_ACC, `$04` ABORT, `$08` CLR_ERR), `$DF1D` ID (`$C9`), `$DF1E` response
+  data, `$DF1F` status data. Status strings such as `00,OK`,
+  `01,CONNECTION CLOSED BY HOST`, `84,CONNECTION FAILED`.
+- Targets: 1/2 DOS, **3 Network**, **4 Control**, 5 SoftwareIEC, 6 HTTP.
+  Command length limit 895 bytes.
+- C64SSH uses Network (IDENTIFY, OPEN_TCP, READ_SOCKET, WRITE_SOCKET,
+  CLOSE_SOCKET, GET_RANDOM) and Control (palette: `$04 $51` GET_PALETTE,
+  `$04 $53` SET_PALETTE_COLOR, `$04 $54` RESET_PALETTE).
+- The palette commands are runtime-only (not saved to flash). At 64 MHz a
+  SET_PALETTE takes ≈ 0.37 ms and GET_PALETTE ≈ 0.32 ms, so the amber profile
+  switch and restore are effectively instantaneous.
+- `READ_SOCKET` should not be issued per frame unless data is expected; the
+  client polls once per session-loop iteration, which is fine at the measured
+  network throughput (next section). An empty read can take about 40 ms on
+  firmware 1.2.1 — the client's `net_poll` handles `NODATA` and retries.
+
+## 6. Networking throughput and what it means
+
+Measured on C64U hardware (third-party benchmarks, see sources):
+
+| Link | TCP throughput |
+|---|---|
+| Ethernet 100 Mbps | ≈ 600 kB/s (≈ 4.8 Mbit/s; the rest is software/firmware overhead) |
+| Wi-Fi (5 Mbit/s FPGA link) | ≈ 300 kB/s |
+
+For C64SSH this is far more than interactive text needs: a full 40×25 screen
+is 2 KB, an SSH record is a few dozen bytes of header/padding per keystroke or
+echo, and the whole handshake is a handful of KB. The 64 MHz CPU is the
+bottleneck, not the network: a single `CHANNEL_DATA` encrypt + echo decrypt +
+80-column redraw is up to ~235k cycles (~4 ms at 64 MHz), and the boot-time
+table build dominates connection setup.
+
+## 7. Video and the 80-column question
+
+The C64U video output is a standard VIC-II picture upscaled/emulated to HDMI
+1080p at 50 or 60 Hz (plus the analog DIN outputs). The firmware exposes **no
+second VIC, no additional video mode and no extended VIC registers**, so the
+80-column mode remains a software bitmap job:
+
+- 80×25 with 4×8 glyphs in the 320×200 hires bitmap (`$2000`), one screen-wide
+  colour theme — the colour cell is 8 pixels wide, so per-cell colour is
+  impossible by construction in this mode.
+- 40×25 with 8×8 glyphs and per-cell foreground/background colour through the
+  1000-byte colour matrix at `$0400`.
+
+What the C64U hardware *does* contribute:
+
+| Feature | Effect on C64SSH |
+|---|---|
+| 64 MHz CPU (`$D031` index 15) + no badline/sprite stalls | The main enabler: full 80-column redraw is ~1.70 M cycles ≈ 26.6 ms at 64 MHz (vs ~1.7 s at 1 MHz). The renderer still updates only dirty rows, so typing is fast. |
+| REU | Not a display device: it cannot feed the VIC and DMA stalls the CPU. Used only for the P-256 comb table. |
+| HDMI 1080p | 320×200 is doubled to 640×400 with plenty of resolution to spare, but there is no higher-resolution text mode to program. 4×8 glyph legibility on HDMI remains a hardware-check item. |
+| UCI palette (`SET_PALETTE_COLOR`) | The amber CRT theme (profile `3`): redefines C64 colour 7 to `FF B0 00` for the duration of the session and restores the saved RGB afterwards. |
+| NKRO mechanical keyboard | No key ghosting in the direct CIA1 matrix scan; rollover is handled by the scan, not the firmware. |
+| Ethernet / Wi-Fi | Ample for interactive SSH (see section 6). |
+
+## 8. Sources
+
+Primary / official:
+
+- Commodore product page and specification table: <https://commodore.net/computer>
+- C64U User's Guide (1st edition): <https://downloads.commodore.net/documentation/C64U/c64u-user-guide-1st-edition.pdf>
+- C64C Ultimate User's Guide 1.2 (REU default disabled and menu path, network, etc.): <https://downloads.commodore.net/documentation/C64U/c64cu-user-guide-1.2.pdf>
+- C64U wiki, technical specifications: <https://c64u.org/dokuwiki/technical_specifications>
+- Ultimate documentation — turbo mode settings and `$D031`/`$D030`/`$D07A`/`$D07B`: <https://1541u-documentation.readthedocs.io/en/latest/config/turbo_mode.html>
+- Ultimate documentation — UCI architecture, Network target, Control target: <https://1541u-documentation.readthedocs.io/en/latest/uci/core_uci_architecture.html>, <https://1541u-documentation.readthedocs.io/en/latest/uci/network_target.html>, <https://1541u-documentation.readthedocs.io/en/latest/uci/control_target.html>
+
+Measurement-rich third-party notes (cross-checked against the public
+1541ultimate source and C64U 1.2.1 measurements by their author):
+
+- chrisgleissner/c64bridge hardware notes: <https://github.com/chrisgleissner/c64bridge/blob/main/data/ultimate/hardware.md>
+- REU notes: <https://github.com/chrisgleissner/c64bridge/blob/main/data/ultimate/reu.md>
+- UCI notes: <https://github.com/chrisgleissner/c64bridge/blob/main/data/ultimate/uci.md>
+- Benchmarks: <https://github.com/chrisgleissner/c64bridge/blob/main/bench/results/summary.md>
+- Turbo library manual: <https://github.com/xahmol/ultimate-uci-oscar64/blob/main/docs/TURBOCONTROL_MANUAL.md>
+- Community C64U guide (menu paths, Wi-Fi/Ethernet, firmware release history): <https://myc64u.com/all.html>

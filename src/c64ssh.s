@@ -1,0 +1,1543 @@
+; ===========================================================================
+; c64ssh.s - C64SSH client main: boot, profile menu, handshake, session loop
+;
+; Flow: profile menu -> UCI check -> one-time crypto init (mul tables +
+; P-256 comb precompute) -> user public key -> random ephemeral key/cookie
+; -> net_open -> version exchange -> KEX (curve25519-sha256, ECDSA host
+; key, chacha20-poly1305@openssh.com) + TOFU fingerprint prompt -> NEWKEYS
+; -> service/publickey auth -> session channel + pty-req + shell ->
+; interactive loop (terminal + keyboard + channel window accounting).
+;
+; Return codes (run_connection): 0 clean disconnect, 1 no UCI, 2 open
+; failed, 3 version exchange failed, 4 KEX/host key failed, 5 host key
+; rejected, 6 auth failed, 7 channel failed, 8 MAC error, 9 protocol/net
+; error, 10 server disconnect/rekey, 11 invalid user key, 12 no REU.
+; The UCI and REU checks live in hwcheck.s (check_prereqs).
+; ===========================================================================
+
+.include "ssh_defs.inc"
+.include "ssh_config.inc"
+
+.import render_init, render_profile, render_dirty
+.import term_init, term_feed_buf, term_putc, t_puts, term_clear_home
+.import t_pp, t_inp, t_inlen, t_cols
+.import kbd_init, kbd_scan, kbd_get, kbd_wait_ascii, kbd_disc
+.import amber_apply, amber_release
+.import hw_init, print_menu, check_prereqs
+.import net_open, net_close, net_write, net_poll, rng_fill
+.import net_pos, net_len, resp_buf, net_wptr, net_wlen
+.import transport_recv, transport_send, ts_ptr, ts_len
+.import rx_msg, rx_payoff, rx_paylen, rx_seq, rx_enc, tx_seq, tx_enc
+.import keys, session_id, tx_buf, ic_buf, is_buf, ks_buf, ks_len
+.import vs_buf, vs_len
+.import x25_priv_copy, kex_cookie, kex_flags, kex_err
+.import auth_user, auth_priv, pubkey_blob, pubkey_blob_len
+.import hostkey_hash, hostkey_b64
+.import rng_dst, rng_len, rng_seed
+.import srv_chan, rem_win, rem_maxpkt, loc_win, sess_end, err_code
+.import kbd_qlen, kbd_q
+.import bss_start, sock_handle
+.import mul_tables_init, ec_precompute_256
+.import sha256_init, sha256_update, sha256_final, sha256_digest
+.importzp sha2_src, sha2_len
+.import ssh_kex_reset, ssh_kex_set_server_version
+.import ssh_kex_build_kexinit, ssh_kex_parse_kexinit
+.import ssh_kex_ecdh_init, ssh_kex_ecdh_reply, ssh_kex_build_newkeys
+.import ssh_kex_derive_keys
+.import ssh_pubkey_prepare, ssh_pubkey_build_request
+.import str_ver_client
+.import w_u8, w_len32, w_str, w_cstr, w_mem, r_u8, r_u32, r_str
+.import mem_copy
+.importzp wp, rp, rend, srcp, dstp, len16, val32, strp, strl
+.importzp inptr, inlen, tx_len
+.importzp cz_a, cz_b, cz_c, cz_d, cz_e, cz_p0, cz_p1, cz_p2, cz_cur
+
+.export ssh_host_str, ssh_key_d, s_menu
+
+SSH_MSG_CHANNEL_OPEN           = 90
+SSH_MSG_CHANNEL_OPEN_CONFIRM   = 91
+SSH_MSG_CHANNEL_OPEN_FAILURE   = 92
+SSH_MSG_CHANNEL_WINDOW_ADJUST  = 93
+SSH_MSG_CHANNEL_DATA           = 94
+SSH_MSG_CHANNEL_EXTENDED_DATA  = 95
+SSH_MSG_CHANNEL_EOF            = 96
+SSH_MSG_CHANNEL_CLOSE          = 97
+SSH_MSG_CHANNEL_REQUEST        = 98
+SSH_MSG_CHANNEL_SUCCESS        = 99
+SSH_MSG_CHANNEL_FAILURE        = 100
+SSH_MSG_GLOBAL_REQUEST         = 80
+SSH_MSG_REQUEST_SUCCESS        = 81
+SSH_MSG_REQUEST_FAILURE        = 82
+
+RX_OK      = 0
+RX_NODATA  = 1
+RX_EOF     = 2
+RX_ERR     = 3
+RX_BADAUTH = 4
+RX_BADPKT  = 5
+NET_OK     = 0
+NET_NODATA = 1            ; same as ssh_net.s NET_NODATA (imported equates
+                          ; cannot be used as immediates)
+
+UCI_ID       = $DF1D
+UCI_ID_VALUE = $C9
+
+.segment "LOADADDR"
+    .word $0801
+
+; ---------------------------------------------------------------------------
+; BOOT: BASIC stub (10 SYS 2061), banking, vector install, BSS zeroing.
+; Lives in LOW so it is reachable before and after ROM banking.
+; ---------------------------------------------------------------------------
+.segment "BOOT"
+basic_stub:
+    .byte $0B, $08, $0A, $00, $9E, $32, $30, $36, $31, $00, $00, $00
+start:
+    sei
+    cld
+    ldx #$FF
+    txs
+    lda #$7F
+    sta $DC0D
+    sta $DD0D
+    lda $DC0D
+    lda $DD0D
+    ; CIA1: port A output (keyboard columns), port B input (rows)
+    lda #$FF
+    sta $DC02
+    lda #$00
+    sta $DC03
+    lda #$FF
+    sta $DC00
+    ; start the CIA1 time-of-day clock (it is halted after reset on real
+    ; hardware; keyboard repeat and the UCI timeouts count TOD tenths)
+    lda $DC0F
+    and #$7F              ; CRB bit 7 = 0: TOD writes go to the clock
+    sta $DC0F
+    lda #$01
+    sta $DC0B             ; hours (also selects 24-hour mode)
+    lda #0
+    sta $DC0A             ; minutes
+    sta $DC09             ; seconds
+    sta $DC08             ; tenths: starts the clock
+    ; 64 MHz turbo + badline/sprite CPU stalls disabled
+    lda #$8F
+    sta $D031
+    ; bank out BASIC and KERNAL ROMs, keep I/O visible
+    lda #$34
+    sta $01
+    ; NMI/IRQ vectors -> isr_rti
+    lda #<isr_rti
+    sta $FFFA
+    lda #>isr_rti
+    sta $FFFB
+    lda #<isr_rti
+    sta $FFFE
+    lda #>isr_rti
+    sta $FFFF
+    ; zero BSS2 ($0200..$03FF: small state variables)
+    ldx #0
+    lda #0
+@z2:
+    sta $0200,x
+    sta $0300,x
+    inx
+    bne @z2
+    ; zero BSS ($E000..$FFF9: grid, packet buffers, crypto union)
+    lda #<bss_start
+    sta cz_p0
+    lda #>bss_start
+    sta cz_p0+1
+@z:
+    ldy #0
+    lda #0
+    sta (cz_p0),y
+    inc cz_p0
+    bne @zc
+    inc cz_p0+1
+@zc:
+    lda cz_p0+1
+    cmp #$FF
+    bne @z
+    lda cz_p0
+    cmp #$FA
+    bne @z
+    jmp client_main
+
+isr_rti:
+    rti
+
+; ---------------------------------------------------------------------------
+; main code
+; ---------------------------------------------------------------------------
+.segment "CLIENT_LOW"
+
+.macro PUTS label
+    lda #<label
+    sta t_pp
+    lda #>label
+    sta t_pp+1
+    jsr t_puts
+.endmacro
+
+.segment "APP"
+lib_ready: .res 1
+
+.segment "CLIENT_LOW"
+
+; ---------------------------------------------------------------------------
+; client_main
+; ---------------------------------------------------------------------------
+client_main:
+    jsr render_init
+    jsr hw_init
+    jsr kbd_init
+    lda #0
+    sta lib_ready
+
+menu_loop:
+    lda #0
+    jsr select_profile
+    jsr term_clear_home
+    jsr print_menu
+    jsr render_dirty
+@key:
+    jsr kbd_wait_ascii
+    bcc @key
+    cmp #'1'
+    bcc @key
+    cmp #'4'+1
+    bcs @key
+    sec
+    sbc #'1'
+    jsr select_profile
+    jsr run_connection
+    jsr show_result
+    jmp menu_loop
+
+; select_profile: A = 0..3 (0 = 40 colour, 1 = 80 green, 2 = 80 amber,
+; 3 = 80 white)
+select_profile:
+    sta cz_a
+    cmp #2
+    beq @amber
+    jsr amber_release
+    jmp @go
+@amber:
+    jsr amber_apply
+@go:
+    lda cz_a
+    jsr render_profile
+    jsr term_clear_home
+    jsr render_dirty
+    rts
+
+; ---------------------------------------------------------------------------
+; show_result: A = result code; print message, wait for a key
+; ---------------------------------------------------------------------------
+show_result:
+    sta cz_a
+    jsr term_clear_home
+    PUTS s_res_hdr
+    lda cz_a
+    cmp #13
+    bcc @ok
+    lda #9
+@ok:
+    asl a
+    tax
+    lda r_messages,x
+    sta t_pp
+    lda r_messages+1,x
+    sta t_pp+1
+    jsr t_puts
+    PUTS s_press_key
+    jsr render_dirty
+@wait:
+    jsr kbd_wait_ascii
+    bcc @wait
+    rts
+
+; ---------------------------------------------------------------------------
+; run_connection: one full connection attempt; returns A = result code
+; ---------------------------------------------------------------------------
+run_connection:
+    jsr term_clear_home
+    PUTS s_hdr
+    lda #<ssh_host_str
+    sta t_pp
+    lda #>ssh_host_str
+    sta t_pp+1
+    jsr t_puts
+    PUTS s_connecting
+    jsr render_dirty
+    ; UCI and REU usable? (A = 0, or the result code to return)
+    jsr check_prereqs
+    beq @uci_ok
+    jmp @ret
+@uci_ok:
+    ; one-time crypto table init
+    lda lib_ready
+    bne @lib_ok
+    PUTS s_crypto
+    jsr render_dirty
+    jsr mul_tables_init
+    jsr ec_precompute_256
+    lda #1
+    sta lib_ready
+@lib_ok:
+    ; copy configured user name and private key
+    ldx #0
+@cu:
+    lda ssh_user_str,x
+    beq @cud
+    sta auth_user,x
+    inx
+    cpx #63
+    bcc @cu
+@cud:
+    lda #0
+    sta auth_user,x
+    ldx #31
+@ck:
+    lda ssh_key_d,x
+    sta auth_priv,x
+    dex
+    bpl @ck
+    ; derive user public key blob
+    PUTS s_key
+    jsr render_dirty
+    jsr ssh_pubkey_prepare
+    bcc @prep_ok
+    jmp @key_err
+@prep_ok:
+    ; 48 random bytes: x25_priv_copy (32) + kex_cookie (16), contiguous
+    lda #<x25_priv_copy
+    sta rng_dst
+    lda #>x25_priv_copy
+    sta rng_dst+1
+    lda #48
+    sta rng_len
+    lda #0
+    sta rng_len+1
+    jsr rng_fill
+    ; open TCP socket
+    PUTS s_open
+    jsr render_dirty
+    jsr net_open
+    cmp #0
+    beq @opened
+    lda #2
+    jmp @ret
+@opened:
+    jsr version_exchange
+    bcc @ver_ok
+    lda #3
+    jmp @ret
+@ver_ok:
+    PUTS s_kex
+    jsr render_dirty
+    jsr kex_phase
+    bcs @ret
+    PUTS s_auth
+    jsr render_dirty
+    jsr auth_phase
+    bcs @ret
+    PUTS s_chan
+    jsr render_dirty
+    jsr channel_phase
+    bcs @ret
+    ; interactive session
+    jsr term_clear_home
+    jsr session_loop
+    jmp @ret
+@key_err:
+    lda #11
+@ret:
+    sta cz_a
+    jsr net_close
+    lda cz_a
+    rts
+
+; ---------------------------------------------------------------------------
+; low-level helpers
+; ---------------------------------------------------------------------------
+tx_begin:
+    lda #<tx_buf
+    sta wp
+    lda #>tx_buf
+    sta wp+1
+    rts
+
+tx_finish:
+    lda wp
+    sec
+    sbc #<tx_buf
+    sta tx_len
+    lda wp+1
+    sbc #>tx_buf
+    sta tx_len+1
+send_tx:
+    lda #<tx_buf
+    sta ts_ptr
+    lda #>tx_buf
+    sta ts_ptr+1
+    lda tx_len
+    sta ts_len
+    lda tx_len+1
+    sta ts_len+1
+    jmp transport_send
+
+; w_u32: A = high byte of low word, X = low byte -> 00 00 A X
+w_u32:
+    pha
+    lda #0
+    jsr w_u8
+    jsr w_u8
+    pla
+    jsr w_u8
+    txa
+    jmp w_u8
+
+; w_le4p: write 4-byte little-endian value at (cz_p2) as big-endian uint32
+w_le4p:
+    ldx #3
+@l:
+    txa
+    tay
+    lda (cz_p2),y
+    jsr w_u8
+    dex
+    bpl @l
+    rts
+
+; sav_le4: copy val32 (big-endian) reversed to 4 bytes at (cz_p2)
+sav_le4:
+    ldy #0
+    ldx #3
+@l:
+    lda val32,x
+    sta (cz_p2),y
+    iny
+    dex
+    bpl @l
+    rts
+
+set_inptr:
+    lda rx_payoff
+    sta inptr
+    lda rx_payoff+1
+    sta inptr+1
+    lda rx_paylen
+    sta inlen
+    lda rx_paylen+1
+    sta inlen+1
+    rts
+
+set_rp:
+    lda rx_payoff
+    clc
+    adc #1
+    sta rp
+    lda rx_payoff+1
+    adc #0
+    sta rp+1
+    lda rx_payoff
+    clc
+    adc rx_paylen
+    sta rend
+    lda rx_payoff+1
+    adc rx_paylen+1
+    sta rend+1
+    rts
+
+; recv_msg: receive next non-IGNORE/DEBUG packet; returns A=0 ok, else
+; 1 EOF, 2 disconnect, 3 MAC error, 4 net/protocol error
+recv_msg:
+@again:
+    jsr transport_recv
+    cmp #RX_OK
+    beq @ok
+    cmp #RX_NODATA
+    beq @again
+    cmp #RX_EOF
+    beq @eof
+    cmp #RX_BADAUTH
+    beq @badauth
+    lda #4
+    rts
+@ok:
+    lda rx_msg
+    cmp #SSH_MSG_IGNORE
+    beq @again
+    cmp #SSH_MSG_DEBUG
+    beq @again
+    cmp #SSH_MSG_DISCONNECT
+    beq @disc
+    lda #0
+    rts
+@eof:
+    lda #1
+    rts
+@disc:
+    lda #2
+    rts
+@badauth:
+    lda #3
+    rts
+
+; recv_fail: map recv_msg error code in A to a result code in A
+recv_fail:
+    cmp #3
+    bne @other
+    lda #8
+    rts
+@other:
+    lda #9
+    rts
+
+; ---------------------------------------------------------------------------
+; version exchange (RFC 4253 section 4.2)
+; ---------------------------------------------------------------------------
+var_line: .byte "SSH-2.0-C64U_SSH_0.1", $0D, $0A
+var_line_e:
+
+; net_getc: read one raw byte from the socket; C=1 on EOF/error
+; Y is preserved: read_srv_line indexes vs_buf with it across calls, while
+; net_poll (status helpers, indirect loads) clobbers Y.
+net_getc:
+    tya
+    pha
+@chk:
+    lda net_pos+1
+    cmp net_len+1
+    bcc @avail
+    bne @poll
+    lda net_pos
+    cmp net_len
+    bcc @avail
+@poll:
+    ; wait for the peer: READ_SOCKET reports NET_NODATA until bytes arrive
+    jsr net_poll
+    cmp #NET_OK
+    beq @avail
+    cmp #NET_NODATA
+    beq @poll
+    pla
+    tay
+    sec
+    rts
+@avail:
+    lda net_pos
+    clc
+    adc #<(resp_buf+2)
+    sta cz_p0
+    lda net_pos+1
+    adc #>(resp_buf+2)
+    sta cz_p0+1
+    ldy #0
+    lda (cz_p0),y
+    sta cz_p1
+    pla
+    tay
+    inc net_pos
+    bne @nc
+    inc net_pos+1
+@nc:
+    lda cz_p1
+    clc
+    rts
+@fail:
+    sec
+    rts
+
+; read_srv_line: read a CRLF/LF-terminated line into vs_buf/vs_len
+read_srv_line:
+    ldy #0
+@l:
+    jsr net_getc
+    bcs @fail
+    cmp #$0A
+    beq @eol
+    cmp #$0D
+    beq @l
+    cpy #254
+    bcs @l
+    sta vs_buf,y
+    iny
+    bne @l
+@eol:
+    lda #0
+    sta vs_buf,y
+    sty vs_len
+    lda #0
+    sta vs_len+1
+    clc
+    rts
+@fail:
+    sec
+    rts
+
+version_exchange:
+    ; send client banner
+    lda #<var_line
+    sta net_wptr
+    lda #>var_line
+    sta net_wptr+1
+    lda #<(var_line_e-var_line)
+    sta net_wlen
+    lda #0
+    sta net_wlen+1
+    jsr net_write
+    bcs @fail
+@vl:
+    jsr read_srv_line
+    bcs @fail
+    lda vs_len
+    cmp #4
+    bcc @vl
+    lda vs_buf
+    cmp #'S'
+    bne @vl
+    lda vs_buf+1
+    cmp #'S'
+    bne @vl
+    lda vs_buf+2
+    cmp #'H'
+    bne @vl
+    lda vs_buf+3
+    cmp #'-'
+    bne @vl
+    lda #<vs_buf
+    sta inptr
+    lda #>vs_buf
+    sta inptr+1
+    lda vs_len
+    sta inlen
+    lda vs_len+1
+    sta inlen+1
+    jsr ssh_kex_set_server_version
+    bcs @fail
+    clc
+    rts
+@fail:
+    sec
+    rts
+
+; ---------------------------------------------------------------------------
+; kex_phase: KEXINIT, ECDH, host key verify, TOFU prompt, NEWKEYS, KDF
+; ---------------------------------------------------------------------------
+kex_phase:
+    jsr ssh_kex_reset
+    jsr ssh_kex_build_kexinit
+    jsr send_tx
+    bcc @ki_sent
+    jmp @net_err
+@ki_sent:
+@wait_ki:
+    jsr recv_msg
+    beq @ki_recv
+    jmp @recv_err
+@ki_recv:
+    lda rx_msg
+    cmp #SSH_MSG_KEXINIT
+    beq @got_ki
+    jmp @wait_ki
+@got_ki:
+    jsr set_inptr
+    jsr ssh_kex_parse_kexinit
+    bcs @alg_err
+    jsr ssh_kex_ecdh_init
+    bcs @alg_err
+    jsr send_tx
+    bcs @net_err
+@wait_rep:
+    jsr recv_msg
+    bne @recv_err
+    lda rx_msg
+    cmp #SSH_MSG_KEX_ECDH_REPLY
+    beq @got_rep
+    jmp @wait_rep
+@got_rep:
+    jsr set_inptr
+    jsr ssh_kex_ecdh_reply
+    bcs @alg_err
+    jsr tofu_prompt
+    bcs @rejected
+    jsr ssh_kex_build_newkeys
+    jsr send_tx
+    bcs @net_err
+    ; strict KEX: reset tx seq, then enable tx encryption
+    lda kex_flags
+    and #1
+    beq @tx_plain
+    lda #0
+    sta tx_seq
+    sta tx_seq+1
+    sta tx_seq+2
+    sta tx_seq+3
+@tx_plain:
+    lda #1
+    sta tx_enc
+@wait_nk:
+    jsr recv_msg
+    bne @recv_err
+    lda rx_msg
+    cmp #SSH_MSG_NEWKEYS
+    beq @got_nk
+    jmp @wait_nk
+@got_nk:
+    lda kex_flags
+    and #1
+    beq @rx_plain
+    lda #0
+    sta rx_seq
+    sta rx_seq+1
+    sta rx_seq+2
+    sta rx_seq+3
+@rx_plain:
+    lda #1
+    sta rx_enc
+    jsr ssh_kex_derive_keys
+    clc
+    rts
+@alg_err:
+    lda #4
+    sec
+    rts
+@rejected:
+    lda #5
+    sec
+    rts
+@net_err:
+    lda #9
+    sec
+    rts
+@recv_err:
+    jsr recv_fail
+    sec
+    rts
+
+; ---------------------------------------------------------------------------
+; TOFU host-key fingerprint prompt
+; ---------------------------------------------------------------------------
+tofu_prompt:
+    jsr sha256_init
+    lda #<ks_buf
+    sta sha2_src
+    lda #>ks_buf
+    sta sha2_src+1
+    lda ks_len
+    sta sha2_len
+    lda ks_len+1
+    sta sha2_len+1
+    jsr sha256_update
+    jsr sha256_final
+    ; hostkey_hash = sha256_digest
+    lda #<sha256_digest
+    sta srcp
+    lda #>sha256_digest
+    sta srcp+1
+    lda #<hostkey_hash
+    sta dstp
+    lda #>hostkey_hash
+    sta dstp+1
+    lda #32
+    sta len16
+    lda #0
+    sta len16+1
+    jsr mem_copy
+    jsr base64_32
+    jsr term_clear_home
+    PUTS s_tofu1
+    lda #<hostkey_b64
+    sta t_pp
+    lda #>hostkey_b64
+    sta t_pp+1
+    jsr t_puts
+    PUTS s_tofu2
+    jsr render_dirty
+@wait:
+    jsr kbd_wait_ascii
+    bcc @no
+    cmp #'y'
+    beq @yes
+    cmp #'Y'
+    beq @yes
+    cmp #'n'
+    beq @no
+    cmp #'N'
+    beq @no
+    jmp @wait
+@yes:
+    clc
+    rts
+@no:
+    sec
+    rts
+
+; ---------------------------------------------------------------------------
+; base64 of the 32-byte hostkey_hash -> hostkey_b64 (43 chars + NUL)
+; ---------------------------------------------------------------------------
+base64_32:
+    lda #<hostkey_hash
+    sta cz_p0
+    lda #>hostkey_hash
+    sta cz_p0+1
+    lda #<hostkey_b64
+    sta cz_p1
+    lda #>hostkey_b64
+    sta cz_p1+1
+    lda #10
+    sta cz_a
+@grp:
+    jsr b64_triple
+    dec cz_a
+    bne @grp
+    ; last 2 bytes
+    ldy #0
+    lda (cz_p0),y
+    sta cz_b
+    iny
+    lda (cz_p0),y
+    sta cz_c
+    lda cz_b
+    lsr a
+    lsr a
+    jsr b64_put
+    lda cz_b
+    and #3
+    asl a
+    asl a
+    asl a
+    asl a
+    sta cz_e
+    lda cz_c
+    lsr a
+    lsr a
+    lsr a
+    lsr a
+    ora cz_e
+    jsr b64_put
+    lda cz_c
+    and #15
+    asl a
+    asl a
+    jsr b64_put
+    ldy #0
+    lda #0
+    sta (cz_p1),y
+    rts
+
+b64_triple:
+    ldy #0
+    lda (cz_p0),y
+    sta cz_b
+    iny
+    lda (cz_p0),y
+    sta cz_c
+    iny
+    lda (cz_p0),y
+    sta cz_d
+    lda cz_p0
+    clc
+    adc #3
+    sta cz_p0
+    bcc @nc
+    inc cz_p0+1
+@nc:
+    lda cz_b
+    lsr a
+    lsr a
+    jsr b64_put
+    lda cz_b
+    and #3
+    asl a
+    asl a
+    asl a
+    asl a
+    sta cz_e
+    lda cz_c
+    lsr a
+    lsr a
+    lsr a
+    lsr a
+    ora cz_e
+    jsr b64_put
+    lda cz_c
+    and #15
+    asl a
+    asl a
+    sta cz_e
+    lda cz_d
+    lsr a
+    lsr a
+    lsr a
+    lsr a
+    lsr a
+    lsr a
+    ora cz_e
+    jsr b64_put
+    lda cz_d
+    and #63
+    jsr b64_put
+    rts
+
+b64_put:
+    tax
+    lda b64tab,x
+    ldy #0
+    sta (cz_p1),y
+    inc cz_p1
+    bne @nc
+    inc cz_p1+1
+@nc:
+    rts
+
+; ---------------------------------------------------------------------------
+; auth_phase: service request + public-key authentication
+; ---------------------------------------------------------------------------
+auth_phase:
+    jsr tx_begin
+    lda #SSH_MSG_SERVICE_REQUEST
+    jsr w_u8
+    lda #<s_userauth
+    sta srcp
+    lda #>s_userauth
+    sta srcp+1
+    jsr w_cstr
+    jsr tx_finish
+    bcs @net_err
+@svc_wait:
+    jsr recv_msg
+    bne @recv_err
+    lda rx_msg
+    cmp #SSH_MSG_SERVICE_ACCEPT
+    beq @svc_ok
+    jmp @svc_wait
+@svc_ok:
+    jsr ssh_pubkey_build_request
+    bcs @key_err
+    jsr send_tx
+    bcs @net_err
+@auth_wait:
+    jsr recv_msg
+    bne @recv_err
+    lda rx_msg
+    cmp #SSH_MSG_USERAUTH_SUCCESS
+    beq @ok
+    cmp #SSH_MSG_USERAUTH_FAILURE
+    beq @auth_fail
+    jmp @auth_wait
+@ok:
+    clc
+    rts
+@auth_fail:
+    lda #6
+    sec
+    rts
+@key_err:
+    lda #11
+    sec
+    rts
+@net_err:
+    lda #9
+    sec
+    rts
+@recv_err:
+    jsr recv_fail
+    sec
+    rts
+
+; ---------------------------------------------------------------------------
+; channel_phase: CHANNEL_OPEN session, pty-req, shell
+; ---------------------------------------------------------------------------
+channel_phase:
+    jsr tx_begin
+    lda #SSH_MSG_CHANNEL_OPEN
+    jsr w_u8
+    lda #<s_session
+    sta srcp
+    lda #>s_session
+    sta srcp+1
+    jsr w_cstr
+    lda #0
+    jsr w_u8
+    jsr w_u8
+    jsr w_u8
+    jsr w_u8
+    lda #1
+    ldx #0
+    jsr w_u32                ; initial window 65536
+    lda #4
+    ldx #0
+    jsr w_u32                ; max packet 1024
+    jsr tx_finish
+    bcc @open_sent
+    jmp @net_err
+@open_sent:
+@wait_open:
+    jsr recv_msg
+    beq @open_recv
+    jmp @recv_err
+@open_recv:
+    lda rx_msg
+    cmp #SSH_MSG_CHANNEL_OPEN_CONFIRM
+    beq @open_ok
+    cmp #SSH_MSG_CHANNEL_OPEN_FAILURE
+    bne @wait_open
+    jmp @open_fail
+@open_ok:
+    jsr set_rp
+    jsr r_u32                ; recipient (0)
+    jsr r_u32                ; server channel
+    lda #<srv_chan
+    sta cz_p2
+    lda #>srv_chan
+    sta cz_p2+1
+    jsr sav_le4
+    jsr r_u32                ; remote window
+    lda #<rem_win
+    sta cz_p2
+    lda #>rem_win
+    sta cz_p2+1
+    jsr sav_le4
+    jsr r_u32                ; remote max packet
+    lda #<rem_maxpkt
+    sta cz_p2
+    lda #>rem_maxpkt
+    sta cz_p2+1
+    jsr sav_le4
+    ; local window = 65536: bytes 00 00 01 00 (LE)
+    lda #0
+    sta loc_win
+    sta loc_win+1
+    sta loc_win+3
+    lda #1
+    sta loc_win+2
+    ; pty-req
+    jsr tx_begin
+    lda #SSH_MSG_CHANNEL_REQUEST
+    jsr w_u8
+    lda #<srv_chan
+    sta cz_p2
+    lda #>srv_chan
+    sta cz_p2+1
+    jsr w_le4p
+    lda #<s_pty
+    sta srcp
+    lda #>s_pty
+    sta srcp+1
+    jsr w_cstr
+    lda #1
+    jsr w_u8
+    lda #<s_xterm
+    sta srcp
+    lda #>s_xterm
+    sta srcp+1
+    jsr w_cstr
+    lda #0
+    ldx t_cols
+    jsr w_u32                ; columns
+    lda #0
+    ldx #25
+    jsr w_u32                ; rows
+    lda #1
+    ldx #$40
+    jsr w_u32                ; 320 px
+    lda #0
+    ldx #200
+    jsr w_u32                ; 200 px
+    lda #0
+    ldx #0
+    jsr w_u32                ; empty terminal modes
+    jsr tx_finish
+    bcs @net_err
+    jsr wait_chan_reply
+    bcs @chan_fail
+    ; shell
+    jsr tx_begin
+    lda #SSH_MSG_CHANNEL_REQUEST
+    jsr w_u8
+    lda #<srv_chan
+    sta cz_p2
+    lda #>srv_chan
+    sta cz_p2+1
+    jsr w_le4p
+    lda #<s_shell
+    sta srcp
+    lda #>s_shell
+    sta srcp+1
+    jsr w_cstr
+    lda #1
+    jsr w_u8
+    jsr tx_finish
+    bcs @net_err
+    jsr wait_chan_reply
+    bcs @chan_fail
+    clc
+    rts
+@open_fail:
+@chan_fail:
+    lda #7
+    sec
+    rts
+@net_err:
+    lda #9
+    sec
+    rts
+@recv_err:
+    jsr recv_fail
+    sec
+    rts
+
+wait_chan_reply:
+@l:
+    jsr recv_msg
+    bne @err
+    lda rx_msg
+    cmp #SSH_MSG_CHANNEL_SUCCESS
+    beq @ok
+    cmp #SSH_MSG_CHANNEL_FAILURE
+    beq @ok
+    ; OpenSSH sends CHANNEL_WINDOW_ADJUST (and possibly CHANNEL_DATA)
+    ; between the pty-req and shell replies; do not drop them.
+    jsr session_msg
+    lda sess_end
+    bne @err
+    jmp @l
+@ok:
+    clc
+    rts
+@err:
+    sec
+    rts
+
+; ---------------------------------------------------------------------------
+; session_loop: interactive terminal <-> channel loop
+; ---------------------------------------------------------------------------
+session_loop:
+@loop:
+    jsr render_dirty
+    jsr kbd_scan
+    lda kbd_disc
+    bne @disc
+    jsr send_keys
+    bcs @err_send
+    jsr transport_recv
+    cmp #RX_OK
+    beq @pkt
+    cmp #RX_NODATA
+    beq @loop
+    cmp #RX_EOF
+    beq @eof
+    cmp #RX_BADAUTH
+    beq @badmac
+    lda #9
+    rts
+@pkt:
+    jsr session_msg
+    lda sess_end
+    beq @loop
+    lda err_code
+    rts
+@disc:
+    lda #0
+    sta kbd_disc
+    lda #0
+    rts
+@eof:
+    lda #0
+    rts
+@badmac:
+    lda #8
+    rts
+@err_send:
+    lda #9
+    rts
+
+; send_keys: send queued keyboard bytes as CHANNEL_DATA (respects rem_win)
+send_keys:
+@again:
+    lda kbd_qlen
+    bne @have
+    clc
+    rts
+@have:
+    lda rem_win
+    ora rem_win+1
+    ora rem_win+2
+    ora rem_win+3
+    bne @win_ok
+    clc
+    rts
+@win_ok:
+    lda kbd_qlen
+    cmp #32
+    bcc @n_ok
+    lda #32
+@n_ok:
+    ; clamp n to the remote window when the window fits in 24 bits
+    ldx rem_win+2
+    bne @n_set
+    ldx rem_win+3
+    bne @n_set
+    cmp rem_win
+    beq @n_set
+    bcs @clamp
+    bcc @n_set
+@clamp:
+    lda rem_win
+    beq @again
+@n_set:
+    sta cz_a
+    sta cz_b                 ; cz_b = n for window accounting
+    ; build CHANNEL_DATA
+    jsr tx_begin
+    lda #SSH_MSG_CHANNEL_DATA
+    jsr w_u8
+    lda #<srv_chan
+    sta cz_p2
+    lda #>srv_chan
+    sta cz_p2+1
+    jsr w_le4p
+    lda #0
+    ldx cz_a
+    jsr w_u32                ; string length
+@pop:
+    lda cz_a
+    beq @sent_build
+    jsr kbd_get
+    jsr w_u8
+    dec cz_a
+    jmp @pop
+@sent_build:
+    jsr tx_finish
+    bcs @err
+    ; rem_win -= n (cz_b)
+    lda rem_win
+    sec
+    sbc cz_b
+    sta rem_win
+    lda rem_win+1
+    sbc #0
+    sta rem_win+1
+    lda rem_win+2
+    sbc #0
+    sta rem_win+2
+    lda rem_win+3
+    sbc #0
+    sta rem_win+3
+    jmp @again
+@err:
+    sec
+    rts
+
+; ---------------------------------------------------------------------------
+; session_msg: handle one received message
+; ---------------------------------------------------------------------------
+session_msg:
+    jsr set_rp
+    lda rx_msg
+    cmp #SSH_MSG_CHANNEL_DATA
+    beq @j_data
+    cmp #SSH_MSG_CHANNEL_EXTENDED_DATA
+    beq @j_ext
+    cmp #SSH_MSG_CHANNEL_WINDOW_ADJUST
+    beq @j_win
+    cmp #SSH_MSG_CHANNEL_EOF
+    beq @j_eof
+    cmp #SSH_MSG_CHANNEL_CLOSE
+    beq @j_close
+    cmp #SSH_MSG_CHANNEL_REQUEST
+    beq @j_req
+    cmp #SSH_MSG_GLOBAL_REQUEST
+    beq @j_glob
+    cmp #SSH_MSG_DISCONNECT
+    beq @j_disc
+    cmp #SSH_MSG_KEXINIT
+    beq @j_rekey
+    cmp #SSH_MSG_CHANNEL_OPEN
+    beq @j_open
+    rts
+@j_data:
+    jmp m_data
+@j_ext:
+    jmp m_ext
+@j_win:
+    jmp m_win
+@j_eof:
+    rts
+@j_close:
+    jmp m_close
+@j_req:
+    jmp m_req
+@j_glob:
+    jmp m_glob
+@j_disc:
+    jmp m_disc
+@j_rekey:
+    jmp m_rekey
+@j_open:
+    jmp m_open
+
+m_data:
+    jsr r_u32
+    jsr r_str
+    jmp feed_data
+m_ext:
+    jsr r_u32
+    jsr r_u32
+    jsr r_str
+feed_data:
+    lda strp
+    sta t_inp
+    lda strp+1
+    sta t_inp+1
+    lda strl
+    sta t_inlen
+    lda strl+1
+    sta t_inlen+1
+    jsr term_feed_buf
+    ; local window accounting
+    lda loc_win
+    sec
+    sbc strl
+    sta loc_win
+    lda loc_win+1
+    sbc strl+1
+    sta loc_win+1
+    lda loc_win+2
+    sbc #0
+    sta loc_win+2
+    lda loc_win+3
+    sbc #0
+    sta loc_win+3
+    ; below 32768 -> WINDOW_ADJUST 32768
+    lda loc_win+2
+    ora loc_win+3
+    bne @done
+    lda loc_win+1
+    and #$80
+    bne @done
+    jsr send_winadj
+    lda loc_win+1
+    clc
+    adc #$80
+    sta loc_win+1
+    lda loc_win+2
+    adc #0
+    sta loc_win+2
+    lda loc_win+3
+    adc #0
+    sta loc_win+3
+@done:
+    rts
+
+send_winadj:
+    jsr tx_begin
+    lda #SSH_MSG_CHANNEL_WINDOW_ADJUST
+    jsr w_u8
+    lda #<srv_chan
+    sta cz_p2
+    lda #>srv_chan
+    sta cz_p2+1
+    jsr w_le4p
+    lda #$80
+    ldx #0
+    jsr w_u32                ; 32768
+    jmp tx_finish
+
+m_win:
+    jsr r_u32                ; recipient channel
+    jsr r_u32                ; window increment (big-endian in val32)
+    lda rem_win
+    clc
+    adc val32+3
+    sta rem_win
+    lda rem_win+1
+    adc val32+2
+    sta rem_win+1
+    lda rem_win+2
+    adc val32+1
+    sta rem_win+2
+    lda rem_win+3
+    adc val32+0
+    sta rem_win+3
+    rts
+
+m_close:
+    lda #1
+    sta sess_end
+    lda #0
+    sta err_code
+    rts
+
+m_req:
+    jsr r_u32
+    jsr r_str
+    jsr r_u8
+    bcs @done
+    beq @done
+    ; want_reply -> CHANNEL_FAILURE
+    jsr tx_begin
+    lda #SSH_MSG_CHANNEL_FAILURE
+    jsr w_u8
+    lda #<srv_chan
+    sta cz_p2
+    lda #>srv_chan
+    sta cz_p2+1
+    jsr w_le4p
+    jsr tx_finish
+@done:
+    rts
+
+m_glob:
+    jsr r_str
+    jsr r_u8
+    bcs @done
+    beq @done
+    jsr tx_begin
+    lda #SSH_MSG_REQUEST_FAILURE
+    jsr w_u8
+    jsr tx_finish
+@done:
+    rts
+
+m_disc:
+    lda #1
+    sta sess_end
+    lda #10
+    sta err_code
+    rts
+
+m_rekey:
+    jsr tx_begin
+    lda #SSH_MSG_DISCONNECT
+    jsr w_u8
+    lda #0
+    ldx #11
+    jsr w_u32
+    lda #<s_rekey
+    sta srcp
+    lda #>s_rekey
+    sta srcp+1
+    jsr w_cstr
+    lda #0
+    ldx #0
+    jsr w_u32
+    jsr tx_finish
+    lda #1
+    sta sess_end
+    lda #10
+    sta err_code
+    rts
+
+m_open:
+    jsr r_str
+    jsr r_u32
+    jsr tx_begin
+    lda #SSH_MSG_CHANNEL_OPEN_FAILURE
+    jsr w_u8
+    ldx #0
+@w4:
+    lda val32,x
+    jsr w_u8
+    inx
+    cpx #4
+    bne @w4
+    lda #0
+    ldx #1
+    jsr w_u32                ; reason 1
+    lda #0
+    ldx #0
+    jsr w_u32                ; description ""
+    jsr w_u32                ; language ""
+    jmp tx_finish
+
+; ---------------------------------------------------------------------------
+; strings (RODATA)
+; ---------------------------------------------------------------------------
+.segment "RODATA"
+ssh_host_str: .byte SSH_HOST, 0
+ssh_user_str: .byte SSH_USER, 0
+ssh_key_d:    SSH_EMIT_KEY_D
+
+s_menu:
+    .byte $0D, $0A
+    .byte "  C64SSH 0.1 - C64 Ultimate SSH client", $0D, $0A, $0D, $0A
+    .byte "  Select display profile:", $0D, $0A, $0D, $0A
+    .byte "   1 = 40x25 full colour", $0D, $0A
+    .byte "   2 = 80x25 monochrome green", $0D, $0A
+    .byte "   3 = 80x25 monochrome amber", $0D, $0A
+    .byte "   4 = 80x25 monochrome white", $0D, $0A, $0D, $0A
+    .byte "  Choice: ", 0
+s_hdr:
+    .byte $0D, $0A, "C64SSH 0.1", $0D, $0A, "Server: ", 0
+s_connecting:
+    .byte $0D, $0A, "Connecting...", $0D, $0A, 0
+s_crypto:
+    .byte "Preparing P-256 tables (one-time, ~32 s)...", $0D, $0A, 0
+s_key:
+    .byte "Computing user public key...", $0D, $0A, 0
+s_open:
+    .byte "Opening TCP socket...", $0D, $0A, 0
+s_kex:
+    .byte "Key exchange...", $0D, $0A, 0
+s_auth:
+    .byte "Authenticating (publickey)...", $0D, $0A, 0
+s_chan:
+    .byte "Opening session channel...", $0D, $0A, 0
+s_tofu1:
+    .byte $0D, $0A, "Host key fingerprint:", $0D, $0A, "SHA256:", 0
+s_tofu2:
+    .byte $0D, $0A, $0D, $0A, "Trust this host key? (Y/N) ", 0
+s_res_hdr:
+    .byte $0D, $0A, 0
+s_press_key:
+    .byte $0D, $0A, $0D, $0A, "Press any key for menu.", 0
+s_rekey:
+    .byte "Rekey not supported", 0
+s_session:
+    .byte "session", 0
+s_userauth:
+    .byte "ssh-userauth", 0
+s_xterm:
+    .byte "xterm", 0
+s_pty:
+    .byte "pty-req", 0
+s_shell:
+    .byte "shell", 0
+
+r_messages:
+    .word s_r0, s_r1, s_r2, s_r3, s_r4, s_r5
+    .word s_r6, s_r7, s_r8, s_r9, s_r10, s_r11, s_r12
+s_r0:  .byte "Disconnected.", $0D, $0A, 0
+s_r1:
+    .byte "UCI (Command Interface) not found.", $0D, $0A, $0D, $0A
+    .byte "In the C64U menu F2 settings enable", $0D, $0A
+    .byte "Command Interface, connect Ethernet", $0D, $0A
+    .byte "or Wi-Fi, then run C64SSH again.", $0D, $0A, 0
+s_r2:  .byte "Could not open the TCP connection.", $0D, $0A
+       .byte "Check SSH_HOST / SSH_PORT in ssh_config.inc.", $0D, $0A, 0
+s_r3:  .byte "Connection closed during the handshake.", $0D, $0A, 0
+s_r4:  .byte "Key exchange or host key check failed.", $0D, $0A
+       .byte "Server needs curve25519-sha256, ecdsa-sha2-nistp256,", $0D, $0A
+       .byte "chacha20-poly1305@openssh.com.", $0D, $0A, 0
+s_r5:  .byte "Host key not trusted. Connection aborted.", $0D, $0A, 0
+s_r6:  .byte "Public-key authentication failed.", $0D, $0A
+       .byte "Is C64SSH's key in authorized_keys?", $0D, $0A, 0
+s_r7:  .byte "Could not open the session channel.", $0D, $0A, 0
+s_r8:  .byte "Packet authentication failed (MAC error).", $0D, $0A, 0
+s_r9:  .byte "Protocol error or connection lost.", $0D, $0A, 0
+s_r10: .byte "Server sent DISCONNECT or requested rekey.", $0D, $0A, 0
+s_r11: .byte "Invalid user key in ssh_config.inc.", $0D, $0A, 0
+s_r12:
+    .byte "REU (RAM Expansion Unit) is disabled.", $0D, $0A, $0D, $0A
+    .byte "C64SSH needs it for P-256 tables.", $0D, $0A
+    .byte "F2 > Memory & ROMs > RAM Expansion", $0D, $0A
+    .byte "Unit > Enabled (256 KB+); exit the", $0D, $0A
+    .byte "menu and press Y to save.", $0D, $0A, 0
+
+b64tab:
+    .byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

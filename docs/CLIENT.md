@@ -1,0 +1,321 @@
+# C64SSH client — architecture, usage, and verification
+
+`build/c64ssh.prg` is a native 6502 SSH-2 client for the **Commodore 64
+Ultimate (C64U)**: 40-column full-colour and 80-column monochrome display
+profiles (green, amber CRT, white), an amber palette override through the C64
+Ultimate's UCI Control target, `curve25519-sha256` key exchange,
+`ecdsa-sha2-nistp256` host-key verification (trust-on-first-use) and public-key
+user authentication, `chacha20-poly1305@openssh.com` session records, and an
+interactive pty shell over the UCI Network target.
+
+The PRG loads at `$0801` (BASIC `SYS 2061`), banks out the KERNAL/BASIC (but
+not I/O), switches to a VIC-II hires bitmap display and runs entirely in
+assembly. `make client` builds it (51,201 bytes).
+
+## 1. Source map
+
+| File | Role |
+|---|---|
+| `src/c64ssh.s` | Boot, main menu, profile select, connection flow (`run_connection`), version exchange, `kex_phase`, `tofu_prompt`, `auth_phase`, `channel_phase`, `session_loop`, `send_keys`, message dispatch (`session_msg`), result screen, strings |
+| `src/ssh_transport.s` | SSH binary packet protocol: `transport_send` / `transport_recv`, padding rules, sequence numbers, strict-KEX sequence reset, AEAD/EtM length handling |
+| `src/ssh_cipher.s` | OpenSSH `chacha20-poly1305@openssh.com` record cipher glue (length key / payload key, Poly1305 tag, nonce = seq) |
+| `src/ssh_kex.s` | KEXINIT, X25519 ECDH, exchange hash `H`, mpint `K`, host-signature verification, RFC 4253 KDF A–F, NEWKEYS |
+| `src/ssh_pubkey.s` | User public-key blob, RFC 6979 ECDSA P-256 signing, `SSH_MSG_USERAUTH_REQUEST` |
+| `src/ssh_wire.s` | SSH wire encode/decode (`w_u8`, `w_u32`, `w_str`, `w_mpint_be32`, `r_u32`, `r_str`, `r_mpint32`, …) |
+| `src/ssh_strings.s` | Algorithm names, identifiers, P-256 constants |
+| `src/ssh_net.s` | UCI Network target driver: IDENTIFY, OPEN_TCP, READ_SOCKET, WRITE_SOCKET, CLOSE_SOCKET, GET_RANDOM, timeouts |
+| `src/hwcheck.s` | C64U prerequisites: `$D031` turbo-register readback (boot-menu hint) and REU bank-2 STASH/FETCH probe (`check_prereqs`, result code 12) |
+| `src/amber.s` | UCI Control target palette: `GET_PALETTE`, `SET_PALETTE_COLOR` (colour 7 → `FF B0 00`), restore / `RESET_PALETTE` |
+| `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes, scrolling, DEC graphics, UTF-8 → Latin-1 |
+| `src/render.s` | VIC-II hires bitmap renderer: 8×8 glyphs with per-cell fg/bg (40 col) or 4×8 glyphs with one theme (80 col), dirty-row incremental redraw |
+| `src/keyboard.s` | CIA1 matrix scanner, edge detection, 10 Hz auto-repeat, key map to ANSI/VT byte sequences, C= + RUN/STOP disconnect |
+| `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`) |
+| `src/client_data.s` | KEX/auth buffers (union at `$F7E8`), `keys[384]`, session ID, user key, tx buffer |
+| `src/client_zp.s`, `src/chacha_zp.s`, `src/ssh_zp.s` | Zero-page allocations (`$84`–`$BA`) |
+| `src/c64ssh.cfg` | ld65 memory map |
+| `src/ssh_config.inc` | **Generated** connection settings + user private key (`tools/sshconfig.py`) |
+| `tools/sshconfig.py` | Generates `ssh_config.inc` and the `authorized_keys` line; `--new-key`, `--output`, `--pub`, `--show`, `--if-missing` |
+
+Crypto primitives come from the vendored `vendor/crypto/` archives
+(c64-x25519, c64-sha2, c64-nist-curves, c64-ChaCha20-Poly1305); see
+`vendor/crypto/README.md` and `THIRD-PARTY-NOTICES.md`.
+
+## 2. Memory map (`src/c64ssh.cfg`)
+
+The PRG is one contiguous image from `$0801` to `$CFFF`. At boot the stub
+banks out the BASIC/KERNAL ROM (`$01 = $34`, I/O stays visible), writes
+`$D031 = $8F` (64 MHz turbo, badline/sprite CPU stalls off — only effective
+when Turbo Control is a registers mode), points the IRQ/NMI vectors at an
+`RTI`, and zeroes BSS2 (`$0200`–`$03FF`) and BSS (`$E000`–`$FFF9`).
+`hw_init` (in `hwcheck.s`) then runs `pal_init` and checks the hardware:
+`$D031` is read back (bit 0 of `hw_flags` in BSS2) and `check_prereqs`
+probes REU bank 2 on every connection attempt. `reu_probe` (4 bytes) is also
+in BSS2 (`hw_flags`/`reu_probe` live at the end of the BSS2 area).
+
+| Area | Range | Contents |
+|---|---|---|
+| ZP | `$0084`–`$00BA` | Application zero page (`ssh_zp.s`, `client_zp.s`, `chacha_zp.s`) |
+| BSS2 | `$0200`–`$03FF` | Terminal, keyboard, UCI, transport, session state (`client_buffers.s`) |
+| LOW | `$0801`–`$1FFF` | Boot stub, `client_main`/connection flow (`CLIENT_LOW`), terminal parser (`TERM_CODE`), cipher glue (`CIPHER_CODE`); always visible |
+| BITMAP | `$2000`–`$3FFF` | VIC-II hires bitmap (8 KB) |
+| HIGH | `$4000`–`$9BFF` | Crypto libraries, fonts, public-key code |
+| SQTAB | `$9C00`–`$9FFF` | Shared quarter-square multiply table, rebuilt at boot by `mul_tables_init` |
+| BANK | `$A000`–`$CFFF` | ChaCha20-Poly1305 library, KEX/transport/net/render/keyboard/amber code, RODATA, persistent data |
+| BSS | `$E000`–`$FFF9` | Terminal grid, packet buffers, crypto union |
+| Vectors | `$FFFA`–`$FFFF` | IRQ/NMI/RESET re-pointed at `isr_rti` |
+
+BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
+
+- `term_chars` 2000 B (glyph index per cell), `term_attr` 2000 B (bit 0 reverse,
+  bit 1 bold, bit 2 underline), `term_color = term_attr + 1000` — 1000 B of
+  `(fg<<4)|bg` for the 40-column profile, aliased over the second half of
+  `term_attr` because the 80-column profile has no per-cell colour.
+- `rx_pkt` 1216 B, `tx_pkt` 384 B, `resp_buf` 520 B.
+- `BSS_UNION` (`$F7E8`): KEX/auth scratch — `is_buf` 1024, `ic_buf` 384,
+  `vs_buf` 128, `ks_buf` 128, `sig_buf` 128, `qc_buf`/`qs_buf` 32,
+  `k_secret` 32, `k_mpint` 40, `h_buf` 32, lengths.
+- Persistent KEX/auth data (`APP`): `session_id` 32, `keys` 384 (KDF A–F, 64 B
+  each), `pubkey_blob` 128, `auth_user` 64, `auth_priv` 32, `tx_buf` 320.
+
+The SSH transport uses `keys+128` (C, client→server) and `keys+192` (D,
+server→client) for the 64-byte ChaCha20-Poly1305 keys.
+
+## 3. Connection flow
+
+1. **Boot**: `render_init` (VIC hires bitmap, display off), `pal_init` (probe
+   UCI Control palette support and save colour 7), `kbd_init`, menu.
+2. **Menu** (`Select display profile`): `1` = 40×25 full colour, `2` = 80×25
+   green, `3` = 80×25 amber, `4` = 80×25 white. Selecting a profile applies /
+   releases the amber palette, sets the renderer profile and starts the
+   connection immediately.
+3. **`run_connection`** (result code returned to `show_result`):
+   `check_prereqs` — UCI IDENTIFY (`$C9`, else result 1) and the REU bank-2
+   probe (else result 12; see [C64U-HARDWARE.md](C64U-HARDWARE.md)) → one-time
+   P-256 table init (`ec_precompute_256`) and
+   user public-key derivation → open TCP socket → **version exchange**
+   (`SSH-2.0-C64U_SSH_0.1`) → **`kex_phase`**: send KEXINIT
+   (`curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com`;
+   host key `ecdsa-sha2-nistp256`; cipher `chacha20-poly1305@openssh.com`;
+   MAC `hmac-sha2-256`; compression `none`), receive server KEXINIT, send
+   `SSH_MSG_KEX_ECDH_INIT` (X25519 public key), receive
+   `KEX_ECDH_REPLY` (host key blob, server public value, signature), build
+   `H = SHA256(V_C ‖ V_S ‖ I_C ‖ I_S ‖ K_S ‖ Q_C ‖ Q_S ‖ mpint(K))`, verify the
+   P-256 host signature over `SHA256(H)`, **TOFU prompt** showing
+   `SHA256:` fingerprint (base64 of `SHA256(K_S)`), send NEWKEYS, derive KDF
+   A–F (strict KEX resets sequence numbers at NEWKEYS).
+4. **`auth_phase`**: `ssh-userauth` service request, then public-key
+   `SSH_MSG_USERAUTH_REQUEST` signed with RFC 6979 ECDSA P-256 (low-S), using
+   the key in `ssh_config.inc`; waits for `SSH_MSG_USERAUTH_SUCCESS`.
+5. **`channel_phase`**: `CHANNEL_OPEN` session, `pty-req` (xterm, columns =
+   current profile width, 25 rows, 320×200 px), `shell`; any
+   `CHANNEL_WINDOW_ADJUST` / `CHANNEL_DATA` that arrives between the replies is
+   dispatched instead of being dropped.
+6. **`session_loop`**: `render_dirty` → `kbd_scan` → `send_keys` (queued key
+   bytes as `CHANNEL_DATA`, bounded by the remote window) → `transport_recv` →
+   `session_msg` (CHANNEL_DATA/EXTENDED_DATA → terminal, WINDOW_ADJUST, EOF,
+   CLOSE, REQUESTS, GLOBAL_REQUEST, DISCONNECT, KEXINIT → rekey not
+   supported). Local window accounting sends `CHANNEL_WINDOW_ADJUST` when it
+   drops below 32768.
+7. **Disconnect**: C= + RUN/STOP sets `kbd_disc`; `session_loop` returns 0 and
+   the result screen shows `Disconnected.` (any other return maps to a message
+   in `r_messages`). Any printable key returns to the menu.
+
+### Protocol details verified against OpenSSH 10.5
+
+- **K mpint (RFC 8731 §3.1)**: the raw 32-byte X25519 output is interpreted as
+  an unsigned **big-endian** integer and mpint-encoded (leading zero octets
+  stripped, `0x00` prefix when the high bit is set).
+- **Padding**: for `chacha20-poly1305@openssh.com` the encrypted length is the
+  AAD, so `packet_length % 8 == 0` (OpenSSH checks `packet_length`, not
+  `4 + packet_length`).
+- **Record format**: 64-byte key = `K_main` (first 32, payload) ‖ `K_header`
+  (last 32, length); nonce = 8 zero bytes ‖ `be32(seq)`; length XOR
+  `ChaCha20(K_header, ctr 0)`; payload XOR `ChaCha20(K_main, ctr 1)`;
+  Poly1305 key = `ChaCha20(K_main, ctr 0)[0..31]`; tag over encrypted length ‖
+  encrypted body.
+- **Strict KEX**: `kex-strict-c-v00@openssh.com` is advertised; both sequence
+  numbers reset to 0 at NEWKEYS.
+- **OpenSSH quirks handled**: `CHANNEL_OPEN_CONFIRMATION` carries window 0 and
+  the real window arrives in a separate `CHANNEL_WINDOW_ADJUST`; EXT_INFO,
+  GLOBAL_REQUEST `hostkeys-00@openssh.com` and DEBUG messages are ignored;
+  zsh's `\r`-prefixed prompt redraws and the server's `\r\r\n` are parsed.
+
+## 4. Display profiles and the amber CRT option
+
+| Key | Profile | Grid | Glyph | Colour |
+|---|---|---|---|---|
+| `1` | Full colour | 40×25 | 8×8 | 16 foreground × 16 background per cell |
+| `2` | Monochrome green | 80×25 | 4×8 | one screen-wide theme |
+| `3` | Monochrome amber | 80×25 | 4×8 | theme `$70` + UCI palette colour 7 → `FF B0 00` |
+| `4` | Monochrome white | 80×25 | 4×8 | one screen-wide theme |
+
+Amber (`src/amber.s`): at boot `pal_init` sends UCI Control `GET_PALETTE`
+(`$04 $51`) and saves colour 7's RGB. Selecting profile 3 sends
+`SET_PALETTE_COLOR` (`$04 $53 07 FF B0 00`); leaving profile 3 restores the
+saved RGB (or `RESET_PALETTE` `$04 $54` if the restore fails). When the
+firmware has no palette commands `amber_apply` is a no-op and profile 3 falls
+back to the stock yellow `$70`.
+
+Rendering (`src/render.s`) is incremental: the terminal marks dirty rows
+(`t_dirty`) and `render_dirty` repaints only those rows. Each rendered row
+calls `kbd_scan` once so keystrokes are queued even during a full-screen
+repaint.
+
+## 5. Keyboard
+
+Direct CIA1 matrix scan (`$DC00`/`$DC01`), edge-detected, with 10 Hz
+auto-repeat after a 0.4 s delay (`CIA1` TOD tenths). C64 key → ANSI/VT:
+
+- all printable keys in their normal/shifted positions (`£` = `\`, `↑` = `^`,
+  `←` = `` ` ``, `Shift+Home` = clear screen `ESC [ 2 J`);
+- `INST/DEL` → DEL (`$7F`), `Shift+DEL` → Insert `ESC [ 2 ~`;
+- cursor keys → `ESC [ A/B/C/D`, `Shift` reverses; `HOME` → `ESC [ H`;
+- `F1`–`F8` → `ESC O P/Q/R/S`, `ESC [ 15/17/18/19 ~`;
+- `RUN/STOP` → ESC;
+- `CTRL` or `C=` + letter → control code (`& $1F`); `C=` + `RUN/STOP` =
+  disconnect from the session.
+
+Pending bytes are queued in a 32-entry FIFO (`kbd_q`).
+
+## 6. Configuration (`tools/sshconfig.py`)
+
+`src/ssh_config.inc` is generated — edit the tool, not the file. It is
+git-ignored (it holds the private key); `make` generates a default one with a
+fresh key when the file is missing (a fresh clone):
+
+```sh
+python3 tools/sshconfig.py --host my.server --port 22 --user alice --new-key
+```
+
+- `--host`, `--port`, `--user` — server address and SSH user name.
+- `--new-key` — generate a fresh ECDSA P-256 private key; `--key FILE` imports
+  a raw 32-byte / 64-hex-digit scalar.
+- `--output src/ssh_config.inc` (default) and `--pub authorized_keys` write the
+  include and the matching `authorized_keys` line
+  (`ecdsa-sha2-nistp256 AAAA... c64ssh@host`); `--show` prints the line;
+  `--if-missing` leaves an existing file alone.
+- The include contains the private key: treat it (and the built PRG) as a
+  secret; do not commit or publish it. `build/c64ssh.prg` embeds it.
+
+Add the generated `authorized_keys` line to `~/.ssh/authorized_keys` on the
+server. There is no password or keyboard-interactive authentication.
+
+## 7. Running on a Commodore 64 Ultimate
+
+Hardware specifications and the reasoning behind these settings are in
+[C64U-HARDWARE.md](C64U-HARDWARE.md). All three settings are **off by
+default** on the C64U:
+
+1. **Command Interface** = Enabled (*C64 and Cartridge Settings*) and connect
+   the network (Ethernet or Wi-Fi).
+2. **RAM Expansion Unit** = Enabled, **REU Size** 256 KB or more (*Memory &
+   ROMs*; the default 2 MB is fine). The P-256 Lim-Lee comb table is built
+   in REU bank 2 (`$020000`–`$023FFF`); without the REU the client stops with
+   the setup instructions (result code 12) instead of failing inside KEX.
+3. **Turbo Control = C64U Turbo Registers** (64 MHz, *U64 Specific
+   Settings*); exit the menu and press `Y` to save. The client writes
+   `$D031 = $8F` (64 MHz + badline/sprite stalls off). The client is designed
+   for turbo: the one-time P-256 table build (`ec_precompute_256`) is ~2,061 M
+   cycles (≈ 32 s at 64 MHz); the emulated handshake is ~1 G instructions. At
+   1 MHz it is impractical. If `$D031` reads `$FF` (Turbo Control Off or
+   Manual), the boot menu shows a hint; Manual mode with CPU Speed 64 still
+   works, the client just cannot switch off badline stalls.
+4. Configure the server with `tools/sshconfig.py` and rebuild (`make client`).
+5. Copy `build/c64ssh.prg` to USB/SD, run it from the Ultimate file browser
+   (BASIC `SYS 2061`), choose a display profile, accept the host-key
+   fingerprint at the TOFU prompt (`Y`), and type commands. C= + RUN/STOP
+   disconnects; any key returns to the menu.
+6. Amber (`3`) requires firmware with the UCI Control palette commands
+   (`GET_PALETTE`/`SET_PALETTE_COLOR`); otherwise it uses stock yellow.
+
+If the REU is enabled while the client is at the menu (the C64U menu can be
+opened at any time and pauses the program), simply pick a profile again: the
+REU probe runs on every connection attempt.
+
+Host-key trust is trust-on-first-use only: the fingerprint is shown and must
+be compared out of band (e.g. `ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub`)
+— there is no known_hosts file.
+
+## 8. Known limitations
+
+- No rekeying (`SSH_MSG_KEXINIT` during a session shows "Rekey not
+  supported"), no `known_hosts` persistence, no compression (`none`).
+- Host keys: `ecdsa-sha2-nistp256` only (no Ed25519/RSA). User keys:
+  `ecdsa-sha2-nistp256` only. Cipher: `chacha20-poly1305@openssh.com` only.
+  KEX: `curve25519-sha256` (and its `@libssh.org` alias).
+- Interactive shell only: no exec, no sftp/scp, no port forwarding, no agent,
+  no password auth. No insert/delete-line (IL/DL) or scrollback buffer.
+- Remote window and max packet are advisory: outbound data is chunked to 32
+  bytes per `CHANNEL_DATA` and bounded by the remote window.
+- 80-column text is monochrome by construction (4×8 glyphs share each 8-pixel
+  colour cell); the 40-column profile has full per-cell fg/bg colour.
+- The client assumes a single SSH session and no terminal resize (the pty is
+  opened at the profile's column count, 25 rows).
+
+## 9. Verification
+
+```sh
+make            # builds the client, M0 PRGs, crypto/cipher harnesses, emu6502
+make test       # runs every harness (needs cc65 + python3; py65 for M0 tests,
+                # sshd/ssh-keygen for the end-to-end part)
+make client     # just build/c64ssh.prg
+```
+
+- `tests/test_client.py` — **hardware checks layer** (no server): boots the
+  client with `--no-turbo --no-reu` (a default C64U: `$D031` reads `$FF`,
+  `$DF00`–`$DF0A` read `$FF` and ignore writes), checks the turbo hint on the
+  boot menu and that choosing a profile shows the REU-disabled setup message
+  (result code 12) and returns to the menu without attempting KEX.
+  **Profiles layer** (no server): boots the client
+  with the mock UCI device, taps `3`, `1`, `2`, `4` and checks `t_cols` and the
+  mock Control-target palette (colour 7 → `FF B0 00` on amber, restored on
+  leaving amber), and that a failed connection shows the result screen.
+  **End-to-end layer** (real `sshd` on 127.0.0.1): boot menu, 80-column amber
+  profile, TOFU fingerprint prompt, public-key auth, shell prompt,
+  `echo C64SSH_OK` echoed back, C= + RUN/STOP → `Disconnected.` result screen
+  → menu, and `Accepted publickey` in the sshd log.
+- `tests/test_crypto.py` — SHA-256, X25519, ECDSA verification, full KEX
+  transcript/H/KDF, RFC 6979 signing and `USERAUTH_REQUEST` against a
+  pure-Python oracle.
+- `tests/test_cipher.py` — ChaCha20-Poly1305 record framing against the
+  OpenSSH construction (incl. the draft-ietf-sshm-chacha20-poly1305 example).
+- `tests/test_emu6502.py` — verifies the emulator itself with Klaus Dormann's
+  6502 functional test suite (`tests/kd6502/`, GPL-3.0 fixture): every
+  official opcode/addressing mode, binary and decimal ADC/SBC, flags, stack
+  and BRK/RTI; success is the suite's self-trap at `$3469` after 30,646,176
+  instructions.
+
+### Emulator harness (`build/emu6502`)
+
+`tools/emu6502.c` is a fast NMOS 6502 + minimal REU emulator with a mock UCI
+device, used only for tests:
+
+- `--uci` — mock UCI at `$DF1C`–`$DF1F`: IDENTIFY `$C9`, Network target
+  (OPEN_TCP/CLOSE/READ_SOCKET/WRITE_SOCKET/GET_RANDOM backed by a real POSIX
+  socket), Control target palette (GET_PALETTE/SET_PALETTE_COLOR/
+  RESET_PALETTE).
+- `--ctl` — reads commands from stdin: `tap <key> [hold]`, `down <key>`,
+  `up <key>`, `type <text>`, `dump ADDR:LEN:FILE`, `palette FILE`,
+  `watch ADDR:LEN`, `quit`. Keys are `return`, `space`, `del`, `lshift`,
+  `rshift`, `ctrl`, `c=`, `runstop`, `home`, or a single ASCII character.
+  `type` schedules each key press/release in emulated time (hold 200,000
+  instructions, below the client's 400,000-instruction repeat delay); `tap`
+  presses immediately and schedules the release (`hold` default 400,000).
+- `--no-reu` / `--no-turbo` — simulate a C64U with RAM Expansion Unit =
+  Disabled / Turbo Control = Off or Manual (`$DF00`–`$DF0A` and `$D031` read
+  `$FF`, writes ignored).
+- `--trap ADDR` — stop when `PC` reaches `ADDR` and report the instruction
+  count (used by `tests/test_emu6502.py`); `--max N` instruction limit;
+  `--load ADDR` raw binary load; `--inject`, `--dump`, `--trace`,
+  `--trace-from`, `--quiet`.
+- Environment: `EMU_UCI_DEBUG` (UCI logging), `EMU_TRACE_RESP=<len>`
+  (instruction trace after a UCI response ≥ len), `EMU_WATCH=<addr>:<len>`
+  (watch writes), `EMU_RAND_HEX=<hex>` (deterministic GET_RANDOM bytes, for
+  predicting the client's X25519 key in reference checks).
+
+Emulator timing note: the emulator executes at a 1 MHz-equivalent instruction
+rate (100,000 instructions per TOD tenth). A single `CHANNEL_DATA` encrypt plus
+echo decrypt + 80-column redraw can exceed the 200,000-instruction test key
+hold, so `tests/test_client.py` types one key at a time and confirms the
+client consumed it (the remote channel window `rem_win` shrinks) before
+sending the next.
