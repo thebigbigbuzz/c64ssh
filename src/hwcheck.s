@@ -103,12 +103,45 @@ check_prereqs:
     ; REU probe: STASH a 4-byte signature into REU bank 2 offset $7FFC,
     ; clear the RAM buffer, FETCH it back.  With the REU disabled the registers are
     ; open bus / ignored: the DMA does nothing and the buffer stays zero.
+    ; The register set must be written again before EACH command: after a
+    ; transfer the REU leaves $DF02/$DF03 and $DF04-$DF06 pointing one past
+    ; the last byte and the length register at 1, so a second command without
+    ; them continues past the block instead of repeating it.
     ldx #3
 @seed:
     lda reu_magic,x
     sta reu_probe,x
     dex
     bpl @seed
+    jsr reu_probe_setup
+    lda #$90                 ; STASH + execute
+    sta REU_COMMAND
+    jsr reu_wait
+    lda #0
+    sta reu_probe
+    sta reu_probe+1
+    sta reu_probe+2
+    sta reu_probe+3
+    jsr reu_probe_setup      ; the STASH advanced the address registers
+    lda #$91                 ; FETCH + execute
+    sta REU_COMMAND
+    jsr reu_wait
+    ldx #3
+@cmp:
+    lda reu_probe,x
+    cmp reu_magic,x
+    bne @no_reu
+    dex
+    bpl @cmp
+    lda #0
+    rts
+@no_reu:
+    lda #RES_NO_REU
+    rts
+
+; reu_probe_setup: point the REU at reu_probe <-> $027FFC, 4 bytes, both
+; addresses incrementing, interrupts masked.  Called before every command.
+reu_probe_setup:
     lda #<reu_probe
     sta REU_C64LO
     lda #>reu_probe
@@ -125,28 +158,6 @@ check_prereqs:
     sta REU_ADDRHI
     lda #4
     sta REU_LENLO
-    lda #$90                 ; STASH + execute
-    sta REU_COMMAND
-    jsr reu_wait
-    lda #0
-    sta reu_probe
-    sta reu_probe+1
-    sta reu_probe+2
-    sta reu_probe+3
-    lda #$91                 ; FETCH + execute
-    sta REU_COMMAND
-    jsr reu_wait
-    ldx #3
-@cmp:
-    lda reu_probe,x
-    cmp reu_magic,x
-    bne @no_reu
-    dex
-    bpl @cmp
-    lda #0
-    rts
-@no_reu:
-    lda #RES_NO_REU
     rts
 
 ; reu_wait: poll $DF00 bit 6 (END OF BLOCK); bounded (~55k cycles at most,

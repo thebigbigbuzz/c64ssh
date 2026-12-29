@@ -67,12 +67,25 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
     `src/ssh_config.inc` + `authorized_keys` line), then `make client`.
   - C64U specs, required settings and what the hardware does (and does not)
     do for 80-column mode: [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md).
-- **Remaining hardware checks** (real C64 Ultimate: display legibility on HDMI,
-  UCI timing/fences, UCI palette commands, UCI DOS, REU DMA, `GET_RANDOM`,
-  turbo speed, REU cache persistence over real resets/power cycles): need a
-  C64 Ultimate. The client targets 64 MHz turbo (`$D031 = $8F`); a cold or
-  invalid P-256 table build is ~32 s at 64 MHz, while a valid REU cache skips
-  that precompute.
+- **Verified on a real C64 Ultimate** (`make test-hw`, `tests/test_hw_c64u.py`):
+  the device is found by the Ultimate Ident Service (UDP port 64) and driven
+  over its REST API (`runners:run_prg`, `machine:readmem`, `machine:input`).
+  Boot menu in 40-column colour, VIC state (`D011=$3B` hires bitmap,
+  `D018=$18`, bank 0, matrix `$F0`/`$0F`) and **all 1000 bitmap cells** checked
+  byte for byte against `font8` in the character-major layout; profile 3
+  (80×25 amber) + curve25519 KEX + TOFU prompt (~30 s); public-key auth and an
+  interactive shell (`echo hello123` → `hello123` line) against a throwaway
+  sshd on the LAN, `Accepted publickey` in its log (~41 s end to end).  Two
+  bugs only real hardware could show were found and fixed this way: `$01` must
+  be `$35` (see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)) and the REU
+  address/length registers advance after a transfer, so a second command must
+  rewrite them (the client's REU probe did not, and the emulator did not model
+  the advance).
+- **Still open on hardware**: display legibility on HDMI, UCI timing under
+  sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
+  across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a
+  cold or invalid P-256 table build is ~32 s at 64 MHz, while a valid REU
+  cache skips that precompute.
 
 The M0 PRGs remain as the standalone feasibility proofs (`m0_video.prg`
 display card, `m0_uci.prg` UCI socket spike).
@@ -91,6 +104,8 @@ make          # c64ssh.prg, m0_video.prg, m0_uci.prg, crypto/cipher test PRGs, e
 make client   # just build build/c64ssh.prg (the SSH client)
 make test     # every host harness (py65 for M0, emu6502 for crypto/cipher/client/emulator;
               # the client end-to-end layer needs sshd + ssh-keygen)
+make test-hw  # real hardware: finds a C64 Ultimate on the LAN and runs the whole
+              # client on it against a local sshd (skips when no device is found)
 make crypto   # just build build/crypto_test.prg
 make ciphers  # just build build/cipher_test.prg
 make emu      # just build build/emu6502
@@ -308,6 +323,8 @@ tools/
                        + CPU-port ($01) PLA banking emulator (tests);
                        --no-reu / --no-turbo simulate a default C64U;
                        --reu-load / --reu-save preload and save REU ranges
+  c64u_find.py         find Ultimate devices on the LAN (UDP ident on port 64,
+                       broadcast + ARP sweep + /v1/info fallback)
   fonts/               pinned font sources + licences (see tools/fonts/README.md)
 
 tests/
@@ -318,6 +335,10 @@ tests/
   test_cipher.py       emu6502 + OpenSSH ChaCha20-Poly1305 record-cipher oracle
   test_client.py       hardware/profiles/login UI/password auth (mock server)/
                        REU cache + end-to-end vs real sshd
+  test_hw_c64u.py      real hardware (`make test-hw`): finds a C64 Ultimate,
+                       runs the client on it over REST, checks VIC registers and
+                       all 1000 bitmap cells, then a full SSH session against a
+                       local sshd over the LAN
   kd6502/              Klaus Dormann 6502 functional test fixture (GPL-3.0)
 
 docs/

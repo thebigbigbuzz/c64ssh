@@ -94,6 +94,7 @@
 static uint8_t mem[65536];
 static uint8_t *reu; /* 16 MB, allocated lazily */
 static uint8_t reu_regs[16];
+static uint8_t reu_shadow[16]; /* reload copies of $DF02-$DF08 (autoload) */
 static uint8_t reu_status;
 static int reu_on = 1;   /* --no-reu: emulate RAM Expansion Unit = Disabled */
 static int turbo_on = 1; /* --no-turbo: emulate Turbo Control = Off/Manual */
@@ -126,6 +127,13 @@ static uint8_t reu_read(uint8_t reg) {
     }
 }
 
+/* REU DMA.  The length register is the byte count (0 = 65536); $DF0A bit 7
+ * fixes the C64 address and bit 6 the REU address.  When the block ends the
+ * address registers KEEP the advanced values (one past the last byte) and
+ * the length register reads 1, so a second command without rewriting
+ * $DF02-$DF08 continues where the first stopped - the real-hardware trap
+ * that broke the client's STASH-then-FETCH probe.  Command bit 5 ($20,
+ * autoload: $B0/$B1) reloads $DF02-$DF08 from the values last written. */
 static void reu_dma(int stash) {
     uint32_t len = (uint32_t)reu_regs[0x07] | ((uint32_t)reu_regs[0x08] << 8);
     if (len == 0)
@@ -133,27 +141,49 @@ static void reu_dma(int stash) {
     uint16_t c64 = (uint16_t)reu_regs[0x02] | ((uint16_t)reu_regs[0x03] << 8);
     uint32_t ra = (uint32_t)reu_regs[0x04] | ((uint32_t)reu_regs[0x05] << 8) |
                   ((uint32_t)reu_regs[0x06] << 16);
+    int fix_c64 = (reu_regs[0x0A] & 0x80) != 0;
+    int fix_reu = (reu_regs[0x0A] & 0x40) != 0;
     if (reu_alloc() != 0)
         exit(3);
     for (uint32_t i = 0; i < len; i++) {
-        uint32_t r = (ra + i) & 0xFFFFFF;
-        uint16_t c = (uint16_t)(c64 + i);
+        uint16_t c = fix_c64 ? c64 : (uint16_t)(c64 + i);
+        uint32_t r = fix_reu ? (ra & 0xFFFFFF) : ((ra + i) & 0xFFFFFF);
         if (stash)
             reu[r] = mem[c];
         else
             mem[c] = reu[r];
     }
-    reu_status = 0x40; /* END OF BLOCK */
+    reu_status = 0x50; /* END OF BLOCK + SIZE (REU >= 256 KB) */
+    if (reu_regs[0x01] & 0x20) { /* autoload: restore the written values */
+        for (int r = 0x02; r <= 0x08; r++)
+            reu_regs[r] = reu_shadow[r];
+    } else {
+        if (!fix_c64) {
+            uint16_t e = (uint16_t)(c64 + len);
+            reu_regs[0x02] = (uint8_t)(e & 0xFF);
+            reu_regs[0x03] = (uint8_t)(e >> 8);
+        }
+        if (!fix_reu) {
+            uint32_t e = (ra + len) & 0xFFFFFF;
+            reu_regs[0x04] = (uint8_t)(e & 0xFF);
+            reu_regs[0x05] = (uint8_t)((e >> 8) & 0xFF);
+            reu_regs[0x06] = (uint8_t)((e >> 16) & 0xFF);
+        }
+        reu_regs[0x07] = 1; /* byte counter left at 1 */
+        reu_regs[0x08] = 0;
+    }
 }
 
 static void reu_write(uint8_t reg, uint8_t v) {
     reu_regs[reg] = v;
+    if (reg >= 0x02 && reg <= 0x08)
+        reu_shadow[reg] = v; /* a write sets the reload copy too */
     if (reg == 0x01) {
         if (v & 0x80) {
             uint8_t op = v & 0x1F;
-            if (op == 0x10) /* STASH */
+            if (op == 0x10) /* STASH ($90, $B0) */
                 reu_dma(1);
-            else if (op == 0x11) /* FETCH */
+            else if (op == 0x11) /* FETCH ($91, $B1) */
                 reu_dma(0);
             /* other ops are not used by the libraries */
         }

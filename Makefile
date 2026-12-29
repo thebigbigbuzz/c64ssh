@@ -102,7 +102,7 @@ CLIENT_LIBS := $(CRYPTO_DIR)/nistcurves-p256-comb-onchip.a \
                $(CRYPTO_DIR)/x25519.a $(CRYPTO_DIR)/sha2-sha256.a \
                $(CHACHA_LIB)
 
-.PHONY: all fonts cards previews client crypto ciphers emu test clean
+.PHONY: all fonts cards previews client crypto ciphers emu test test-hw clean
 
 all: $(CLIENT_PRG) $(M0_PRG) $(UCI_PRG) $(CRYPTO_PRG) $(CIPHER_PRG) $(EMU) $(PREVIEWS)
 
@@ -177,6 +177,13 @@ test: all
 	$(PYTHON) tests/test_crypto.py
 	$(PYTHON) tests/test_cipher.py
 	$(PYTHON) tests/test_client.py
+
+# Real hardware: finds a C64 Ultimate on the LAN (UDP ident on port 64, or
+# C64U_HOST=address), runs the client on it through the REST API and does a
+# full SSH session back to a throwaway sshd on this machine.  Skips cleanly
+# when no device is found; not part of `make test`.
+test-hw: all
+	$(PYTHON) tests/test_hw_c64u.py
 
 clean:
 	rm -rf $(BUILD)

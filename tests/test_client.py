@@ -397,8 +397,15 @@ class EmuRun:
 # local sshd
 # ---------------------------------------------------------------------------
 class LocalSshd:
-    def __init__(self, workdir: Path) -> None:
+    """A throwaway sshd (curve25519-sha256, ecdsa host key, chacha20-poly1305,
+    one generated user key) and the matching ssh_config.inc.
+
+    bind defaults to 127.0.0.1 (emulator tests); pass the LAN address to let
+    a real C64 Ultimate connect to it (tests/test_hw_c64u.py)."""
+
+    def __init__(self, workdir: Path, bind: str = "127.0.0.1") -> None:
         self.dir = workdir
+        self.bind = bind
         self.port = free_port()
         self.user = getpass.getuser()
         self.sshd = find_sshd()
@@ -413,14 +420,14 @@ class LocalSshd:
              "-f", str(self.dir / "hostkey_ecdsa")],
             check=True)
         subprocess.run(
-            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", self.bind,
              "--port", str(self.port), "--user", self.user, "--new-key",
              "--output", str(self.inc), "--pub", str(self.dir / "authorized_keys")],
             capture_output=True, text=True, check=True)
         cfg = self.dir / "sshd_config"
         cfg.write_text(
             f"Port {self.port}\n"
-            "ListenAddress 127.0.0.1\n"
+            f"ListenAddress {self.bind}\n"
             f"HostKey {self.dir / 'hostkey_ecdsa'}\n"
             f"PidFile {self.dir / 'sshd.pid'}\n"
             "KexAlgorithms curve25519-sha256\n"
@@ -448,11 +455,14 @@ class LocalSshd:
         while time.time() < deadline:
             if self.proc.poll() is not None:
                 raise RuntimeError("sshd exited: " + (self.dir / "sshd.log").read_text())
-            try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=0.2):
-                    return
-            except OSError:
-                time.sleep(0.05)
+            if "Server listening" in self.log_text():
+                return
+            time.sleep(0.05)
+        try:  # --verbose not honoured by some builds: fall back to a connect
+            with socket.create_connection((self.bind, self.port), timeout=0.2):
+                return
+        except OSError:
+            pass
         raise RuntimeError("sshd did not start listening")
 
     def stop(self) -> None:

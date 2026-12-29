@@ -98,12 +98,28 @@ instruction-rate emulator (about 1 G instructions for the emulated handshake).
   for a 48-byte format/library-version/SHA-256 cache header, and
   `$027FFC`–`$027FFF` for probe scratch. `src/reu_cache.s` validates every
   table byte before reuse and rebuilds on any mismatch.
+- **The address and length registers advance during a transfer and keep the
+  advanced values.** After a block the C64 address (`$DF02/$DF03`) and the REU
+  address (`$DF04-$DF06`) point one past the last byte and the length register
+  (`$DF07/$DF08`) reads 1; only the autoload flag (command bit 5, `$B0`/`$B1`)
+  restores the values last written. `$DF0A` bit 7 fixes the C64 address and
+  bit 6 the REU address. Measured on a C64 Ultimate 1.2.1: a STASH with length
+  `$0F` moves 15 bytes (the length register is the count, `0` = 65536), and a
+  FETCH issued without rewriting `$DF02-$DF08` reads from the advanced REU
+  address instead of the block just stashed.
 - C64SSH's probe (`hwcheck.s`) writes a 4-byte signature to REU `$027FFC`,
-  clears the RAM buffer, reads it back and compares. With the REU disabled the
-  registers are open bus, the DMA does nothing, and the probe fails cleanly.
-  Because the probe tests the exact bank the comb table uses, it also accepts
-  a 128 KB REU if the firmware aliases bank 2 into bank 0 and rejects any
-  configuration where the table could not be stored.
+  clears the RAM buffer, reads it back and compares. It rewrites the whole
+  register set (`reu_probe_setup`) before **each** command, because the STASH
+  advances the addresses and leaves the length at 1 - on real hardware the
+  probe without that reported "REU disabled" on a machine with the REU enabled
+  (`REU Size 16 MB`), while the emulator passed because its REU model did not
+  advance the registers. `build/emu6502` now models the advance, the fixed
+  address bits and the autoload reload, so the emulator tests catch this class
+  of bug. With the REU disabled the registers are open bus, the DMA does
+  nothing, and the probe fails cleanly. Because the probe tests the exact bank
+  the comb table uses, it also accepts a 128 KB REU if the firmware aliases
+  bank 2 into bank 0 and rejects any configuration where the table could not
+  be stored.
 
 ## 5. Command Interface (UCI)
 
@@ -204,7 +220,33 @@ What the C64U hardware *does* contribute:
 | NKRO mechanical keyboard | No key ghosting in the direct CIA1 matrix scan; rollover is handled by the scan, not the firmware. |
 | Ethernet / Wi-Fi | Ample for interactive SSH (see section 6). |
 
-## 8. Sources
+## 8. Finding and driving a device from a host (REST API)
+
+`tools/c64u_find.py` and `tests/test_hw_c64u.py` talk to the machine
+directly; verified against **C64 Ultimate, firmware 1.2.1s2p24, FPGA 126,
+core 1.50** (`/v1/info`: `git_commit_hash 800f9579`, hostname
+`C64-Ultimate-XXXXXX`).
+
+| Purpose | How |
+|---|---|
+| Find the device | Ultimate Ident Service, **UDP port 64**: send `json<token>` (token ≤ 32 bytes) to the /24 broadcast or unicast; reply is JSON with `product`, `firmware_version`, `fpga_version`, `core_version`, `hostname`, `unique_id` (see `tools/c64u_find.py`) |
+| Identity | `GET /v1/info` → product, firmware, git hash, FPGA/core, hostname, `unique_id`, `ethernet_mac`, `wifi_mac` (200, no password on this unit) |
+| Read the C64 | `GET /v1/machine:readmem?address=XXXX&length=N` → raw bytes (`application/octet-stream`); banked like the CPU, so with `$01 = $35` it reads VIC/CIA/REU/UCI registers, `$A000-$BFFF` and `$E000-$FFFF` RAM. `$0000/$0001` read RAM below the 6510 port, not the port latch |
+| Write the C64 | `PUT /v1/machine:writemem?address=XXXX&data=HHHH…` (decoded through the bank configuration in force; works for `$DF00-$DF0A` REU registers) |
+| Run a PRG | `POST /v1/runners:run_prg` with the PRG as the request body: resets the machine, DMA-loads and runs it |
+| Keystrokes | `POST /v1/machine:input` with `{"events":[{"kind":"keyboard","inputs":["3"],"transition":"tap"}]}` (key names: single chars, `space`, `return`, `left_shift`, …). A batched burst can drop characters against a client that also services the network between matrix scans - space taps ~0.35 s apart |
+| Menu screen | `GET /v1/machine:menu_screen` (1000 char + 1000 colour bytes) - answers `404 {"errors":["Menu screen unavailable."]}` while the Ultimate menu is closed |
+| Other probes | `GET /v1/machine:debugreg` → `{"value":"00"}`; `/v1/configs` lists categories and items (`C64 and Cartridge Settings` → `RAM Expansion Unit`, `REU Size`, `Command Interface`, `Map Ultimate Audio $DF20-DFFF`). `machine:info`, `machine:screenshot` and `GET runners:run_prg` answered 404 on 1.2.1s2p24; `/openapi.yaml` on the device lists only configs/drives/help/info/version |
+
+Real-hardware verification done this way (`make test-hw`): boot menu in
+40-column colour (VIC `D011=$3B`, `D018=$19` read back = `$18 | 1`, `DD00=$97`
+→ bank 0, `D031=$8F` turbo accepted, matrix `$F0` + `$0F` cursor, all 1000
+bitmap cells == `font8` character-major); profile 3 (80×25 amber) + KEX +
+TOFU prompt ≈ 30 s after boot; `y` → public-key auth → interactive shell at
+≈ 32 s; `echo hello123` output on screen at ≈ 37.5 s; sshd log
+`Accepted publickey`. Total ≈ 41 s including a 4 s boot.
+
+## 9. Sources
 
 Primary / official:
 
@@ -224,3 +266,5 @@ Measurement-rich third-party notes (cross-checked against the public
 - Benchmarks: <https://github.com/chrisgleissner/c64bridge/blob/main/bench/results/summary.md>
 - Turbo library manual: <https://github.com/xahmol/ultimate-uci-oscar64/blob/main/docs/TURBOCONTROL_MANUAL.md>
 - Community C64U guide (menu paths, Wi-Fi/Ethernet, firmware release history): <https://myc64u.com/all.html>
+- Ultimate Ident Service (UDP port 64) and REST API: <https://1541u-documentation.readthedocs.io/en/latest/howto/discovery.html>, <https://1541u-documentation.readthedocs.io/en/latest/api/api_calls.html>
+- REU register behaviour (address advance, autoload, fixed-address bits): <https://github.com/bdgscotland/c64-kb/blob/main/docs/hardware/reu-reference.md>, <https://codebase64.net/doku.php?id=base:reu_programming>
