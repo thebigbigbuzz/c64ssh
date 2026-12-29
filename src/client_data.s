@@ -75,7 +75,8 @@
 .segment "APP"
 
 ; --- persistent across phases -----------------------------------------------
-.align 32
+; (no alignment padding: APP starts right after RODATA and the 6502 does not
+; need aligned operands; removing the .align 32 frees 25 bytes in BANK)
 session_id:      .res 32
 ; Production needs only KDF C (client->server) and D (server->client).
 ; The standalone crypto harness uses ssh_data.s and still checks all A..F.

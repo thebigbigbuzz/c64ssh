@@ -271,7 +271,12 @@ def main() -> int:
         cols, rows = screen(dev, labels)
         assert cols == 40, f"boot menu is {cols} columns, want 40"
         assert any("C64SSH 0.2" in r for r in rows), "\n".join(rows)
-        print(f"  PASS boot menu on the real C64U ({time.time() - t0:.1f}s)")
+        # runtime-editable server address block: shows the compiled defaults
+        assert any("5 = Connection settings" in r for r in rows), "\n".join(rows)
+        assert any(f"Host:     {lan_ip}" in r for r in rows), "\n".join(rows)
+        assert any(f"Port:     {server.port}" in r for r in rows), "\n".join(rows)
+        print(f"  PASS boot menu on the real C64U: Connection settings block shows "
+              f"Host {lan_ip} / Port {server.port} ({time.time() - t0:.1f}s)")
 
         check_vic_and_bitmap(dev, labels)
 

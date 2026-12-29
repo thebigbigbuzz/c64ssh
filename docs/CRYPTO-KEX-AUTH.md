@@ -69,7 +69,7 @@ copy of the scalar. `auth_priv` itself belongs to the caller.
 
 ### Password authentication (`src/login.s`, RFC 4252 §8)
 
-Selected at runtime in the boot menu's *Login settings* screen (`5`), which
+Selected at runtime in the boot menu's *Connection settings* screen (`5`), which
 writes `lg_method` (0 = public key, 1 = password) and edits `auth_user` /
 `lg_pass` in BSS2. No extra cryptography is involved; the password is sent
 inside the encrypted transport:
@@ -77,7 +77,7 @@ inside the encrypted transport:
 | Field | Wire encoding |
 |---|---|
 | message | `byte 50` (`SSH_MSG_USERAUTH_REQUEST`) |
-| user name | `string auth_user` (NUL-terminated, edited in the login screen) |
+| user name | `string auth_user` (NUL-terminated, edited in the settings screen) |
 | service | `string "ssh-connection"` |
 | method | `string "password"` |
 | change | `boolean FALSE` (no password-change request) |

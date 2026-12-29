@@ -6,8 +6,11 @@
 ; -> net_open -> version exchange -> KEX (curve25519-sha256, ECDSA host
 ; key, chacha20-poly1305@openssh.com) + TOFU fingerprint prompt -> NEWKEYS
 ; -> service + auth (public key per ssh_config.inc, or the password typed
-; in the login settings screen, menu 5) -> session channel + pty-req + shell ->
-; interactive loop (terminal + keyboard + channel window accounting).
+; in the Connection settings screen, menu 5) -> session channel + pty-req +
+; shell -> interactive loop (terminal + keyboard + channel window accounting).
+; Menu 5 also edits the server IPv4 address and TCP port at runtime
+; (srv_host / srv_port_num in login.s); ssh_config.inc only supplies the
+; boot defaults.
 ;
 ; Return codes (run_connection): 0 clean disconnect, 1 no UCI, 2 open
 ; failed, 3 version exchange failed, 4 KEX/host key failed, 5 host key
@@ -56,7 +59,7 @@
 .importzp inptr, inlen, tx_len
 .importzp cz_a, cz_b, cz_c, cz_d, cz_e, cz_p0, cz_p1, cz_p2, cz_cur
 
-.export ssh_host_str, ssh_user_str, ssh_key_d, s_menu, s_menu_choice
+.export ssh_user_str, ssh_key_d, s_menu, s_menu_choice, srv_host, srv_port
 
 SSH_MSG_CHANNEL_OPEN           = 90
 SSH_MSG_CHANNEL_OPEN_CONFIRM   = 91
@@ -254,7 +257,9 @@ select_profile:
 
 ; ---------------------------------------------------------------------------
 ; show_result: A = result code; print message, wait for a key
+; (CLIENT_BANK: BANK keeps the LOW area free for the menu/connection code)
 ; ---------------------------------------------------------------------------
+.segment "CLIENT_BANK"
 show_result:
     sta cz_a
     jsr term_clear_home
@@ -281,12 +286,20 @@ show_result:
 ; ---------------------------------------------------------------------------
 ; run_connection: one full connection attempt; returns A = result code
 ; ---------------------------------------------------------------------------
+.segment "CLIENT_LOW"
 run_connection:
     jsr term_clear_home
     PUTS s_hdr
-    lda #<ssh_host_str
+    lda #<srv_host
     sta t_pp
-    lda #>ssh_host_str
+    lda #>srv_host
+    sta t_pp+1
+    jsr t_puts
+    lda #':'
+    jsr term_putc
+    lda #<srv_port
+    sta t_pp
+    lda #>srv_port
     sta t_pp+1
     jsr t_puts
     PUTS s_connecting
@@ -299,7 +312,7 @@ run_connection:
     ; Build the deterministic comb table only when no valid REU cache exists.
     jsr crypto_init
     ; private key for public-key authentication (the user name lives in
-    ; auth_user and is edited in the login settings screen)
+    ; auth_user and is edited in the connection settings screen)
     ldx #31
 @ck:
     lda ssh_key_d,x
@@ -1500,42 +1513,50 @@ m_open:
 ; strings (RODATA)
 ; ---------------------------------------------------------------------------
 .segment "RODATA"
-ssh_host_str: .byte SSH_HOST, 0
+; The server address and port are editable at runtime (Connection settings,
+; menu 5; read by run_connection and net_open): writable text buffers, the
+; ssh_config.inc default followed by the slack the settings screen needs, so
+; the host can grow to 15 characters and the port to 5 digits.  They live in
+; RODATA because that is ordinary RAM at run time.  An over-long SSH_HOST or
+; SSH_PORT_STR makes the .res count negative and fails the build.
+srv_host:     .byte SSH_HOST, 0
+              .res 16 - (* - srv_host)
+srv_port:     .byte SSH_PORT_STR, 0
+              .res 6 - (* - srv_port)
+
 ssh_user_str: .byte SSH_USER, 0
 ssh_key_d:    SSH_EMIT_KEY_D
 
 s_menu:
     .byte $0D, $0A
-    .byte "  C64SSH 0.2 - C64 Ultimate SSH client", $0D, $0A, $0D, $0A
+    .byte "  C64SSH 0.2 - C64 Ultimate SSH", $0D, $0A, $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
-    .byte "   1 = 40x25 full colour", $0D, $0A
-    .byte "   2 = 80x25 mono green", $0D, $0A
-    .byte "   3 = 80x25 mono amber", $0D, $0A
-    .byte "   4 = 80x25 mono white", $0D, $0A
+    .byte "   1=40x25 colour  2=80x25 green", $0D, $0A
+    .byte "   3=80x25 amber   4=80x25 white", $0D, $0A
     .byte 0
-; login_print_menu (login.s) prints the "5 = Login settings" block here.
+; login_print_menu (login.s) prints the "5 = Connection settings" block here.
 s_menu_choice:
     .byte $0D, $0A, "  Choice: ", 0
 s_hdr:
-    .byte $0D, $0A, "C64SSH 0.2", $0D, $0A, "Server: ", 0
+    .byte $0D, $0A, "Server: ", 0
 s_connecting:
     .byte $0D, $0A, "Connecting...", $0D, $0A, 0
 s_crypto:
-    .byte "Preparing P-256 tables (~32 s)...", $0D, $0A, 0
+    .byte "Preparing P-256 tables...", $0D, $0A, 0
 s_cached:
     .byte "Using cached P-256 table.", $0D, $0A, 0
 s_key:
-    .byte "Computing public key...", $0D, $0A, 0
+    .byte "Computing key...", $0D, $0A, 0
 s_open:
-    .byte "Opening TCP socket...", $0D, $0A, 0
+    .byte "Opening socket...", $0D, $0A, 0
 s_kex:
     .byte "Key exchange...", $0D, $0A, 0
 s_auth:
     .byte "Authenticating...", $0D, $0A, 0
 s_chan:
-    .byte "Opening session channel...", $0D, $0A, 0
+    .byte "Opening channel...", $0D, $0A, 0
 s_tofu1:
-    .byte $0D, $0A, "Host key fingerprint:", $0D, $0A, "SHA256:", 0
+    .byte $0D, $0A, "Host key:", $0D, $0A, "SHA256:", 0
 s_tofu2:
     .byte $0D, $0A, $0D, $0A, "Trust this host key? (Y/N) ", 0
 s_res_hdr:
@@ -1560,30 +1581,27 @@ r_messages:
     .word s_r6, s_r7, s_r8, s_r9, s_r10, s_r11, s_r12
 s_r0:  .byte "Disconnected.", $0D, $0A, 0
 s_r1:
-    .byte "UCI (Command Interface) not found.", $0D, $0A, $0D, $0A
-    .byte "F2: enable Command Interface,", $0D, $0A
-    .byte "Ethernet/Wi-Fi, rerun C64SSH.", $0D, $0A, 0
+    .byte "UCI (Command Interface) not found.", $0D, $0A
+    .byte "F2: enable it and the network, rerun.", $0D, $0A, 0
 s_r2:  .byte "Could not open the TCP connection.", $0D, $0A
-       .byte "Check ssh_config.inc and network.", $0D, $0A, 0
-s_r3:  .byte "Connection closed in handshake.", $0D, $0A, 0
-s_r4:  .byte "KEX or host key check failed.", $0D, $0A
+       .byte "Check Host/Port (5) and network.", $0D, $0A, 0
+s_r3:  .byte "Closed during handshake.", $0D, $0A, 0
+s_r4:  .byte "KEX/host key failed.", $0D, $0A
        .byte "Needs curve25519-sha256, ecdsa-sha2-nistp256,", $0D, $0A
        .byte "chacha20-poly1305@openssh.com.", $0D, $0A, 0
-s_r5:  .byte "Host key not trusted. Aborted.", $0D, $0A, 0
+s_r5:  .byte "Host key not trusted.", $0D, $0A, 0
 s_r6:  .byte "Authentication failed.", $0D, $0A
        .byte "Password mode: check user/password.", $0D, $0A
-       .byte "Key mode: authorized_keys entry.", $0D, $0A, 0
+       .byte "Key mode: authorized_keys.", $0D, $0A, 0
 s_r7:  .byte "Could not open the channel.", $0D, $0A, 0
 s_r8:  .byte "Packet MAC check failed.", $0D, $0A, 0
-s_r9:  .byte "Protocol error or connection lost.", $0D, $0A, 0
-s_r10: .byte "Server DISCONNECT or rekey.", $0D, $0A, 0
-s_r11: .byte "Invalid user key in config.", $0D, $0A, 0
+s_r9:  .byte "Protocol error / link lost.", $0D, $0A, 0
+s_r10: .byte "Server disconnect or rekey.", $0D, $0A, 0
+s_r11: .byte "Bad user key in config.", $0D, $0A, 0
 s_r12:
-    .byte "REU (RAM Expansion Unit) is disabled.", $0D, $0A, $0D, $0A
-    .byte "Needed for P-256 crypto.", $0D, $0A
-    .byte "F2 > Memory & ROMs > RAM Expansion", $0D, $0A
-    .byte "Unit > Enabled (256 KB+);", $0D, $0A
-    .byte "save with Y.", $0D, $0A, 0
+    .byte "REU (RAM Expansion Unit) is disabled.", $0D, $0A
+    .byte "F2 > Memory & ROMs > RAM Expansion Unit", $0D, $0A
+    .byte "> Enabled (256 KB+); save with Y.", $0D, $0A, 0
 
 b64tab:
     .byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"

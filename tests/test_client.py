@@ -32,12 +32,20 @@ Layers (some have sub-layers; see the section comments):
      $D000-$DFFF area is plain RAM, so the screen froze in the loader's
      VIC state.
 
-  2. Login settings screen (no server needed): walks the boot menu's new
-     "5 = Login settings" screen with injected keys: DEL + typing edits the
-     user name, SPACE on the Auth field toggles public key / password, the
-     password is typed and shown masked (stars only), cursor up/down moves
-     between fields, RETURN saves to the menu, and RUN/STOP leaves the screen
-     with the edits kept.
+  2. Connection settings screen (no server needed): walks the boot menu's
+     "5 = Connection settings" screen with injected keys: the five fields are
+     Host, Port, User, Auth, Password; DEL + typing edit the user name, SPACE
+     on the Auth field toggles public key / password, the password is typed
+     and shown masked (stars only), cursor up/down moves between fields,
+     RETURN saves to the menu, and RUN/STOP leaves the screen with the edits
+     kept.
+
+  2d. Runtime server address (no server needed): edits the Host (IPv4) and
+     Port fields of the settings screen: invalid values ('99999',
+     '10.0.0.') are rejected with an on-screen error and the form stays
+     open; a valid host/port is saved and the next connection attempt
+     really opens TCP to the edited target (a listener on that address
+     accepts it, the 'Server:' header shows host:port).
 
   3. Password authentication (mock SSH server, no sshd needed): a tiny
      stdlib SSH-2 server (MockSshd, built on the pure-Python X25519/P-256 and
@@ -915,7 +923,7 @@ def test_profiles() -> None:
 
 
 # ---------------------------------------------------------------------------
-# login settings screen helpers (layers 2b / 2c)
+# connection settings screen helpers (layers 2b / 2c / 2d)
 # ---------------------------------------------------------------------------
 def _ui_wait(emu: EmuRun, pred, what: str, timeout: float = 10.0) -> None:
     deadline = time.time() + timeout
@@ -946,28 +954,52 @@ def _ui_type_char(emu: EmuRun, ch: str, pred, what: str) -> None:
     raise AssertionError(f"login UI: timed out typing {what}\n{emu.screen_text()}")
 
 
+def _cstr_len(emu: EmuRun, name: str, maxlen: int) -> int:
+    """Length of the NUL-terminated text buffer label `name`."""
+    b = emu.dump(emu.labels[name], maxlen)
+    i = b.find(0)
+    return i if i >= 0 else maxlen
+
+
 def _ui_open_login(emu: EmuRun) -> None:
+    """Open the Connection settings screen (menu 5) and wait for the form."""
     emu.tap("5")
-    emu.wait_for("Password:", timeout=20)
-    _ui_wait(emu, lambda: emu.byte("lg_field") == 0, "login settings screen")
+    emu.wait_for("RUN/STOP back", timeout=20)   # last line of the form
+    _ui_wait(emu, lambda: emu.byte("lg_field") == 0, "settings screen")
+
+
+def _ui_clear_field(emu: EmuRun, name: str, maxlen: int) -> None:
+    """DEL every character of the active text field."""
+    while _cstr_len(emu, name, maxlen) > 0:
+        n = _cstr_len(emu, name, maxlen)
+        _ui_tap(emu, "del", lambda n=n: _cstr_len(emu, name, maxlen) == n - 1,
+                f"DEL in {name}")
+
+
+def _ui_set_field(emu: EmuRun, name: str, maxlen: int, text: str) -> None:
+    """Clear the active text field and type `text` into it."""
+    _ui_clear_field(emu, name, maxlen)
+    for i, ch in enumerate(text):
+        _ui_type_char(emu, ch,
+                      lambda i=i: _cstr_len(emu, name, maxlen) == i + 1,
+                      f"{name} char {ch!r}")
 
 
 def _ui_set_login(emu: EmuRun, user: str, password: str) -> None:
-    """On the login settings screen: set user, password method and
-    password, then RETURN back to the boot menu."""
-    lens = lambda: emu.dump(emu.labels["lg_lens"], 3)
-    while lens()[0] > 0:
-        n = lens()[0]
-        _ui_tap(emu, "del", lambda n=n: lens()[0] == n - 1, "DEL in User")
-    for i, ch in enumerate(user):
-        _ui_type_char(emu, ch, lambda i=i: lens()[0] == i + 1, f"user char {ch!r}")
-    _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Auth")
+    """On the settings screen: set user, password method and password
+    (fields User=2, Auth=3, Password=4), then RETURN back to the menu."""
+    for f in (1, 2):
+        _ui_tap(emu, "down", lambda f=f: emu.byte("lg_field") == f,
+                f"down to field {f}")
+    _ui_set_field(emu, "auth_user", 41, user)
+    _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 3, "down to Auth")
     if emu.byte("lg_method") == 0:
         _ui_tap(emu, "space", lambda: emu.byte("lg_method") == 1,
                 "SPACE toggles to password")
-    _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 2, "down to Password")
+    _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 4, "down to Password")
     for i, ch in enumerate(password):
-        _ui_type_char(emu, ch, lambda i=i: lens()[2] == i + 1,
+        _ui_type_char(emu, ch,
+                      lambda i=i: _cstr_len(emu, "lg_pass", 33) == i + 1,
                       f"password char #{i + 1}")
     assert emu.dump(emu.labels["lg_pass"], len(password) + 1) == \
         password.encode() + b"\x00"
@@ -1216,7 +1248,7 @@ def test_vic_display() -> None:
 
         emu = EmuRun(prg, lbl)
         emu.wait_for("Select display profile", timeout=60)
-        emu.wait_for("5 = Login settings", timeout=30)
+        emu.wait_for("5 = Connection settings", timeout=30)
         # VIC mode registers: hires bitmap, display on, 25 rows; 40 columns,
         # hires; screen $0400, bitmap $2000; VIC bank 0 (CIA2 DD00 bits 0-1)
         assert emu.dump(0xD011, 1)[0] == 0x3B, f"D011={emu.dump(0xD011, 1)[0]:#04x}"
@@ -1227,7 +1259,12 @@ def test_vic_display() -> None:
         txt = "\n".join(_vic_text(emu, frame))
         assert "C64SSH 0.2" in txt, f"menu title not readable on the VIC picture:\n{txt}"
         assert "Select display profile" in txt, f"menu not readable on the VIC picture:\n{txt}"
-        assert "5 = Login settings" in txt, f"login line missing on the VIC picture:\n{txt}"
+        assert "5 = Connection settings" in txt, \
+            f"settings line missing on the VIC picture:\n{txt}"
+        assert "Host:     127.0.0.1" in txt, \
+            f"Host line missing on the VIC picture:\n{txt}"
+        assert f"Port:     {dead_port}" in txt, \
+            f"Port line missing on the VIC picture:\n{txt}"
         print("  PASS 40-col VIC picture matches the terminal and is readable")
 
         # The layout itself, independent of the emulator's VIC model: the VIC
@@ -1323,7 +1360,7 @@ def test_cpu_port_banking() -> None:
 
         emu = EmuRun(prg, lbl)
         emu.wait_for("Select display profile", timeout=60)
-        emu.wait_for("5 = Login settings", timeout=30)
+        emu.wait_for("5 = Connection settings", timeout=30)
         port = emu.dump(0x0001, 1)[0]
         assert port == 0x35, (
             f"boot stub leaves $01 = ${port:02X}; it must be $35 (LORAM=1, "
@@ -1362,13 +1399,15 @@ def test_cpu_port_banking() -> None:
 
 
 # ---------------------------------------------------------------------------
-# layer 2b: login settings screen (no server)
+# layer 2b: connection settings screen (no server)
 # ---------------------------------------------------------------------------
 def test_login_ui() -> None:
-    """The boot menu's Login settings screen: edit the user name with DEL and
-    typed characters, select the Auth field, toggle public key -> password
-    with SPACE, type a masked password, save with RETURN, and leave with
-    RUN/STOP keeping the edits."""
+    """The boot menu's Connection settings screen (5): the boot menu lists the
+    configured Host/Port/User/Auth/Password; the form highlights the active
+    field in reverse video; edit the user name with DEL + typed characters,
+    select the Auth field, toggle public key -> password with SPACE, type a
+    masked password, save with RETURN, and leave with RUN/STOP keeping the
+    edits."""
     work = Path(tempfile.mkdtemp(prefix="c64login_"))
     emu: EmuRun | None = None
     try:
@@ -1384,49 +1423,66 @@ def test_login_ui() -> None:
 
         emu = EmuRun(prg, lbl)
         emu.wait_for("Select display profile", timeout=60)
-        txt = emu.wait_for("5 = Login settings", timeout=30)
-        flat = flatten(emu.screen_text())
-        assert "User: cfguser" in flat, txt
-        assert "Auth: public key" in flat, txt
-        print("  PASS boot menu: 5 = Login settings, User: cfguser, Auth: public key")
+        emu.wait_for("5 = Connection settings", timeout=30)
+        raw = emu.screen_text()
+        assert "Host:     127.0.0.1" in raw, raw
+        assert f"Port:     {dead_port}" in raw, raw
+        assert "User:     cfguser" in raw, raw
+        assert "Auth:     public key" in raw, raw
+        assert "Password: (none)" in raw, raw
+        print("  PASS boot menu: 5 = Connection settings + Host/Port/User/Auth/Password")
 
         _ui_open_login(emu)
-        _ui_wait(emu, lambda: "Password: (none)" in flatten(emu.screen_text()),
+        _ui_wait(emu, lambda: "Password: (none)" in emu.screen_text(),
                  "empty password field")
-        flat = flatten(emu.screen_text())
-        assert "Login settings" in flat and "User: cfguser" in flat, emu.screen_text()
-        assert "Auth: public key" in flat, emu.screen_text()
-        assert "RUN/STOP back" in flat, emu.screen_text()
-        print("  PASS login settings screen: User / Auth / Password + key help")
+        raw = emu.screen_text()
+        assert "  Settings" in raw, raw
+        assert "Host:     127.0.0.1" in raw, raw
+        assert f"Port:     {dead_port}" in raw, raw
+        assert "User:     cfguser" in raw, raw
+        assert "Auth:     public key" in raw, raw
+        assert " UP/DN field  SPACE auth" in raw, raw
+        assert " DEL erase  RETURN save" in raw, raw
+        assert " RUN/STOP back" in raw, raw
+        print("  PASS settings screen: Host / Port / User / Auth / Password + help")
 
         # --- the active field is highlighted (SGR 7 reverse video) --------
         # Regression test: the SGR parser used to treat the unused zero-filled
         # parameter slots as explicit 0 (reset) values, so ESC[7m was undone
         # immediately and the form had no visible cursor/active field.
-        _ui_wait(emu, lambda: _reverse_rows(emu)[3], "User field reverse video")
+        _ui_wait(emu, lambda: _reverse_rows(emu)[2], "Host field reverse video")
         rev = _reverse_rows(emu)
-        assert not rev[4] and not rev[5], \
+        assert not any(rev[r] for r in (3, 4, 5, 6)), \
             f"inactive fields must not be highlighted: {rev}"
         flat = flatten(emu.screen_text())
         for leak in ("[7m", "[0m", "[", "]"):
             assert leak not in flat, f"escape text {leak!r} leaked to the screen"
-        print("  PASS active User field highlighted in reverse video")
+        print("  PASS active Host field highlighted in reverse video")
 
-        lens = lambda: emu.dump(emu.labels["lg_lens"], 3)
+        ulen = lambda: _cstr_len(emu, "auth_user", 41)
+        plen = lambda: _cstr_len(emu, "lg_pass", 33)
+        # --- move down to User (Host, Port, User) --------------------------
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Port")
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 2, "down to User")
+        _ui_wait(emu, lambda: _reverse_rows(emu)[4], "User field reverse video")
+        rev = _reverse_rows(emu)
+        assert not rev[2] and not rev[3] and not rev[5], \
+            f"highlight did not follow the cursor to User: {rev}"
+
         # --- edit the user name: DEL, DEL, 'x' ---------------------------
-        _ui_tap(emu, "del", lambda: lens()[0] == 6, "DEL #1")
-        _ui_tap(emu, "del", lambda: lens()[0] == 5, "DEL #2")
+        _ui_tap(emu, "del", lambda: ulen() == 6, "DEL #1")
+        _ui_tap(emu, "del", lambda: ulen() == 5, "DEL #2")
         assert emu.dump(emu.labels["auth_user"], 8) == b"cfgus\x00\x00\x00"
-        _ui_type_char(emu, "x", lambda: lens()[0] == 6, "'x'")
+        _ui_type_char(emu, "x", lambda: ulen() == 6, "'x'")
         assert emu.dump(emu.labels["auth_user"], 8) == b"cfgusx\x00\x00"
         _ui_wait(emu, lambda: "User:     cfgusx" in emu.screen_text(),
                  "User row shows cfgusx")
         print("  PASS user name edited with DEL + typed character")
 
         # --- Auth field: SPACE toggles public key -> password ------------
-        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Auth")
-        _ui_wait(emu, lambda: _reverse_rows(emu)[4], "Auth field reverse video")
-        assert not _reverse_rows(emu)[3], "User field still highlighted"
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 3, "down to Auth")
+        _ui_wait(emu, lambda: _reverse_rows(emu)[5], "Auth field reverse video")
+        assert not _reverse_rows(emu)[4], "User field still highlighted"
         print("  PASS highlight follows the cursor to the Auth field")
         _ui_tap(emu, "space", lambda: emu.byte("lg_method") == 1, "SPACE toggle")
         _ui_wait(emu, lambda: "Auth:     password" in emu.screen_text(),
@@ -1434,9 +1490,9 @@ def test_login_ui() -> None:
         print("  PASS Auth field: SPACE toggles public key -> password")
 
         # --- Password field: typed password is masked ---------------------
-        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 2, "down to Password")
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 4, "down to Password")
         for i, ch in enumerate("s3cret!"):
-            _ui_type_char(emu, ch, lambda i=i: lens()[2] == i + 1,
+            _ui_type_char(emu, ch, lambda i=i: plen() == i + 1,
                           f"password char #{i + 1}")
         assert emu.dump(emu.labels["lg_pass"], 8) == b"s3cret!\x00"
         _ui_wait(emu, lambda: _password_row_mask(emu) == "*******", "7-star mask")
@@ -1445,7 +1501,7 @@ def test_login_ui() -> None:
 
         # --- cursor up (SHIFT + cursor key) returns to the Auth field -----
         emu.down("lshift")
-        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "shift+cursor = up")
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 3, "shift+cursor = up")
         emu.up("lshift")
         time.sleep(0.05)
         print("  PASS cursor up selects the previous field")
@@ -1454,34 +1510,258 @@ def test_login_ui() -> None:
         emu.tap("return")
         emu.wait_for("Select display profile", timeout=20)
         time.sleep(0.1)
-        flat = flatten(emu.screen_text())
-        assert "User: cfgusx" in flat, emu.screen_text()
-        assert "Auth: password" in flat, emu.screen_text()
-        assert "s3cret" not in emu.screen_text(), "password shown on the menu"
+        raw = emu.screen_text()
+        assert "User:     cfgusx" in raw, raw
+        assert "Auth:     password" in raw, raw
+        assert "s3cret" not in raw, "password shown on the menu"
         print("  PASS RETURN saves: menu shows User: cfgusx, Auth: password")
 
         # --- DEL in Password + RUN/STOP keeps the edits -------------------
         _ui_open_login(emu)
         _ui_wait(emu, lambda: _password_row_mask(emu) == "*******", "saved 7 stars")
-        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Auth")
-        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 2, "down to Password")
-        _ui_tap(emu, "del", lambda: lens()[2] == 6, "DEL in Password")
+        for f in (1, 2, 3, 4):
+            _ui_tap(emu, "down", lambda f=f: emu.byte("lg_field") == f,
+                    f"down to field {f}")
+        _ui_tap(emu, "del", lambda: plen() == 6, "DEL in Password")
         _ui_wait(emu, lambda: _password_row_mask(emu) == "******", "6-star mask")
         emu.tap("runstop")                  # lone ESC: back to the menu
         emu.wait_for("Select display profile", timeout=20)
         time.sleep(0.1)
         assert emu.byte("lg_method") == 1, "RUN/STOP must keep the auth method"
         assert emu.dump(emu.labels["lg_pass"], 8) == b"s3cret\x00\x00"
-        flat = flatten(emu.screen_text())
-        assert "User: cfgusx" in flat and "Auth: password" in flat, emu.screen_text()
+        raw = emu.screen_text()
+        assert "User:     cfgusx" in raw and "Auth:     password" in raw, raw
         print("  PASS DEL in Password + RUN/STOP keeps the edits")
 
         emu.quit()
         emu = None
-        print("  PASS login settings UI")
+        print("  PASS connection settings UI")
     finally:
         if emu is not None:
             emu.close()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# layer 2d: runtime server host + port (no server needed)
+# ---------------------------------------------------------------------------
+class _TcpProbe:
+    """A plain TCP listener that records connections, reads the client's SSH
+    banner line, then closes (so the client fails the handshake cleanly)."""
+
+    @staticmethod
+    def _lan_ip() -> str | None:
+        """This machine's LAN IPv4 (no packet is sent; UDP connect only
+        selects a route)."""
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.connect(("192.0.2.1", 1))
+            ip = s.getsockname()[0]
+            s.close()
+            return ip if ip and not ip.startswith("127.") else None
+        except OSError:
+            return None
+
+    def __init__(self) -> None:
+        # Prefer an address that differs from the compiled default
+        # (127.0.0.1) so the test proves the edited Host is really used.
+        cands = [ip for ip in (self._lan_ip(), "127.0.0.2") if ip]
+        cands.append("127.0.0.1")
+        self.sock = socket.socket()
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.host = cands[-1]
+        for ip in cands:
+            try:
+                self.sock.bind((ip, 0))
+                self.host = ip
+                break
+            except OSError:
+                continue
+        self.port = self.sock.getsockname()[1]
+        self.sock.listen(4)
+        self.sock.settimeout(0.2)
+        self.peers: list[str] = []
+        self.banners: list[bytes] = []
+        self._stop = False
+        self._t = threading.Thread(target=self._run, daemon=True)
+        self._t.start()
+
+    def _run(self) -> None:
+        while not self._stop:
+            try:
+                c, addr = self.sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self.peers.append(addr[0])
+            try:
+                c.settimeout(1.0)
+                data = b""
+                while b"\n" not in data and len(data) < 256:
+                    chunk = c.recv(256 - len(data))
+                    if not chunk:
+                        break
+                    data += chunk
+                self.banners.append(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    c.close()
+                except OSError:
+                    pass
+
+    def stop(self) -> None:
+        self._stop = True
+        self._t.join(timeout=3)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def test_server_ui() -> None:
+    """Runtime server IP + port in the Connection settings screen (5):
+
+    * the boot menu shows the configured Host and Port;
+    * Host and Port are the first two fields (Host highlighted first);
+    * a port outside 1..65535 (99999) is rejected with '! Port 1-65535', the
+      form stays open and the previously parsed port is kept;
+    * a malformed host ('10.0.0.') is rejected with '! Bad IP' and the form
+      stays open;
+    * a valid host/port pair is saved with RETURN, shown on the menu and stored
+      in srv_host / srv_port / srv_port_num;
+    * the next connection attempt opens TCP to the edited target: the
+      'Server:' header shows host:port and a listener bound to that exact
+      address receives the connection and the client's SSH banner."""
+    work = Path(tempfile.mkdtemp(prefix="c64srv_"))
+    probe: _TcpProbe | None = None
+    emu: EmuRun | None = None
+    try:
+        probe = _TcpProbe()
+        # a different, closed port as the compile-time default
+        dead_port = free_port()
+        while dead_port == probe.port:
+            dead_port = free_port()
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(dead_port), "--user", "srvuser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+
+        emu = EmuRun(prg, lbl)
+        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for("5 = Connection settings", timeout=30)
+        raw = emu.screen_text()
+        assert "Host:     127.0.0.1" in raw, raw
+        assert f"Port:     {dead_port}" in raw, raw
+        # boot defaults parsed from ssh_config.inc
+        assert emu.dump(emu.labels["srv_host"], 10) == b"127.0.0.1\x00"
+        assert emu.dump(emu.labels["srv_port"], 6) == \
+            str(dead_port).encode() + b"\x00" + b"\x00" * (5 - len(str(dead_port)))
+        assert emu.dump(emu.labels["srv_port_num"], 2) == \
+            dead_port.to_bytes(2, "little")
+        print(f"  PASS boot defaults: Host 127.0.0.1, Port {dead_port} "
+              f"(srv_port_num={dead_port})")
+
+        _ui_open_login(emu)
+        _ui_wait(emu, lambda: _reverse_rows(emu)[2], "Host field reverse video")
+        assert not any(_reverse_rows(emu)[r] for r in (3, 4, 5, 6)), \
+            "only the Host field may be highlighted on entry"
+        print("  PASS form opens with Host highlighted as the first field")
+
+        # --- Port field: digits only, range checked on RETURN -------------
+        _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Port")
+        _ui_wait(emu, lambda: _reverse_rows(emu)[3], "Port field reverse video")
+        _ui_set_field(emu, "srv_port", 6, "99999")
+        assert emu.dump(emu.labels["srv_port"], 6) == b"99999\x00"
+        emu.tap("return")
+        emu.wait_for("! Port 1-65535", timeout=20)
+        assert emu.byte("lg_field") == 1, "form must stay on the Port field"
+        assert "Select display profile" not in emu.screen_text(), \
+            "invalid port must not close the form"
+        assert emu.dump(emu.labels["srv_port_num"], 2) == \
+            dead_port.to_bytes(2, "little"), \
+            "rejected port must not overwrite srv_port_num"
+        print("  PASS Port 99999 rejected: '! Port 1-65535', form stays open, port kept")
+
+        # --- fix the port: the next key clears the error, save valid port --
+        _ui_set_field(emu, "srv_port", 6, str(probe.port))
+        _ui_wait(emu, lambda: "! Port 1-65535" not in emu.screen_text(),
+                 "error cleared after typing")
+        print(f"  PASS valid port {probe.port} typed, error cleared")
+
+        # --- Host field: malformed address rejected on RETURN -------------
+        # cursor down wraps around: Port(1) -> User -> Auth -> Password -> Host
+        for f in (2, 3, 4, 0):
+            _ui_tap(emu, "down", lambda f=f: emu.byte("lg_field") == f,
+                    f"down to field {f}")
+        _ui_set_field(emu, "srv_host", 16, "10.0.0.")
+        emu.tap("return")
+        emu.wait_for("! Bad IP", timeout=20)
+        assert emu.byte("lg_field") == 0, "form must stay on the Host field"
+        assert "Select display profile" not in emu.screen_text(), \
+            "bad host must not close the form"
+        assert emu.dump(emu.labels["srv_host"], 8) == b"10.0.0.\x00"
+        print("  PASS Host '10.0.0.' rejected: '! Bad IP', form stays open")
+
+        # --- finish the address: typing clears the error, then RETURN -----
+        _ui_type_char(emu, "5", lambda: _cstr_len(emu, "srv_host", 16) == 8,
+                      "'5' completes 10.0.0.5")
+        _ui_wait(emu, lambda: "Host:     10.0.0.5" in emu.screen_text(),
+                 "Host row shows 10.0.0.5")
+        assert "! Bad IP" not in emu.screen_text(), "error should be cleared"
+        print("  PASS typing after the error clears it and appends to the Host")
+
+        # --- set the real target (probe.host:probe.port) and save ----------
+        _ui_set_field(emu, "srv_host", 16, probe.host)
+        emu.tap("return")
+        emu.wait_for("Select display profile", timeout=20)
+        time.sleep(0.1)
+        raw = emu.screen_text()
+        assert f"Host:     {probe.host}" in raw, raw
+        assert f"Port:     {probe.port}" in raw, raw
+        assert emu.dump(emu.labels["srv_host"], 16).split(b"\x00")[0] == \
+            probe.host.encode()
+        assert emu.dump(emu.labels["srv_port"], 6).split(b"\x00")[0] == \
+            str(probe.port).encode()
+        assert emu.dump(emu.labels["srv_port_num"], 2) == \
+            probe.port.to_bytes(2, "little")
+        print(f"  PASS RETURN saves Host {probe.host} / Port {probe.port}; "
+              f"menu + srv_host/srv_port/srv_port_num updated")
+
+        # --- the next connection attempt uses the edited target -----------
+        emu.tap("1")                       # 40-col profile connects at once
+        emu.wait_for(f"Server: {probe.host}:{probe.port}", timeout=60)
+        print(f"  PASS connection header shows Server: {probe.host}:{probe.port}")
+        emu.wait_for("Closed during handshake", timeout=120)
+        emu.wait_for("Press any key for menu", timeout=30)
+        assert probe.peers, "listener on the edited host:port received no connection"
+        assert probe.peers[0] == probe.host, probe.peers
+        assert any(b.startswith(b"SSH-2.0-") for b in probe.banners), probe.banners
+        print(f"  PASS TCP connection reached the edited target ({probe.host}:"
+              f"{probe.port}); client sent its SSH banner")
+
+        emu.tap("x")
+        emu.wait_for("Select display profile", timeout=60)
+        time.sleep(0.1)
+        raw = emu.screen_text()
+        assert f"Host:     {probe.host}" in raw, raw
+        assert f"Port:     {probe.port}" in raw, raw
+        print("  PASS edited host/port persist on the menu after a session")
+
+        emu.quit()
+        emu = None
+        print("  PASS runtime server address UI")
+    finally:
+        if emu is not None:
+            emu.close()
+        if probe is not None:
+            probe.stop()
         shutil.rmtree(work, ignore_errors=True)
 
 
@@ -1491,7 +1771,7 @@ def test_login_ui() -> None:
 def test_password_auth() -> None:
     """End-to-end username/password login (MockSshd, no sshd required):
 
-    * the login screen sets user alice / method password / password s3cret!;
+    * the settings screen sets user alice / method password / password s3cret!;
     * the client must NOT derive its public key (pubkey_blob_len stays 0),
       must send SSH_MSG_USERAUTH_REQUEST with method "password", the
       RFC 4252 boolean FALSE and the password, and then open the session
@@ -1852,6 +2132,12 @@ def main() -> int:
             test_login_ui()
         except AssertionError as e:
             print(f"  FAIL login UI layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_server_ui()
+        except AssertionError as e:
+            print(f"  FAIL server address layer: {e}")
             ok = False
     if ok:
         try:

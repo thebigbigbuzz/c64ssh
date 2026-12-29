@@ -18,7 +18,9 @@
 
 .include "ssh_config.inc"
 
-.import ssh_host_str
+; the runtime server address: srv_host (IPv4 text) and srv_port_num (binary),
+; both edited in the Connection settings screen (login.s)
+.import srv_host, srv_port_num
 .import sha256_init, sha256_update, sha256_final, sha256_digest
 .importzp sha2_src, sha2_len
 .importzp cz_p0, cz_p1, cz_p2
@@ -345,7 +347,7 @@ uci_status_cmp2:
     rts
 
 ; ---------------------------------------------------------------------------
-; net_open: connect to SSH_HOST:SSH_PORT via UCI OPEN_TCP
+; net_open: connect to srv_host:srv_port_num via UCI OPEN_TCP
 ;   out: A=0 ok (sock_handle set), or OPEN_* code
 ; ---------------------------------------------------------------------------
 net_open:
@@ -363,13 +365,13 @@ net_open:
     jsr uci_begin
     lda #UCI_CMD_TCP_CONNECT
     jsr uci_put
-    lda #<SSH_PORT
+    lda srv_port_num
     jsr uci_put
-    lda #>SSH_PORT
+    lda srv_port_num+1
     jsr uci_put
-    lda #<ssh_host_str
+    lda #<srv_host
     sta cz_p2
-    lda #>ssh_host_str
+    lda #>srv_host
     sta cz_p2+1
 @hostloop:
     ldy #0

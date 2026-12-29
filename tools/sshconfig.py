@@ -6,8 +6,14 @@ key in one compile-time include, so the whole client is a single 6502 PRG:
 
     .define SSH_HOST "..."
     .define SSH_PORT 22
+    .define SSH_PORT_STR "22"     ; the port as text for the settings screen
     .define SSH_USER "..."
     .macro  SSH_EMIT_KEY_D        ; 32 raw key bytes (big-endian)
+
+The settings are only boot defaults: host, port, user, auth method and
+password are all editable on the C64 in the Connection settings screen
+(menu 5).  SSH_HOST must be an IPv4 dotted quad of at most 15 characters
+and SSH_PORT 1..65535, because both fields are edited as text on screen.
 
 The tool also derives the matching public key Q = d*G (pure-Python P-256,
 standard library only) and prints the OpenSSH authorized_keys line to paste
@@ -153,6 +159,7 @@ def render_include(host: str, port: int, user: str, key: bytes) -> str:
         "",
         f'.define SSH_HOST "{host}"',
         f".define SSH_PORT {port}",
+        f'.define SSH_PORT_STR "{port}"',
         f'.define SSH_USER "{user}"',
         "",
         "; ECDSA P-256 private scalar d, 32 bytes big-endian (RFC 6979 signing)",
@@ -206,6 +213,17 @@ def main(argv: list[str]) -> int:
 
     if not valid_key(key):
         sys.stderr.write("private key is not in 1..n-1\n")
+        return 1
+
+    host = host.strip()
+    if not (1 <= len(host) <= 15) or any(c in host for c in '"\\'):
+        sys.stderr.write("host must be an IPv4 address of 1..15 characters\n")
+        return 1
+    if not 1 <= port <= 65535:
+        sys.stderr.write("port must be 1..65535\n")
+        return 1
+    if len(user) > 40 or any(c in user for c in '"\\'):
+        sys.stderr.write("user must be 1..40 characters without quotes\n")
         return 1
 
     text = render_include(host, port, user, key)
