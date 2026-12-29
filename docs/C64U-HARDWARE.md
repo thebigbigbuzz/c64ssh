@@ -153,6 +153,14 @@ second VIC, no additional video mode and no extended VIC registers**, so the
 - 40×25 with 8×8 glyphs and per-cell foreground/background colour through the
   1000-byte colour matrix at `$0400`.
 
+The hires bitmap is stored the way the VIC-II fetches it: row-interleaved,
+40 bytes per pixel row and 320 bytes per character row, so pixel row `py` of
+cell `(row, col)` lives at `$2000 + row*320 + py*40 + col` (`r_blit8` in
+`src/render.s`). A character-major layout (8 contiguous bytes per glyph) looks
+right in a naive memory dump but produces scrambled glyphs on a real VIC-II;
+`build/emu6502` therefore models the VIC-II picture (`frame FILE`) and the
+tests check the picture the chip would show, not just the terminal grid.
+
 What the C64U hardware *does* contribute:
 
 | Feature | Effect on C64SSH |

@@ -930,9 +930,15 @@ t_fg_bright:
 t_sgr:
     ldx #0
 @sgr_loop:
-    cpx #4
-    bcc @sgr_cont
-    rts
+    ; only the parameters actually sent: t_vt_np is the number of ';'
+    ; separators, so parameters are t_vt_p0 .. t_vt_p[t_vt_np].  The
+    ; trailing slots are zero-filled and must not be treated as explicit
+    ; 0 (reset) values, otherwise ESC[7m would set reverse and the implicit
+    ; 0 in the next slot would immediately clear it again.
+    cpx t_vt_np
+    bcc @sgr_cont           ; x < t_vt_np
+    beq @sgr_cont           ; x == t_vt_np
+    rts                     ; x > t_vt_np: no more parameters
 @sgr_cont:
     lda t_vt_p0,x
     beq @j_reset

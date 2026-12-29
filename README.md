@@ -188,7 +188,14 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   opens the form; DEL + typing edit the user name, SPACE toggles Auth to
   `password`, the typed password shows only as `*******`, cursor up/down moves
   between fields, RETURN saves to the menu, RUN/STOP keeps the edits.
-  **Password auth layer** (no sshd needed): a stdlib `MockSshd` in the test
+  **VIC display layer** (no server): `build/emu6502` models the VIC-II at
+  picture level (`$D011`/`$D016`/`$D018`/`$DD00` and a `frame FILE` command
+  that renders the 320×200 hires bitmap the chip would fetch), and the test
+  asserts that picture — every pixel of the 40-column menu and of the 80-col
+  green/amber/white screens — equals the terminal model and decodes back to
+  the readable screen text.  This is what catches bitmap-layout bugs: the VIC
+  wants the bitmap row-interleaved (40 bytes per pixel row, 320 bytes per
+  character row), not character-major.  **Password auth layer** (no sshd needed): a stdlib `MockSshd` in the test
   file speaks the same KEX/cipher/protocol and checks the client's
   `SSH_MSG_USERAUTH_REQUEST` (method `password`, boolean FALSE, user/password
   from the login screen), that password mode skips the public-key derivation,
@@ -286,7 +293,7 @@ tools/
   make_fonts.py        font sources -> font8x8_c64.bin (2 KB) + font4x8_c64.bin (1 KB)
   gen_cards.py         card definitions, render model, PNG previews, card binaries
   sshconfig.py         generate ssh_config.inc + authorized_keys line
-  emu6502.c            fast functional 6502 + minimal REU + mock UCI emulator (tests);
+  emu6502.c            fast functional 6502 + minimal REU + mock UCI + VIC-II picture model emulator (tests);
                        --no-reu / --no-turbo simulate a default C64U;
                        --reu-load / --reu-save preload and save REU ranges
   fonts/               pinned font sources + licences (see tools/fonts/README.md)

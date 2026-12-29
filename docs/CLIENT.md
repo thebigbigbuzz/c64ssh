@@ -30,7 +30,7 @@ assembly. `make client` builds it (51,201 bytes).
 | `src/reu_cache.s` | Versioned P-256 comb-table cache in REU bank 2; full-table SHA-256 validation and header store (`comb_cache_valid`, `comb_cache_store`) |
 | `src/amber.s` | UCI Control target palette: `GET_PALETTE`, `SET_PALETTE_COLOR` (colour 7 → `FF B0 00`), restore / `RESET_PALETTE` |
 | `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes, scrolling, DEC graphics, UTF-8 → Latin-1 |
-| `src/render.s` | VIC-II hires bitmap renderer: 8×8 glyphs with per-cell fg/bg (40 col) or 4×8 glyphs with one theme (80 col), dirty-row incremental redraw |
+| `src/render.s` | VIC-II hires bitmap renderer: 8×8 glyphs with per-cell fg/bg (40 col) or 4×8 glyphs with one theme (80 col), dirty-row incremental redraw; writes the bitmap row-interleaved as the VIC fetches it (40 bytes per pixel row, 320 per character row; `r_blit8`) |
 | `src/keyboard.s` | CIA1 matrix scanner, edge detection, 10 Hz auto-repeat, key map to ANSI/VT byte sequences, C= + RUN/STOP disconnect |
 | `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`, incl. `auth_user`, `auth_priv`) |
 | `src/client_data.s` | KEX/auth buffers (union at `$F7E8`), compact transport `keys[128]` (KDF C/D), session ID, tx buffer |
@@ -60,7 +60,7 @@ in BSS2 (`hw_flags`/`reu_probe` live at the end of the BSS2 area).
 | ZP | `$0084`–`$00BA` | Application zero page (`ssh_zp.s`, `client_zp.s`, `chacha_zp.s`) |
 | BSS2 | `$0200`–`$03FF` | Terminal, keyboard, UCI, transport, session state (`client_buffers.s`) |
 | LOW | `$0801`–`$1FFF` | Boot stub, `client_main`/connection flow (`CLIENT_LOW`), terminal parser (`TERM_CODE`), cipher glue (`CIPHER_CODE`); always visible |
-| BITMAP | `$2000`–`$3F3F` | VIC-II hires bitmap (8000 B = 25 rows × 8 scanlines × 40 bytes; $3F40–$3FFF is never fetched) |
+| BITMAP | `$2000`–`$3F3F` | VIC-II hires bitmap (8000 B = 25 rows × 8 scanlines × 40 bytes, row-interleaved; $3F40–$3FFF is never fetched) |
 | SPARE | `$3F40`–`$3FFF` | Bitmap tail: `CLIENT_SPARE` — login settings UI (`lg_render`, `lg_draw`, `login_build_request`) |
 | HIGH | `$4000`–`$9BFF` | Crypto libraries, fonts, public-key code, one-time crypto/cache initialization; the two alignment holes in front of the `$100`-aligned `LIB_X25519_DATA` (`$4D53`–`$4DFF`) and `LIB_NISTCURVES_TABLES` (`$84A3`–`$84FF`) hold `CLIENT_HIGHB`/`CLIENT_HIGHC` (more of `login.s`) |
 | SQTAB | `$9C00`–`$9FFF` | Shared quarter-square multiply table, rebuilt at boot by `mul_tables_init` |
@@ -336,7 +336,13 @@ make test       # runs every harness (needs cc65 + python3; py65 for M0 tests,
 make client     # just build/c64ssh.prg
 ```
 
-- `tests/test_client.py` — **hardware checks layer** (no server): boots the
+- `tests/test_client.py` — **VIC display layer** (no server): the emulator's
+  picture-level VIC-II model (`$D011`/`$D016`/`$D018`/`$DD00`; `frame FILE`
+  renders the 320×200 hires bitmap a real chip would fetch) must produce the
+  terminal screen pixel for pixel for the 40-column colour menu and the 80-col
+  green/amber/white profiles, and the picture must decode back to the readable
+  text (catches bitmap layout / VIC mode errors).
+  **Hardware checks layer** (no server): boots the
   client with `--no-turbo --no-reu` (a default C64U: `$D031` reads `$FF`,
   `$DF00`–`$DF0A` read `$FF` and ignore writes), checks the turbo hint on the
   boot menu and that choosing a profile shows the REU-disabled setup message

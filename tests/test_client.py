@@ -499,6 +499,9 @@ class MockSshd:
         self.auth_requests: list[dict] = []
         self.shell_rx = b""
         self.echo = b"C64SSH_PW_OK"
+        # ANSI green prompt: exercises SGR colour handling in the 40-column
+        # renderer (ESC[32m ... ESC[0m).
+        self.prompt = b"\x1b[32mmock$ \x1b[0m"
         self.error: BaseException | None = None
         self.done = threading.Event()
         self._stop = False
@@ -702,7 +705,7 @@ class MockSshd:
             if rtype == b"shell":
                 break
 
-        send_enc(bytes([94]) + u32(client_chan) + tcrypto.ssh_str(b"mock$ "))
+        send_enc(bytes([94]) + u32(client_chan) + tcrypto.ssh_str(self.prompt))
         try:
             while True:
                 pkt = recv_enc()
@@ -710,7 +713,8 @@ class MockSshd:
                     data, off = tcrypto.parse_ssh_str(pkt, 5)
                     self.shell_rx += data
                     send_enc(bytes([94]) + u32(client_chan)
-                             + tcrypto.ssh_str(b"\r\n" + self.echo + b"\r\nmock$ "))
+                             + tcrypto.ssh_str(b"\r\n" + self.echo + b"\r\n"
+                                               + self.prompt))
                 elif pkt[0] == 1:                # DISCONNECT
                     return
         except EOFError:
@@ -958,6 +962,290 @@ def _password_row_mask(emu: EmuRun) -> str | None:
     return None
 
 
+def _reverse_rows(emu: EmuRun) -> list[bool]:
+    """For each of the 25 rows: does any cell carry the reverse-video bit?"""
+    cols = emu.byte("t_cols")
+    attrs = emu.dump(emu.labels["term_attr"], cols * 25)
+    return [any(b & 1 for b in attrs[r * cols:(r + 1) * cols])
+            for r in range(25)]
+
+
+def _cell_colors(emu: EmuRun, needle: str) -> list[int] | None:
+    """term_color ((fg<<4)|bg) of the cells spelling needle (40-col)."""
+    cols, rows = emu.screen()
+    color = emu.dump(emu.labels["term_color"], cols * 25)
+    for r, row in enumerate(rows):
+        c = row.find(needle)
+        if c >= 0:
+            base = r * cols + c
+            return list(color[base:base + len(needle)])
+    return None
+
+
+# ---------------------------------------------------------------------------
+# layer 1b: VIC-II picture (the emulator renders what the hardware shows)
+# ---------------------------------------------------------------------------
+# build/emu6502 models the VIC-II at picture level ($D011/$D016/$D018/$DD00
+# and `frame FILE` renders the 320x200 hires bitmap the chip would fetch).
+# These helpers compare that picture with the client's terminal model and
+# decode the text the user actually sees, so a wrong bitmap layout (the VIC
+# wants it row-interleaved: 40 bytes per pixel row, 320 per character row)
+# or a wrong VIC mode fails the test instead of only checking term_chars.
+FONT8_BIN = BUILD / "fonts" / "font8x8_c64_128.bin"
+FONT4_BIN = BUILD / "fonts" / "font4x8_c64_128.bin"
+
+
+def _vic_frame(emu: EmuRun) -> list[list[int]]:
+    """Render the VIC-II picture (emulator `frame`) -> 200x320 palette indices."""
+    emu.seq += 1
+    path = emu.tmp / f"frame{emu.seq}.ppm"
+    emu.send(f"frame {path}")
+    deadline = time.time() + 10.0
+    parsed = None
+    while time.time() < deadline:
+        if path.exists():
+            try:
+                hdr, rest = path.read_bytes().split(b"\n255\n", 1)
+                if len(rest) == 320 * 200 * 3:
+                    parsed = (hdr, rest)
+                    break
+            except ValueError:
+                pass
+        time.sleep(0.002)
+    assert parsed is not None, "emulator frame dump timed out"
+    assert parsed[0].split(b"\n")[0] == b"P6", "frame is not a binary PPM"
+    pal = emu.palette()
+    lut = {pal[i * 3:i * 3 + 3]: i for i in range(16)}
+    px = parsed[1]
+    out = []
+    for y in range(200):
+        base = y * 320 * 3
+        row = []
+        for x in range(320):
+            rgb = px[base + x * 3:base + x * 3 + 3]
+            assert rgb in lut, f"frame pixel ({x},{y}) is not a palette colour: {rgb.hex()}"
+            row.append(lut[rgb])
+        out.append(row)
+    return out
+
+
+def _expected_vic(emu: EmuRun) -> list[list[int]]:
+    """The 200x320 picture the client's terminal model should produce on a
+    VIC-II in hires bitmap mode (matrix $0400, bitmap $2000)."""
+    cols, _ = emu.screen()
+    chars = emu.dump(emu.labels["term_chars"], cols * 25)
+    attrs = emu.dump(emu.labels["term_attr"], cols * 25)
+    matrix = emu.dump(0x0400, 1000)
+    t_row, t_col = emu.byte("t_row"), emu.byte("t_col")
+    f8 = FONT8_BIN.read_bytes()
+    f4 = FONT4_BIN.read_bytes()
+    pic = [[0] * 320 for _ in range(200)]
+    if cols == 40:
+        for r in range(25):
+            for c in range(40):
+                cell = r * 40 + c
+                ch, at = chars[cell], attrs[cell]
+                idx = ch - 0x20 if 0x20 <= ch <= 0x9F else 0x7F
+                glyph = list(f8[idx * 8:idx * 8 + 8])
+                if at & 2:          # bold thickens pixels
+                    glyph = [(v | (v >> 1)) & 0xFF for v in glyph]
+                if at & 4:          # underline
+                    glyph[7] = 0xFF
+                m = matrix[cell]     # already carries reverse / cursor swap
+                fg, bg = m >> 4, m & 0x0F
+                for py in range(8):
+                    row = pic[r * 8 + py]
+                    for pxx in range(8):
+                        row[c * 8 + pxx] = fg if glyph[py] & (0x80 >> pxx) else bg
+    else:
+        fg, bg = matrix[0] >> 4, matrix[0] & 0x0F   # uniform theme byte
+        for r in range(25):
+            for c in range(40):
+                left, right = [], []
+                for cc, dst in ((2 * c, left), (2 * c + 1, right)):
+                    cell = r * 80 + cc
+                    ch, at = chars[cell], attrs[cell] & 3
+                    if r == t_row and cc == t_col:
+                        at ^= 1
+                    gi = ch - 0x20 if 0x20 <= ch <= 0x9F else 0x7F
+                    for byte in f4[gi * 4:gi * 4 + 4]:
+                        for n in (byte >> 4, byte & 0x0F):
+                            if at & 1:
+                                n ^= 0x0F
+                            if at & 2:
+                                n |= n >> 1
+                            dst.append(n)
+                for py in range(8):
+                    byte = (left[py] << 4) | right[py]
+                    row = pic[r * 8 + py]
+                    for pxx in range(8):
+                        row[c * 8 + pxx] = fg if byte & (0x80 >> pxx) else bg
+    return pic
+
+
+def _vic_text(emu: EmuRun, frame: list[list[int]]) -> list[str]:
+    """Decode the text a viewer reads off the VIC-II picture."""
+    cols, _ = emu.screen()
+    matrix = emu.dump(0x0400, 1000)
+    f8 = FONT8_BIN.read_bytes()
+    f4 = FONT4_BIN.read_bytes()
+    rows: list[str] = []
+    if cols == 40:
+        table: dict[tuple[int, ...], str] = {}
+        for i in range(128):
+            g = list(f8[i * 8:i * 8 + 8])
+            for bold in (0, 2):
+                for under in (0, 4):
+                    gg = list(g)
+                    if bold:
+                        gg = [(v | (v >> 1)) & 0xFF for v in gg]
+                    if under:
+                        gg[7] = 0xFF
+                    table.setdefault(tuple(gg), chr(0x20 + i))
+        for r in range(25):
+            s = ""
+            for c in range(40):
+                fg = matrix[r * 40 + c] >> 4
+                pat = []
+                for py in range(8):
+                    b = 0
+                    for pxx in range(8):
+                        b = (b << 1) | (1 if frame[r * 8 + py][c * 8 + pxx] == fg else 0)
+                    pat.append(b)
+                s += table.get(tuple(pat), "?")
+            rows.append(s.rstrip())
+    else:
+        table4: dict[tuple[int, ...], str] = {}
+        for i in range(128):
+            for combo in range(4):
+                vals = []
+                for byte in f4[i * 4:i * 4 + 4]:
+                    for n in (byte >> 4, byte & 0x0F):
+                        if combo & 1:
+                            n ^= 0x0F
+                        if combo & 2:
+                            n |= n >> 1
+                        vals.append(n)
+                table4.setdefault(tuple(vals), chr(0x20 + i))
+        fg = matrix[0] >> 4
+        for r in range(25):
+            s = ""
+            for c in range(40):
+                cells = ""
+                for half in (0, 1):
+                    pat = []
+                    for py in range(8):
+                        b = 0
+                        for pxx in range(4):
+                            x = c * 8 + half * 4 + pxx
+                            b = (b << 1) | (1 if frame[r * 8 + py][x] == fg else 0)
+                        pat.append(b)
+                    cells += table4.get(tuple(pat), "?")
+                s += cells
+            rows.append(s.rstrip())
+    return rows
+
+
+def _vic_settle(emu: EmuRun) -> list[list[int]]:
+    """Wait for a stable screen and assert the VIC picture matches it."""
+    last = None
+    for _ in range(40):
+        frame = _vic_frame(emu)
+        exp = _expected_vic(emu)
+        frame2 = _vic_frame(emu)
+        if frame != frame2:
+            time.sleep(0.05)
+            continue
+        last = (frame, exp)
+        if frame == exp:
+            return frame
+    assert last is not None, "VIC frame never became stable"
+    frame, exp = last
+    bad = [(r, c) for r in range(25) for c in range(40)
+           if any(frame[r * 8 + py][c * 8 + pxx] != exp[r * 8 + py][c * 8 + pxx]
+                  for py in range(8) for pxx in range(8))]
+    raise AssertionError(
+        f"VIC picture differs from the terminal model in {len(bad)} cells "
+        f"(first: {bad[:8]}); VIC text:\n" +
+        "\n".join(_vic_text(emu, frame)))
+
+
+def test_vic_display() -> None:
+    """The VIC-II picture the emulator renders from the client's memory and
+    registers is the terminal screen: hires bitmap mode on (D011=$3B),
+    $D016=$08, $D018=$18, VIC bank 0, bitmap stored row-interleaved; the
+    40-col menu and the 80-col mono profiles all decode to the same text."""
+    work = Path(tempfile.mkdtemp(prefix="c64vic_"))
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        dead_port = free_port()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(dead_port), "--user", "vicuser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+
+        emu = EmuRun(prg, lbl)
+        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for("5 = Login settings", timeout=30)
+        # VIC mode registers: hires bitmap, display on, 25 rows; 40 columns,
+        # hires; screen $0400, bitmap $2000; VIC bank 0 (CIA2 DD00 bits 0-1)
+        assert emu.dump(0xD011, 1)[0] == 0x3B, f"D011={emu.dump(0xD011, 1)[0]:#04x}"
+        assert emu.dump(0xD016, 1)[0] == 0x08, f"D016={emu.dump(0xD016, 1)[0]:#04x}"
+        assert emu.dump(0xD018, 1)[0] == 0x18, f"D018={emu.dump(0xD018, 1)[0]:#04x}"
+        assert emu.dump(0xDD00, 1)[0] & 3 == 3, "VIC not in bank 0"
+        frame = _vic_settle(emu)
+        txt = "\n".join(_vic_text(emu, frame))
+        assert "C64SSH 0.2" in txt, f"menu title not readable on the VIC picture:\n{txt}"
+        assert "Select display profile" in txt, f"menu not readable on the VIC picture:\n{txt}"
+        assert "5 = Login settings" in txt, f"login line missing on the VIC picture:\n{txt}"
+        print("  PASS 40-col VIC picture matches the terminal and is readable")
+
+        # 80-col profiles: green, amber, white; then back to 40-col colour.
+        for key, theme, label in (("2", 0xD0, "green"), ("3", 0x70, "amber"),
+                                  ("4", 0xF0, "white")):
+            emu.tap(key)
+            emu.wait_until(lambda: emu.byte("t_cols") == 80,
+                           f"80 columns for profile {key}", timeout=30)
+            emu.wait_for("Could not open the TCP connection", timeout=180)
+            emu.wait_for("Press any key for menu", timeout=30)
+            frame = _vic_settle(emu)
+            matrix = emu.dump(0x0400, 1000)
+            assert set(matrix) == {theme}, \
+                f"80-col {label}: matrix bytes {sorted(set(matrix))}, want {theme:#04x}"
+            txt = "\n".join(_vic_text(emu, frame))
+            assert "Could not open the TCP connection" in txt, \
+                f"80-col {label}: result text not readable on the VIC picture:\n{txt}"
+            assert "Press any key for menu" in txt
+            if label == "amber":
+                assert palette_entry(emu.palette(), 7) == PALETTE_AMBER
+                assert any(v == 7 for row in frame for v in row), \
+                    "amber profile: no colour-7 pixels in the VIC picture"
+            print(f"  PASS 80-col {label}: VIC picture matches the terminal "
+                  f"(theme {theme:#04x})")
+            emu.tap("x")
+            emu.wait_for("Select display profile", timeout=60)
+            frame = _vic_settle(emu)
+            txt = "\n".join(_vic_text(emu, frame))
+            assert "Select display profile" in txt, \
+                f"80-col {label} menu not readable on the VIC picture:\n{txt}"
+
+        emu.tap("1")
+        emu.wait_until(lambda: emu.byte("t_cols") == 40, "40 columns again", timeout=30)
+        emu.wait_for("Could not open the TCP connection", timeout=180)
+        frame = _vic_settle(emu)
+        assert emu.dump(0xD011, 1)[0] == 0x3B
+        txt = "\n".join(_vic_text(emu, frame))
+        assert "Could not open the TCP connection" in txt, txt
+        print("  PASS back to 40-col colour: VIC picture matches the terminal")
+    finally:
+        if emu is not None:
+            emu.close()
+
+
 # ---------------------------------------------------------------------------
 # layer 2b: login settings screen (no server)
 # ---------------------------------------------------------------------------
@@ -996,6 +1284,19 @@ def test_login_ui() -> None:
         assert "RUN/STOP back" in flat, emu.screen_text()
         print("  PASS login settings screen: User / Auth / Password + key help")
 
+        # --- the active field is highlighted (SGR 7 reverse video) --------
+        # Regression test: the SGR parser used to treat the unused zero-filled
+        # parameter slots as explicit 0 (reset) values, so ESC[7m was undone
+        # immediately and the form had no visible cursor/active field.
+        _ui_wait(emu, lambda: _reverse_rows(emu)[3], "User field reverse video")
+        rev = _reverse_rows(emu)
+        assert not rev[4] and not rev[5], \
+            f"inactive fields must not be highlighted: {rev}"
+        flat = flatten(emu.screen_text())
+        for leak in ("[7m", "[0m", "[", "]"):
+            assert leak not in flat, f"escape text {leak!r} leaked to the screen"
+        print("  PASS active User field highlighted in reverse video")
+
         lens = lambda: emu.dump(emu.labels["lg_lens"], 3)
         # --- edit the user name: DEL, DEL, 'x' ---------------------------
         _ui_tap(emu, "del", lambda: lens()[0] == 6, "DEL #1")
@@ -1009,6 +1310,9 @@ def test_login_ui() -> None:
 
         # --- Auth field: SPACE toggles public key -> password ------------
         _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Auth")
+        _ui_wait(emu, lambda: _reverse_rows(emu)[4], "Auth field reverse video")
+        assert not _reverse_rows(emu)[3], "User field still highlighted"
+        print("  PASS highlight follows the cursor to the Auth field")
         _ui_tap(emu, "space", lambda: emu.byte("lg_method") == 1, "SPACE toggle")
         _ui_wait(emu, lambda: "Auth:     password" in emu.screen_text(),
                  "Auth row shows password")
@@ -1110,7 +1414,16 @@ def test_password_auth() -> None:
 
         emu.tap("y")
         emu.wait_for("mock$", timeout=240)
-        print(f"  PASS password login, session shell prompt ({time.time() - t0:.1f}s)")
+        # The mock prompt is ESC[32mmock$ ESC[0m: in the 40-column colour
+        # profile the prompt cells must carry fg 5 (green) and no raw escape
+        # text may leak to the grid.
+        colors = _cell_colors(emu, "mock$")
+        assert colors is not None, emu.screen_text()
+        assert all((c >> 4) == 5 for c in colors), \
+            f"prompt not green (term_color={['%02x' % c for c in colors]})"
+        flat = flatten(emu.screen_text())
+        assert "[32m" not in flat and "[0m" not in flat, emu.screen_text()
+        print(f"  PASS password login, green SGR prompt ({time.time() - t0:.1f}s)")
 
         assert len(mock.auth_requests) == 1, mock.auth_requests
         req = mock.auth_requests[0]
@@ -1406,6 +1719,12 @@ def main() -> int:
             test_profiles()
         except AssertionError as e:
             print(f"  FAIL profile layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_vic_display()
+        except AssertionError as e:
+            print(f"  FAIL VIC display layer: {e}")
             ok = False
     if ok:
         try:

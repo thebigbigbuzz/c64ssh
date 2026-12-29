@@ -2,6 +2,9 @@
 ; render.s - VIC-II hires bitmap terminal renderer (40x25 colour / 80x25 mono)
 ;
 ; VIC bank 0: screen matrix $0400, bitmap $2000, screen byte = (fg<<4)|bg.
+; The hires bitmap is stored the way the VIC fetches it: row-interleaved,
+; 40 bytes per pixel row, 320 bytes per character row; glyph row py of
+; cell (row, col) is at BITMAP + row*320 + py*40 + col (r_blit8).
 ; Dirty rows (t_dirty bit mask) are redrawn on demand; the cursor cell is
 ; drawn reversed (bit0 of the cell attribute toggled).  The renderer tracks
 ; the last drawn cursor position and marks old/new cursor rows dirty by
@@ -522,22 +525,16 @@ r_draw40:
     ; glyph -> r_buf
     lda cz_a
     jsr r_expand40
-    ; r_buf -> bitmap
-    ldy #0
-@cp:
-    lda r_buf,y
-    sta (cz_p1),y
-    iny
-    cpy #8
-    bne @cp
-    ; advance pointers
+    ; r_buf -> bitmap cell (VIC hires layout: 40 bytes per pixel row)
     lda cz_p1
     clc
-    adc #8
-    sta cz_p1
-    bcc @nb
-    inc cz_p1+1
-@nb:
+    adc r_col
+    sta cz_q
+    lda cz_p1+1
+    adc #0
+    sta cz_q+1
+    jsr r_blit8
+    ; advance screen matrix pointer
     inc cz_p0
     bne @ns
     inc cz_p0+1
@@ -549,6 +546,30 @@ r_draw40:
     rts
 @again:
     jmp @loop
+
+; ---------------------------------------------------------------------------
+; r_blit8: r_buf[0..7] -> VIC hires bitmap cell at (cz_q), stride 40 bytes
+;   The VIC fetches a hires bitmap row-interleaved: 40 bytes per pixel
+;   row, 320 bytes per character row.  A glyph's row py lives at
+;   bitmap + row*320 + py*40 + col.
+; ---------------------------------------------------------------------------
+r_blit8:
+    ldx #0
+@l:
+    ldy #0
+    lda r_buf,x
+    sta (cz_q),y
+    lda cz_q
+    clc
+    adc #40
+    sta cz_q
+    bcc @n
+    inc cz_q+1
+@n:
+    inx
+    cpx #8
+    bne @l
+    rts
 
 ; ---------------------------------------------------------------------------
 ; r_xnib: A = nibble, cz_c = combo<<4 -> A = r_xtab[combo<<4 | nibble]
@@ -741,7 +762,7 @@ r_draw80:
     sta cz_q+1
     lda cz_a
     jsr r_expand4
-    ; combine nibbles into bitmap bytes
+    ; combine nibbles into r_buf, then blit the cell (stride 40)
     ldy #0
 @comb:
     lda r_buf,y
@@ -750,18 +771,18 @@ r_draw80:
     asl a
     asl a
     ora r_nib,y
-    sta (cz_p1),y
+    sta r_buf,y
     iny
     cpy #8
     bne @comb
-    ; cz_p1 += 8
     lda cz_p1
     clc
-    adc #8
-    sta cz_p1
-    bcc @nb
-    inc cz_p1+1
-@nb:
+    adc r_col
+    sta cz_q
+    lda cz_p1+1
+    adc #0
+    sta cz_q+1
+    jsr r_blit8
     inc r_col
     lda r_col
     cmp #40

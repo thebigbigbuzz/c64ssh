@@ -15,6 +15,15 @@
  *     GET_PALETTE/SET_PALETTE_COLOR/RESET_PALETTE (for the amber profile)
  *   - a CIA1 keyboard matrix at $DC00/$DC01 and a TOD clock at $DC08-$DC0B
  *     so scripts can type into the client (--ctl reads commands on stdin)
+ *   - a picture-level VIC-II ($D000-$D02E + $DD00 bank bits): the control
+ *     interface's `frame FILE` renders what a real VIC-II would show from
+ *     the current memory + registers (standard/multicolour/ECM text,
+ *     hires/multicolour bitmap, VIC bank, $D018 matrix/bitmap/char base,
+ *     border/background colours) as a 320x200 PPM using the UCI palette.
+ *     Character modes fetch glyphs from the `--charrom FILE` image when the
+ *     character base is $1000/$1800 (the C64 character ROM), else from RAM.
+ *     This is what catches renderer layout bugs: the bitmap must be stored
+ *     row-interleaved (40 bytes per pixel row), not character-major.
  *
  * It is a development/test tool only; it is not a cycle-accurate C64.
  *
@@ -34,10 +43,12 @@
  *                         $FF and ignore writes; the client must detect it)
  *   --no-turbo            Turbo Control Off/Manual, like a default C64U
  *                         ($D031 reads $FF and ignores writes)
+ *   --charrom FILE        4 KB C64 character ROM image for char-mode frames
  *   --ctl                 read control commands from stdin while running:
  *                           tap <key> [hold] | down <key> | up <key>
  *                           type <text>\n | dump ADDR:LEN:FILE |
- *                           palette FILE | watch ADDR:LEN | quit
+ *                           palette FILE | watch ADDR:LEN |
+ *                           frame FILE | quit
  *                         (watch prints CPU writes in ADDR..ADDR+LEN-1 with
  *                          the instruction count, up to 2000 hits)
  *                         (<key> is a single ASCII char or one of: return,
@@ -421,6 +432,12 @@ static void uci_write_reg(uint16_t addr, uint8_t v) {
 static uint8_t kbd_matrix[8]; /* per column: bit r = key (col,row r) down */
 static int ctl_on;            /* --ctl */
 
+/* --- VIC-II ($D000-$D02E) + CIA2 port A ($DD00 VIC bank bits) -------------- */
+static uint8_t vic[0x30];
+static uint8_t vic_dd00;
+static uint8_t charrom[4096];
+static int vic_charrom;
+
 /* pending press/release events (tap/type)
  *
  * A `type` line schedules one key at a time: press at press_at, release at
@@ -557,6 +574,15 @@ static inline uint8_t rd(uint16_t addr) {
         return kbd_read_dc01();
     if (addr >= 0xDC08 && addr <= 0xDC0B)
         return tod_read(addr);
+    if (addr >= 0xD000 && addr <= 0xD02E) {
+        if (addr == 0xD011) /* raster MSB in bit 7, latch bits below */
+            return (uint8_t)((vic[0x11] & 0x7F) | (((insns >> 9) & 1) << 7));
+        if (addr == 0xD012)
+            return (uint8_t)((insns >> 1) & 0xFF);
+        return vic[addr - 0xD000];
+    }
+    if (addr == 0xDD00)
+        return vic_dd00;
     return mem[addr];
 }
 
@@ -573,6 +599,10 @@ static inline void wr(uint16_t addr, uint8_t v) {
         return;
     }
     mem[addr] = v;
+    if (addr >= 0xD000 && addr <= 0xD02E)
+        vic[addr - 0xD000] = v;
+    if (addr == 0xDD00)
+        vic_dd00 = v;
     if (watch_len && addr >= watch_addr && addr < watch_addr + watch_len &&
         watch_hits < 2000) {
         watch_hits++;
@@ -951,6 +981,103 @@ static int ctl_eof;
  * client's key-repeat delay) so a typed character is never auto-repeated. */
 #define CTL_TYPE_HOLD 200000ULL
 
+/* --- VIC-II picture renderer (`frame FILE`) --------------------------------
+ * Renders the 320x200 display window exactly as a VIC-II reads it from the
+ * current memory and registers, into a binary PPM using the UCI palette.
+ * Colours are palette indices 0..15; the palette is the mock UCI palette so
+ * the amber profile's SET_PALETTE_COLOR changes show up in the picture.
+ */
+static int vic_frame(const char *path) {
+    uint8_t d011 = vic[0x11], d016 = vic[0x16], d018 = vic[0x18];
+    int bmm = (d011 >> 5) & 1;   /* bitmap mode */
+    int ecm = (d011 >> 6) & 1;   /* extended colour mode */
+    int mcm = (d016 >> 4) & 1;   /* multicolour mode */
+    int bank = (~vic_dd00) & 3;
+    uint16_t base = (uint16_t)(bank * 0x4000);
+    uint16_t matrix = (uint16_t)(base + ((d018 >> 4) & 0x0F) * 0x400);
+    uint16_t bmp = (uint16_t)(base + ((d018 >> 3) & 1) * 0x2000);
+    uint16_t chr = (uint16_t)(base + ((d018 >> 1) & 7) * 0x800);
+    int romchars = (chr >= 0x1000 && chr < 0x2000 && vic_charrom &&
+                    (bank == 0 || bank == 2));
+    uint8_t bg[4];
+    bg[0] = vic[0x21] & 0x0F;
+    bg[1] = vic[0x22] & 0x0F;
+    bg[2] = vic[0x23] & 0x0F;
+    bg[3] = vic[0x24] & 0x0F;
+    uint8_t fb[200][320];
+    for (int r = 0; r < 25; r++) {
+        for (int c = 0; c < 40; c++) {
+            int cell = r * 40 + c;
+            uint8_t sc = mem[(uint16_t)(matrix + cell) & 0xFFFF];
+            uint8_t cram = mem[0xD800 + (cell & 0x3FF)] & 0x0F;
+            for (int py = 0; py < 8; py++) {
+                uint8_t bits = 0;
+                uint8_t fg = 0, cellbg = bg[0];
+                if (bmm) {
+                    /* hires/multicolour bitmap: row-interleaved, 40 bytes per row */
+                    bits = mem[(uint16_t)(bmp + r * 320 + py * 40 + c) & 0xFFFF];
+                    fg = sc >> 4;
+                    cellbg = sc & 0x0F;
+                    if (mcm) {
+                        for (int px = 0; px < 8; px += 2) {
+                            int v = (bits >> (6 - px)) & 3;
+                            uint8_t col;
+                            if (v == 0) col = bg[0];
+                            else if (v == 1) col = sc >> 4;
+                            else if (v == 2) col = sc & 0x0F;
+                            else col = cram;
+                            fb[r * 8 + py][c * 8 + px] = col;
+                            fb[r * 8 + py][c * 8 + px + 1] = col;
+                        }
+                    } else {
+                        for (int px = 0; px < 8; px++)
+                            fb[r * 8 + py][c * 8 + px] =
+                                (bits & (0x80 >> px)) ? fg : cellbg;
+                    }
+                } else {
+                    /* character modes */
+                    uint8_t code = ecm ? (sc & 0x3F) : sc;
+                    uint8_t ecbg = ecm ? bg[(sc >> 6) & 3] : bg[0];
+                    if (romchars)
+                        bits = charrom[(uint16_t)(chr - 0x1000 + code * 8 + py) & 0xFFF];
+                    else
+                        bits = mem[(uint16_t)(chr + code * 8 + py) & 0xFFFF];
+                    if (mcm) {
+                        for (int px = 0; px < 8; px += 2) {
+                            int v = (bits >> (6 - px)) & 3;
+                            uint8_t col;
+                            if (ecm) col = ecbg;
+                            else if (v == 0) col = bg[0];
+                            else if (v == 1) col = bg[1];
+                            else if (v == 2) col = bg[2];
+                            else col = cram;
+                            fb[r * 8 + py][c * 8 + px] = col;
+                            fb[r * 8 + py][c * 8 + px + 1] = col;
+                        }
+                    } else {
+                        for (int px = 0; px < 8; px++)
+                            fb[r * 8 + py][c * 8 + px] =
+                                (bits & (0x80 >> px)) ? cram : ecbg;
+                    }
+                }
+            }
+        }
+    }
+    char tmp[1100];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    if (!f) return -1;
+    fprintf(f, "P6\n320 200\n255\n");
+    for (int y = 0; y < 200; y++)
+        for (int x = 0; x < 320; x++) {
+            const uint8_t *p = &uci_palette[(fb[y][x] & 0x0F) * 3];
+            fwrite(p, 1, 3, f);
+        }
+    fclose(f);
+    if (rename(tmp, path) != 0) { remove(tmp); return -1; }
+    return 0;
+}
+
 static int ctl_dump(const char *arg) {
     const char *c1 = strchr(arg, ':');
     const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
@@ -1044,6 +1171,10 @@ static void ctl_exec(char *line) {
         } else {
             fprintf(stderr, "emu6502: ctl: bad watch '%s'\n", line + 6);
         }
+    } else if (!strncmp(line, "frame ", 6)) {
+        /* render what the VIC-II would show right now (320x200 PPM) */
+        if (vic_frame(line + 6) != 0)
+            fprintf(stderr, "emu6502: ctl: cannot write frame '%s'\n", line + 6);
     } else if (!strncmp(line, "palette ", 8)) {
         /* dump the mock UCI Control-target palette (16 x RGB) */
         FILE *f = fopen(line + 8, "wb");
@@ -1262,6 +1393,15 @@ int main(int argc, char **argv) {
             reu_on = 0;
         } else if (!strcmp(argv[i], "--no-turbo")) {
             turbo_on = 0;
+        } else if (!strcmp(argv[i], "--charrom") && i + 1 < argc) {
+            FILE *cf = fopen(argv[++i], "rb");
+            if (!cf || fread(charrom, 1, sizeof(charrom), cf) != sizeof(charrom)) {
+                fprintf(stderr, "bad --charrom\n");
+                if (cf) fclose(cf);
+                return 2;
+            }
+            fclose(cf);
+            vic_charrom = 1;
         } else if (!strcmp(argv[i], "--ctl")) {
             ctl_on = 1;
         } else if (!strcmp(argv[i], "--quiet")) {
@@ -1323,6 +1463,15 @@ int main(int argc, char **argv) {
     halted = 0;
     insns = 0;
     memcpy(uci_palette, uci_palette_default, 48);
+    /* KERNAL power-on VIC state: text mode, screen $0400, char ROM, light
+     * blue border, blue background */
+    memset(vic, 0, sizeof(vic));
+    vic[0x11] = 0x1B;
+    vic[0x16] = 0x08;
+    vic[0x18] = 0x15;
+    vic[0x20] = 0x0E;
+    vic[0x21] = 0x06;
+    vic_dd00 = 0x03;
     uci_debug = getenv("EMU_UCI_DEBUG") != NULL;
     uci_trace_resp = getenv("EMU_TRACE_RESP") ? atoi(getenv("EMU_TRACE_RESP")) : 0;
     if (getenv("EMU_RAND_HEX")) {
