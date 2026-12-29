@@ -569,7 +569,7 @@ def test_profiles() -> None:
         emu = EmuRun(prg, lbl)
         t0 = time.time()
         txt = emu.wait_for("Select display profile", timeout=60)
-        assert "C64SSH 0.1" in txt
+        assert "C64SSH 0.2" in txt
         # The hint would be printed right after "Choice: "; give the client a
         # moment to finish printing the menu before checking it is absent.
         time.sleep(0.1)
@@ -751,7 +751,7 @@ def test_e2e() -> None:
 
         # 1. boot menu, 40-column colour profile
         txt = emu.wait_for("Select display profile", timeout=60)
-        assert "C64SSH 0.1" in txt
+        assert "C64SSH 0.2" in txt
         assert emu.byte("t_cols") == 40
         print(f"  PASS boot menu ({time.time() - t0:.1f}s)")
 
@@ -803,7 +803,7 @@ def test_e2e() -> None:
         # 7. the result screen returns to the menu
         emu.tap("x")
         txt = emu.wait_for("Select display profile", timeout=60)
-        assert "C64SSH 0.1" in txt
+        assert "C64SSH 0.2" in txt
         print(f"  PASS result -> menu ({time.time() - t0:.1f}s)")
 
         # 8. sshd log should show a successful publickey login

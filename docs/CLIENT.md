@@ -99,7 +99,7 @@ This compaction reclaims 256 B of the tightly packed `BANK` area.
    probe at bank-2 offset `$7FFC` (else result 12; see
    [C64U-HARDWARE.md](C64U-HARDWARE.md)) → P-256 cache validation, with
    `ec_precompute_256` only on a miss → user public-key derivation → open TCP socket → **version exchange**
-   (`SSH-2.0-C64U_SSH_0.1`) → **`kex_phase`**: send KEXINIT
+   (`SSH-2.0-C64U_SSH_0.2`) → **`kex_phase`**: send KEXINIT
    (`curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com`;
    host key `ecdsa-sha2-nistp256`; cipher `chacha20-poly1305@openssh.com`;
    MAC `hmac-sha2-256`; compression `none`), receive server KEXINIT, send

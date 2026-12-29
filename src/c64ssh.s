@@ -519,7 +519,7 @@ recv_fail:
 ; ---------------------------------------------------------------------------
 ; version exchange (RFC 4253 section 4.2)
 ; ---------------------------------------------------------------------------
-var_line: .byte "SSH-2.0-C64U_SSH_0.1", $0D, $0A
+var_line: .byte "SSH-2.0-C64U_SSH_0.2", $0D, $0A
 var_line_e:
 
 ; net_getc: read one raw byte from the socket; C=1 on EOF/error
@@ -1485,7 +1485,7 @@ ssh_key_d:    SSH_EMIT_KEY_D
 
 s_menu:
     .byte $0D, $0A
-    .byte "  C64SSH 0.1 - C64 Ultimate SSH client", $0D, $0A, $0D, $0A
+    .byte "  C64SSH 0.2 - C64 Ultimate SSH client", $0D, $0A, $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
     .byte "   1 = 40x25 full colour", $0D, $0A
     .byte "   2 = 80x25 monochrome green", $0D, $0A
@@ -1493,7 +1493,7 @@ s_menu:
     .byte "   4 = 80x25 monochrome white", $0D, $0A, $0D, $0A
     .byte "  Choice: ", 0
 s_hdr:
-    .byte $0D, $0A, "C64SSH 0.1", $0D, $0A, "Server: ", 0
+    .byte $0D, $0A, "C64SSH 0.2", $0D, $0A, "Server: ", 0
 s_connecting:
     .byte $0D, $0A, "Connecting...", $0D, $0A, 0
 s_crypto:
