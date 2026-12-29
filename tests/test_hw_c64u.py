@@ -408,7 +408,7 @@ def main() -> int:
         wait_for(dev, labels, tc.LOGIN_FORM, timeout=180)
         cols, rows = screen(dev, labels)
         assert cols == 40, f"40-col boot screen is {cols} columns, want 40"
-        assert any("C64SSH 0.2" in r for r in rows), "\n".join(rows)
+        assert any("C64SSH 0.4" in r for r in rows), "\n".join(rows)
         # 40-col build boots straight into the password-only login form:
         # no display-profile chooser, no connection-settings menu, no Auth row
         assert any(tc.LOGIN_FORM in r for r in rows), "\n".join(rows)
@@ -453,7 +453,7 @@ def main() -> int:
         wait_for(dev, labels, "Select display profile", timeout=180)
         cols, rows = screen(dev, labels)
         assert cols == 80, f"80-col boot menu is {cols} columns, want 80"
-        assert any("C64SSH 0.2" in r for r in rows), "\n".join(rows)
+        assert any("C64SSH 0.4" in r for r in rows), "\n".join(rows)
         for want in ("2=80x25 green", "3=80x25 amber", "4=80x25 white"):
             assert any(want in r for r in rows), f"{want!r} missing:\n" + "\n".join(rows)
         assert not any("1=40x25" in r for r in rows), "\n".join(rows)

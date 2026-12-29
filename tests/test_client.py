@@ -1001,7 +1001,7 @@ def test_profiles() -> None:
         emu = EmuRun(prg, lbl)
         t0 = time.time()
         txt = emu.wait_for(LOGIN_FORM, timeout=60)
-        assert "C64SSH 0.2" in txt
+        assert "C64SSH 0.4" in txt
         # The turbo hint would be printed after the form text; give the
         # client a moment to finish printing before checking it is absent.
         time.sleep(0.1)
@@ -1054,7 +1054,7 @@ def test_profiles() -> None:
         emu = EmuRun(prg, lbl)
         t1 = time.time()
         txt = emu.wait_for(CHOOSER80, timeout=60)
-        assert "C64SSH 0.2" in txt
+        assert "C64SSH 0.4" in txt
         assert emu.byte("t_cols") == 80, "80-col build must boot in 80 columns"
         menu = emu.screen_text()
         assert "2=80x25 green" in menu, menu
@@ -1459,7 +1459,7 @@ def test_vic_display() -> None:
         assert emu.dump(0xDD00, 1)[0] & 3 == 3, "VIC not in bank 0"
         frame = _vic_settle(emu)
         txt = "\n".join(_vic_text(emu, frame))
-        assert "C64SSH 0.2" in txt, f"title not readable on the VIC picture:\n{txt}"
+        assert "C64SSH 0.4" in txt, f"title not readable on the VIC picture:\n{txt}"
         assert LOGIN_FORM in txt, f"login help line missing on the VIC picture:\n{txt}"
         assert "Host:     127.0.0.1" in txt, \
             f"Host line missing on the VIC picture:\n{txt}"
@@ -1532,7 +1532,7 @@ def test_vic_display() -> None:
         assert emu.byte("t_cols") == 80, "80-col build boots in 80 columns"
         frame = _vic_settle(emu)
         txt = "\n".join(_vic_text(emu, frame))
-        assert "C64SSH 0.2" in txt, f"80-col menu title not readable:\n{txt}"
+        assert "C64SSH 0.4" in txt, f"80-col menu title not readable:\n{txt}"
         assert "2=80x25 green" in txt, f"80-col green line missing:\n{txt}"
         assert "3=80x25 amber" in txt, f"80-col amber line missing:\n{txt}"
         assert "4=80x25 white" in txt, f"80-col white line missing:\n{txt}"
@@ -1555,7 +1555,7 @@ def test_vic_display() -> None:
             assert set(matrix) == {theme}, \
                 f"80-col {label}: matrix bytes {sorted(set(matrix))}, want {theme:#04x}"
             txt = "\n".join(_vic_text(emu, frame))
-            assert "C64SSH 0.2" in txt and LOGIN_FORM in txt, \
+            assert "C64SSH 0.4" in txt and LOGIN_FORM in txt, \
                 f"80-col {label}: login form not readable on the VIC picture:\n{txt}"
             assert "Host:     127.0.0.1" in txt, txt
             assert f"Port:     {dead_port}" in txt, txt
@@ -1684,7 +1684,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.2 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.0 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -2360,7 +2360,7 @@ def test_e2e() -> None:
 
         # 1. boot login form, 40-col colour build (no profile chooser)
         txt = emu.wait_for(LOGIN_FORM, timeout=60)
-        assert "C64SSH 0.2" in txt
+        assert "C64SSH 0.4" in txt
         assert "Select display profile" not in txt and "1=40x25" not in txt
         assert "5 = Connection settings" not in txt and "Auth:" not in txt
         assert emu.byte("t_cols") == 40
@@ -2415,7 +2415,7 @@ def test_e2e() -> None:
         # 7. the result screen returns to the login form
         emu.tap("x")
         txt = emu.wait_for(LOGIN_FORM, timeout=60)
-        assert "C64SSH 0.2" in txt
+        assert "C64SSH 0.4" in txt
         assert "Select display profile" not in txt
         print(f"  PASS result -> login form ({time.time() - t0:.1f}s)")
 
@@ -2462,7 +2462,7 @@ def test_e2e_stock() -> None:
 
         # 1. boot menu: 80 columns, green chooser, then key 3 = amber -> form
         txt = emu.wait_for("Select display profile", timeout=60)
-        assert "C64SSH 0.2" in txt
+        assert "C64SSH 0.4" in txt
         assert "3=80x25 amber" in txt
         assert emu.byte("t_cols") == 80, "80-col build boots in 80 columns"
         emu.tap("3")
@@ -2510,7 +2510,7 @@ def test_e2e_stock() -> None:
         assert RESULT_KEY in flatten(txt)
         emu.tap("x")
         txt = emu.wait_for("Select display profile", timeout=60)
-        assert "C64SSH 0.2" in txt
+        assert "C64SSH 0.4" in txt
         print(f"  PASS disconnect -> result -> chooser ({time.time() - t0:.1f}s)")
 
         # 6. sshd log should show a successful publickey login

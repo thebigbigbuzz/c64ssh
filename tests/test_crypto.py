@@ -42,7 +42,7 @@ LABELS = ROOT / "build" / "crypto_test.lbl"
 EMU = ROOT / "build" / "emu6502"
 VEC = ROOT / "build" / "vectors"
 
-V_C = b"SSH-2.0-C64U_SSH_0.2"
+V_C = b"SSH-2.0-C64U_SSH_0.4.0"
 V_S = b"SSH-2.0-OpenSSH_9.6p1"
 CIPHER = b"chacha20-poly1305@openssh.com"
 HOSTKEY = b"ecdsa-sha2-nistp256"

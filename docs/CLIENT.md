@@ -223,7 +223,7 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    bytes left unread by an aborted attempt — TOFU reject, auth failure,
    disconnect, timeout — can never be replayed as the next connection's
    server banner or packets) → **version exchange**
-   (`SSH-2.0-C64U_SSH_0.2`) → **`kex_phase`**: send KEXINIT
+   (`SSH-2.0-C64U_SSH_0.4.0`) → **`kex_phase`**: send KEXINIT
    (`curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com`;
    host key `ecdsa-sha2-nistp256`; cipher `chacha20-poly1305@openssh.com`;
    MAC `hmac-sha2-256`; compression `none`), receive server KEXINIT, send
