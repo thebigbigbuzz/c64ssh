@@ -239,13 +239,41 @@ core 1.50** (`/v1/info`: `git_commit_hash 800f9579`, hostname
 | Menu screen | `GET /v1/machine:menu_screen` (1000 char + 1000 colour bytes) - answers `404 {"errors":["Menu screen unavailable."]}` while the Ultimate menu is closed |
 | Other probes | `GET /v1/machine:debugreg` → `{"value":"00"}`; `/v1/configs` lists categories and items (`C64 and Cartridge Settings` → `RAM Expansion Unit`, `REU Size`, `Command Interface`, `Map Ultimate Audio $DF20-DFFF`). `machine:info`, `machine:screenshot` and `GET runners:run_prg` answered 404 on 1.2.1s2p24; `/openapi.yaml` on the device lists only configs/drives/help/info/version |
 
-Real-hardware verification done this way (`make test-hw`): boot menu in
-40-column colour (VIC `D011=$3B`, `D018=$19` read back = `$18 | 1`, `DD00=$97`
-→ bank 0, `D031=$8F` turbo accepted, matrix `$F0` + `$0F` cursor, all 1000
-bitmap cells == `font8` character-major); profile 3 (80×25 amber) + KEX +
-TOFU prompt ≈ 30 s after boot; `y` → public-key auth → interactive shell at
-≈ 32 s; `echo hello123` output on screen at ≈ 37.5 s; sshd log
-`Accepted publickey`. Total ≈ 41 s including a 4 s boot.
+Real-hardware verification done this way (`make test-hw`, both client builds,
+against a **stock-config** OpenSSH 10.5 sshd on the LAN — ed25519 + ecdsa +
+rsa host keys, no algorithm pinning):
+
+- **c64ssh40.prg** (40×25 colour): boot menu at 40 columns showing only
+  `1=40x25 colour` plus `5 = Connection settings` and the compiled Host/Port
+  (VIC `D011=$3B`, `D018=$19` read back = `$18 | 1`, `DD00=$97` → bank 0,
+  `D031=$8F` turbo accepted, matrix `$F0` + `0x0F` cursor, all 1000 bitmap
+  cells == `font8` character-major); `1` → KEX + TOFU prompt ≈ 30 s after
+  boot; `y` → public-key auth → interactive shell at ≈ 32 s; `echo hello123`
+  output at ≈ 38 s; sshd log `Accepted publickey`.
+- **c64ssh80.prg** (80×25 monochrome): boot menu at 80 columns (matrix `$D0`
+  green, keys `2=80x25 green / 3=80x25 amber / 4=80x25 white`); `3` → matrix
+  `$70` amber, KEX + TOFU prompt ≈ 30 s; public-key auth + shell ≈ 33 s;
+  `echo hello123` at ≈ 38 s; sshd log `Accepted publickey`.
+
+**KEXINIT size finding (fixed):** the first single-binary client capped the
+server KEXINIT at 1024 payload bytes (`SSH_KEXINIT_MAX` / `is_buf`). A stock
+OpenSSH 10.x server sends a ~1035-byte KEXINIT (ed25519 + ecdsa + rsa host
+keys, unpinned lists), which the cap rejected before parsing: the device
+stopped on `KEX/host key failed.` with `kex_err = KEX_ERR_WIRE`. The test
+rig's sshd had only ever pinned tiny algorithm lists, so the emulator suite
+missed it. The client now streams the exchange hash (`sha256_init` +
+`V_C‖V_S‖I_C‖I_S` while parsing KEXINIT, continued in `ssh_kex_ecdh_reply`
+with `K_S‖Q_C‖Q_S‖K`) and bounds a server KEXINIT only by `RX_MAX_PLEN`
+(1452). `tests/test_client.py` now has a stock-config e2e layer whose
+`kexinit_probe` asserts the server KEXINIT payload is >1024 bytes
+(measured 1035 on OpenSSH 10.5).
+
+**Two-build split:** to recover memory the client is built as
+`build/c64ssh40.prg` (40×25 colour: `font8` 1 KB, 3 × 1000-byte grids,
+no amber module, menu key `1`) and `build/c64ssh80.prg` (80×25 monochrome:
+`font4` 512 B, 2 × 2000-byte grids, amber CRT, menu keys `2/3/4`), from the
+same sources with `-D BUILD40` / `-D BUILD80`. See the memory table in
+[CLIENT.md](CLIENT.md#2-memory-map-srcc64sshcfg).
 
 ## 9. Sources
 

@@ -6,20 +6,26 @@ unicast to every ARP host, see tools/c64u_find.py), then drives it over its
 REST API (firmware 1.2.1: `machine:readmem`, `machine:input`,
 `runners:run_prg`):
 
-  1. starts a throwaway sshd on this machine's LAN address and builds the
-     client with an ssh_config.inc pointing at it;
-  2. POSTs the PRG to `runners:run_prg` (the device resets, DMA-loads and
-     runs it - no menu, no SD card file needed);
-  3. reads the boot menu back out of the C64's memory ($E000 terminal grid) and
-     checks the VIC-II state: D011=$3B (hires bitmap), D016 40 columns /
-     hires, D018 matrix $0400 bitmap $2000, DD00 VIC bank 0, matrix $F0, and
-     **all 1000 hires bitmap cells against font8, character-major**
-     (bitmap + row*320 + col*8 + py) - the layout bug that only showed on
-     real hardware;
-  4. taps 3 (80x25 amber) over `machine:input`, accepts the TOFU host-key
-     prompt with y, waits for the interactive shell, types
-     `echo hello123` and requires a screen line that is exactly `hello123`;
-  5. checks the sshd log for `Accepted publickey`.
+  1. starts a throwaway sshd on this machine's LAN address with a stock-style
+     configuration (ed25519 + ecdsa + rsa host keys, no algorithm pinning, so
+     its KEXINIT is the big >1024-byte one) and builds both client variants
+     (build/c64ssh40.prg 40-col colour, build/c64ssh80.prg 80-col mono) with
+     an ssh_config.inc pointing at it;
+  2. POSTs c64ssh40.prg to `runners:run_prg` (the device resets, DMA-loads
+     and runs it - no menu, no SD card file needed);
+  3. reads the 40-column boot menu back out of the C64's memory ($E000
+     terminal grid) and checks the VIC-II state: D011=$3B (hires bitmap),
+     D016 40 columns / hires, D018 matrix $0400 bitmap $2000, DD00 VIC bank
+     0, matrix $F0, and **all 1000 hires bitmap cells against font8,
+     character-major** (bitmap + row*320 + col*8 + py) - the layout bug that
+     only showed on real hardware; the menu offers only '1=40x25 colour';
+  4. taps 1, accepts the TOFU host-key prompt with y, waits for the
+     interactive shell, types `echo hello123` and requires a screen line that
+     is exactly `hello123`;
+  5. runs c64ssh80.prg: boot menu at 80 columns (matrix $D0 green, menu keys
+     2 green / 3 amber / 4 white), taps 3 (amber), matrix $70, the same
+     TOFU + public-key auth + `echo hello123`;
+  6. checks the sshd log for `Accepted publickey`.
 
 If no device or no sshd is found the script reports SKIP.  On this Mac
 Python's own TCP sockets are blocked by the local network privacy permission
@@ -184,8 +190,25 @@ def wait_for(dev: C64U, labels: dict[str, int], needle: str,
     raise AssertionError(f"timeout waiting for {needle!r} on the C64U screen:\n{txt}")
 
 
+def wait_matrix(dev: C64U, want: set[int], timeout: float = 15.0,
+                what: str = "") -> bytes:
+    """Poll the VIC screen matrix until every byte is in `want`.
+
+    The menu text lands in term_chars before render_dirty has finished
+    repainting the matrix and bitmap, so the reads must settle."""
+    deadline = time.time() + timeout
+    matrix = b""
+    while time.time() < deadline:
+        matrix = dev.readmem(0x0400, 1000)
+        if set(matrix) == want:
+            return matrix
+        time.sleep(0.25)
+    raise AssertionError(f"screen matrix did not settle to {sorted(want)} "
+                         f"({what}): got {sorted(set(matrix))}")
+
+
 def check_vic_and_bitmap(dev: C64U, labels: dict[str, int]) -> None:
-    """The 40-column colour menu: VIC registers, matrix and every bitmap cell."""
+    """The 40-col colour menu: VIC registers, matrix and every bitmap cell."""
     d011 = dev.readmem(0xD011, 1)[0]
     d016 = dev.readmem(0xD016, 1)[0]
     d018 = dev.readmem(0xD018, 1)[0]
@@ -194,34 +217,101 @@ def check_vic_and_bitmap(dev: C64U, labels: dict[str, int]) -> None:
     assert d016 & 0x18 == 0x08, f"D016=${d016:02X}, want 40 columns, hires"
     assert d018 & 0xFE == 0x18, f"D018=${d018:02X}, want matrix $0400 / bitmap $2000"
     assert dd00 & 3 == 3, f"DD00=${dd00:02X}: VIC not in bank 0"
-    matrix = dev.readmem(0x0400, 1000)
-    t_row = dev.readmem(labels["t_row"], 1)[0]
-    t_col = dev.readmem(labels["t_col"], 1)[0]
-    want_mat = bytearray([0xF0] * 1000)
-    want_mat[t_row * 40 + t_col] = 0x0F          # cursor cell, reversed
-    assert matrix == bytes(want_mat), "screen matrix is not $F0 with a $0F cursor cell"
+    # matrix $F0 everywhere with the cursor cell reversed ($0F); the renderer
+    # paints the matrix and bitmap row by row, so poll until it matches.
+    deadline = time.time() + 15.0
+    matrix = b""
+    want_mat = b""
+    while time.time() < deadline:
+        matrix = dev.readmem(0x0400, 1000)
+        t_row = dev.readmem(labels["t_row"], 1)[0]
+        t_col = dev.readmem(labels["t_col"], 1)[0]
+        want_mat = bytearray([0xF0] * 1000)
+        want_mat[t_row * 40 + t_col] = 0x0F      # cursor cell, reversed
+        if matrix == bytes(want_mat):
+            break
+        time.sleep(0.25)
+    assert matrix == bytes(want_mat), (
+        "screen matrix is not $F0 with a $0F cursor cell: "
+        f"cursor ({t_row},{t_col}), bytes {sorted(set(matrix))}")
     print("  PASS VIC: D011=$3B hires bitmap, D016 40/hires, D018 $18, bank 0, matrix $F0/$0F")
 
     chars = dev.readmem(labels["term_chars"], 1000)
     attrs = dev.readmem(labels["term_attr"], 1000)
-    bmp = dev.readmem(0x2000, 8000)
     f8 = FONT8_BIN.read_bytes()
-    bad = []
-    for r in range(25):
-        for c in range(40):
-            ch, at = chars[r * 40 + c], attrs[r * 40 + c]
-            idx = ch - 0x20 if 0x20 <= ch <= 0x9F else 0x7F
-            g = list(f8[idx * 8:idx * 8 + 8])
-            if at & 2:
-                g = [(v | (v >> 1)) & 0xFF for v in g]
-            if at & 4:
-                g[7] = 0xFF
-            if bmp[r * 320 + c * 8:r * 320 + c * 8 + 8] != bytes(g):
-                bad.append((r, c))
+    deadline = time.time() + 15.0
+    bad: list[tuple[int, int]] = []
+    while time.time() < deadline:
+        bmp = dev.readmem(0x2000, 8000)
+        bad = []
+        for r in range(25):
+            for c in range(40):
+                ch, at = chars[r * 40 + c], attrs[r * 40 + c]
+                idx = ch - 0x20 if 0x20 <= ch <= 0x9F else 0x7F
+                g = list(f8[idx * 8:idx * 8 + 8])
+                if at & 2:
+                    g = [(v | (v >> 1)) & 0xFF for v in g]
+                if at & 4:
+                    g[7] = 0xFF
+                if bmp[r * 320 + c * 8:r * 320 + c * 8 + 8] != bytes(g):
+                    bad.append((r, c))
+        if not bad:
+            break
+        time.sleep(0.25)
     assert not bad, (
         f"{len(bad)} bitmap cells do not match font8 in the character-major "
         f"layout (bitmap + row*320 + col*8 + py); first: {bad[:8]}")
     print("  PASS bitmap: 1000/1000 cells match font8, character-major layout")
+
+
+def wait_log_count(server: tc.LocalSshd, needle: str, n: int,
+                   timeout: float = 15.0) -> None:
+    """Wait until the sshd log holds more than n occurrences of needle."""
+    deadline = time.time() + timeout
+    log = ""
+    while time.time() < deadline:
+        log = server.log_text()
+        if log.count(needle) > n:
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"timeout waiting for #{n + 1} {needle!r}; log tail:\n{log[-1500:]}")
+
+
+def shell_echo(dev: C64U, labels: dict[str, int],
+               t0: float, cols: int) -> None:
+    """At the TOFU prompt: accept, wait for the shell, run `echo hello123`."""
+    dev.tap("y")
+    deadline = time.time() + 300
+    while time.time() < deadline:
+        txt = screen_text(dev, labels)
+        flat = tc.flatten(txt)
+        if (txt.strip() and "Trust this host key" not in flat
+                and "Opening session channel" not in flat
+                and "Authenticating" not in flat):
+            break
+        time.sleep(0.5)
+    else:
+        raise AssertionError(f"no interactive shell prompt:\n{screen_text(dev, labels)}")
+    print(f"  PASS {cols}-col public-key auth + interactive shell "
+          f"({time.time() - t0:.1f}s)")
+
+    # one key at a time with a pause: a batched tap burst can drop
+    # characters because the client's session loop also services the
+    # network between matrix scans
+    for k in keys_for("echo hello123\n"):
+        dev.tap(k)
+        time.sleep(0.35)
+    deadline = time.time() + 120
+    got = None
+    while time.time() < deadline:
+        _, rows = screen(dev, labels)
+        if any(r.strip() == "hello123" for r in rows):
+            got = rows
+            break
+        time.sleep(0.5)
+    assert got is not None, \
+        f"`echo hello123` output did not appear:\n{screen_text(dev, labels)}"
+    print(f"  PASS {cols}-col shell echo on real hardware ({time.time() - t0:.1f}s)")
 
 
 # ---------------------------------------------------------------------------
@@ -258,72 +348,84 @@ def main() -> int:
         return 0
 
     work = Path(tempfile.mkdtemp(prefix="c64hw_"))
-    server = tc.LocalSshd(work, bind=lan_ip)
+    server = tc.LocalSshd(work, bind=lan_ip, stock=True)
     try:
-        print(f"  starting sshd on {lan_ip}:{server.port} ...")
+        print(f"  starting stock-config sshd on {lan_ip}:{server.port} ...")
         server.setup()
-        prg, lbl = tc.build_client(work, work / "build")
-        labels = dict(tc.parse_labels(lbl))
+        prg40, lbl40 = tc.build_client(work, work / "build40", "40")
+        prg80, lbl80 = tc.build_client(work, work / "build80", "80")
 
+        # ---------------- 40x25 colour build --------------------------
+        labels = dict(tc.parse_labels(lbl40))
         t0 = time.time()
-        dev.run_prg(prg.read_bytes())
+        dev.run_prg(prg40.read_bytes())
         wait_for(dev, labels, "Select display profile", timeout=180)
         cols, rows = screen(dev, labels)
-        assert cols == 40, f"boot menu is {cols} columns, want 40"
+        assert cols == 40, f"40-col boot menu is {cols} columns, want 40"
         assert any("C64SSH 0.2" in r for r in rows), "\n".join(rows)
+        assert any("1=40x25 colour" in r for r in rows), "\n".join(rows)
+        assert not any("2=80x25" in r for r in rows), "\n".join(rows)
         # runtime-editable server address block: shows the compiled defaults
         assert any("5 = Connection settings" in r for r in rows), "\n".join(rows)
         assert any(f"Host:     {lan_ip}" in r for r in rows), "\n".join(rows)
         assert any(f"Port:     {server.port}" in r for r in rows), "\n".join(rows)
-        print(f"  PASS boot menu on the real C64U: Connection settings block shows "
+        print(f"  PASS 40-col boot menu on the real C64U: 1=40x25 colour only, "
               f"Host {lan_ip} / Port {server.port} ({time.time() - t0:.1f}s)")
 
         check_vic_and_bitmap(dev, labels)
 
-        # 80x25 amber profile -> the client connects at once
+        # key 1 = 40-col colour -> the client connects at once
+        dev.tap("1")
+        wait_for(dev, labels, "Trust this host key?", timeout=300)
+        cols, _ = screen(dev, labels)
+        assert cols == 40, f"40-col profile is {cols} columns, want 40"
+        assert "SHA256:" in tc.flatten(screen_text(dev, labels))
+        print(f"  PASS 40-col colour + KEX (stock KEXINIT) + TOFU prompt "
+              f"({time.time() - t0:.1f}s)")
+        shell_echo(dev, labels, t0, 40)
+        wait_log_count(server, "Accepted publickey", 0)
+        accepted = server.log_text().count("Accepted publickey")
+        print("  PASS 40-col build: sshd log Accepted publickey")
+
+        # ---------------- 80x25 monochrome build ---------------------
+        labels = dict(tc.parse_labels(lbl80))
+        t1 = time.time()
+        dev.run_prg(prg80.read_bytes())
+        wait_for(dev, labels, "Select display profile", timeout=180)
+        cols, rows = screen(dev, labels)
+        assert cols == 80, f"80-col boot menu is {cols} columns, want 80"
+        assert any("C64SSH 0.2" in r for r in rows), "\n".join(rows)
+        for want in ("2=80x25 green", "3=80x25 amber", "4=80x25 white",
+                     "5 = Connection settings"):
+            assert any(want in r for r in rows), f"{want!r} missing:\n" + "\n".join(rows)
+        assert not any("1=40x25" in r for r in rows), "\n".join(rows)
+        assert any(f"Host:     {lan_ip}" in r for r in rows), "\n".join(rows)
+        assert any(f"Port:     {server.port}" in r for r in rows), "\n".join(rows)
+        d011 = dev.readmem(0xD011, 1)[0]
+        d016 = dev.readmem(0xD016, 1)[0]
+        d018 = dev.readmem(0xD018, 1)[0]
+        dd00 = dev.readmem(0xDD00, 1)[0]
+        assert d011 == 0x3B, f"D011=${d011:02X}, want $3B"
+        assert d016 & 0x18 == 0x08, f"D016=${d016:02X}, want hires 40-cell"
+        assert d018 & 0xFE == 0x18, f"D018=${d018:02X}"
+        assert dd00 & 3 == 3, f"DD00=${dd00:02X}: VIC not in bank 0"
+        wait_matrix(dev, {0xD0}, what="80-col green boot menu")
+        print(f"  PASS 80-col boot menu on the real C64U: 80 columns, keys 2/3/4, "
+              f"matrix $D0 green ({time.time() - t1:.1f}s)")
+
+        # key 3 = 80x25 amber -> the client connects at once
         dev.tap("3")
         wait_for(dev, labels, "Trust this host key?", timeout=300)
         cols, _ = screen(dev, labels)
-        assert cols == 80, f"profile 3 is {cols} columns, want 80"
+        assert cols == 80, f"80-col amber profile is {cols} columns, want 80"
+        wait_matrix(dev, {0x70}, what="80-col amber TOFU prompt")
         assert "SHA256:" in tc.flatten(screen_text(dev, labels))
-        print(f"  PASS 80-col amber + KEX + TOFU prompt ({time.time() - t0:.1f}s)")
-
-        dev.tap("y")
-        deadline = time.time() + 300
-        while time.time() < deadline:
-            txt = screen_text(dev, labels)
-            flat = tc.flatten(txt)
-            if (txt.strip() and "Trust this host key" not in flat
-                    and "Opening session channel" not in flat
-                    and "Authenticating" not in flat):
-                break
-            time.sleep(0.5)
-        else:
-            raise AssertionError(f"no interactive shell prompt:\n{screen_text(dev, labels)}")
-        print(f"  PASS public-key auth + interactive shell ({time.time() - t0:.1f}s)")
-
-        # one key at a time with a pause: a batched tap burst can drop
-        # characters because the client's session loop also services the
-        # network between matrix scans
-        for k in keys_for("echo hello123\n"):
-            dev.tap(k)
-            time.sleep(0.35)
-        deadline = time.time() + 120
-        got = None
-        while time.time() < deadline:
-            _, rows = screen(dev, labels)
-            if any(r.strip() == "hello123" for r in rows):
-                got = rows
-                break
-            time.sleep(0.5)
-        assert got is not None, \
-            f"`echo hello123` output did not appear:\n{screen_text(dev, labels)}"
-        print(f"  PASS shell echo on real hardware ({time.time() - t0:.1f}s)")
-
-        log = server.wait_log("Accepted publickey", timeout=15)
-        assert "Accepted publickey" in log
-        print("  PASS sshd log: Accepted publickey")
-        print("  PASS real C64 Ultimate end-to-end SSH")
+        print(f"  PASS 80-col amber (matrix $70) + KEX (stock KEXINIT) + TOFU "
+              f"prompt ({time.time() - t1:.1f}s)")
+        shell_echo(dev, labels, t1, 80)
+        wait_log_count(server, "Accepted publickey", accepted)
+        print("  PASS 80-col build: sshd log Accepted publickey")
+        print("  PASS real C64 Ultimate end-to-end SSH (both builds)")
         return 0
     finally:
         server.stop()

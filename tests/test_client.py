@@ -1,29 +1,43 @@
 #!/usr/bin/env python3
-"""Host tests for the C64SSH client (build/c64ssh.prg).
+"""Host tests for the C64SSH client (build/c64ssh40.prg, build/c64ssh80.prg).
+
+The client is built as two separate PRGs so each one only carries its own
+display profile and gets the memory back:
+
+  * build/c64ssh40.prg - 40x25 full colour (8x8 font, 1000-byte cells;
+    boots in 40 columns, menu key 1 only)
+  * build/c64ssh80.prg - 80x25 monochrome (4x8 font, 2000-byte cells;
+    boots in 80 columns, menu keys 2 green / 3 amber / 4 white)
+
+Every layer builds whichever variant it needs with build_client() from a
+temporary ssh_config.inc (never touching src/ssh_config.inc).
 
 Layers (some have sub-layers; see the section comments):
 
-  0. C64 Ultimate hardware prerequisites (no server needed): boots the client
-     with a C64U's default settings simulated by build/emu6502 (--no-turbo:
-     Turbo Control Off so $D031 reads $FF; --no-reu: RAM Expansion Unit
+  0. C64 Ultimate hardware prerequisites (no server needed): boots the 40-col
+     client with a C64U's default settings simulated by build/emu6502
+     (--no-turbo: Turbo Control Off so $D031 reads $FF; --no-reu: RAM Expansion Unit
      Disabled so $DF00-$DF0A are open bus) and checks the turbo hint on the
      boot menu and the REU-disabled setup message (result code 12) after a
      profile is chosen; the client must not attempt KEX without a REU.
 
-  1. Profiles (no server needed): boots the client in build/emu6502 with the
-     mock UCI device and injected keyboard events, walks the boot menu's four
-     display profiles and checks, for each one, the resulting terminal width
-     (`t_cols`) and the C64 Ultimate palette state of the mock Control
-     target: profile 3 (80x25 amber) must reprogram colour 7 to FF B0 00
-     through SET_PALETTE_COLOR and selecting a non-amber profile again must
-     restore the saved RGB.  Each profile then starts a connection attempt
-     against a closed port, which must fail cleanly to the result screen
-     ("Could not open the TCP connection." / "Press any key for menu.").
+  1. Profiles (no server needed): boots each build in build/emu6502 with the
+     mock UCI device and injected keyboard events and checks the terminal
+     width (`t_cols`), the menu keys and the C64 Ultimate palette state of
+     the mock Control target: the 40-col build offers only '1=40x25 colour',
+     ignores key 2 and never touches the palette; the 80-col build offers
+     '2=80x25 green / 3=80x25 amber / 4=80x25 white', ignores key 1, and
+     profile 3 must reprogram colour 7 to FF B0 00 through SET_PALETTE_COLOR
+     and selecting a non-amber profile again must restore the saved RGB.
+     Each profile then starts a connection attempt against a closed port,
+     which must fail cleanly to the result screen ("Could not open the TCP
+     connection." / "Press any key for menu.").
 
   1b. VIC-II picture (no server needed): the emulator renders the 320x200
      picture the VIC-II would show (`frame FILE`) and it must equal the
      terminal model pixel-for-pixel and decode to the readable text, for the
-     40-column colour menu and the 80-column green/amber/white profiles.
+     40-column colour build's menu and result screen and the 80-column
+     build's green/amber/white profiles.
 
   1c. CPU port ($01) PLA banking (no server needed): the client must leave
      $01 = $35; forcing $01 = $34 through the control interface's `poke`
@@ -62,15 +76,21 @@ Layers (some have sub-layers; see the section comments):
      precompute and still derives the configured public key, and requires
      stale, garbage, and corrupted cache contents to be rebuilt safely.
 
-  5. End-to-end (real OpenSSH sshd): starts sshd on 127.0.0.1 with an ECDSA
-     host key, curve25519-sha256, ecdsa-sha2-nistp256, chacha20-poly1305 and a
-     fresh user key; tests/test_client.py builds a client PRG with a
-     temporary ssh_config.inc (never touching src/ssh_config.inc), runs the
-     whole client in build/emu6502 against the real sshd and checks the boot
-     menu, the 80-column amber profile, the TOFU host-key prompt, public-key
+  5. End-to-end (real OpenSSH sshd): starts a pinned-algorithm sshd on
+     127.0.0.1 with an ECDSA host key, curve25519-sha256,
+     ecdsa-sha2-nistp256, chacha20-poly1305 and a fresh user key; runs the
+     40-column colour build in build/emu6502 against it and checks the boot
+     menu, the 40-column profile, the TOFU host-key prompt, public-key
      authentication, an interactive shell command (`echo C64SSH_OK`), a clean
      C= + RUN/STOP disconnect back to the result screen and menu, and the
      sshd log ("Accepted publickey").
+
+  6. End-to-end against a stock-config OpenSSH server: same sshd, but with
+     ed25519 + ecdsa + rsa host keys and no algorithm restrictions, so its
+     KEXINIT is the big stock one (>1024 payload bytes) that the old fixed
+     is_buf cap rejected with 'KEX/host key failed'.  Runs the 80-column
+     build (key 3, amber) through TOFU, public-key auth, `echo C64SSH_OK`
+     and a clean disconnect.
 
 Requires only the Python standard library plus sshd/ssh-keygen for the
 end-to-end part (skipped with a notice when no sshd is found).
@@ -104,8 +124,8 @@ import test_crypto as tcrypto     # pure-Python X25519 / P-256 oracle
 
 BUILD = ROOT / "build"
 EMU = BUILD / "emu6502"
-PRG = BUILD / "c64ssh.prg"
-LBL = BUILD / "c64ssh.lbl"
+PRG40 = BUILD / "c64ssh40.prg"       # 40x25 full-colour client
+PRG80 = BUILD / "c64ssh80.prg"       # 80x25 monochrome client
 SRC = ROOT / "src"
 CRYPTO = ROOT / "vendor" / "crypto"
 PY = sys.executable
@@ -404,16 +424,50 @@ class EmuRun:
 # ---------------------------------------------------------------------------
 # local sshd
 # ---------------------------------------------------------------------------
+def kexinit_probe(host: str, port: int) -> tuple[bytes, bytes]:
+    """Read the server's banner and first binary packet (its KEXINIT).
+
+    Returns (V_S, payload).  Used to prove a stock-config sshd really sends
+    the big KEXINIT (>1024 payload bytes) the old client cap rejected."""
+    def recvn(sock: socket.socket, n: int) -> bytes:
+        buf = b""
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise AssertionError("server closed the connection")
+            buf += chunk
+        return buf
+
+    with socket.create_connection((host, port), timeout=10) as sock:
+        # OpenSSH sends its KEXINIT only after it has seen the client banner.
+        sock.sendall(b"SSH-2.0-C64SSH_probe\r\n")
+        banner = b""
+        while not banner.endswith(b"\n"):
+            banner += recvn(sock, 1)
+        plen = struct.unpack(">I", recvn(sock, 4))[0]
+        body = recvn(sock, plen)
+        padlen = body[-1]
+        payload = body[:-1 - padlen] if padlen else body[:-1]
+        return banner.strip(), payload
+
+
 class LocalSshd:
     """A throwaway sshd (curve25519-sha256, ecdsa host key, chacha20-poly1305,
     one generated user key) and the matching ssh_config.inc.
 
     bind defaults to 127.0.0.1 (emulator tests); pass the LAN address to let
-    a real C64 Ultimate connect to it (tests/test_hw_c64u.py)."""
+    a real C64 Ultimate connect to it (tests/test_hw_c64u.py).
 
-    def __init__(self, workdir: Path, bind: str = "127.0.0.1") -> None:
+    stock=True instead configures the server like a stock OpenSSH install:
+    ed25519 + ecdsa + rsa host keys and no KexAlgorithms / HostKeyAlgorithms /
+    PubkeyAcceptedAlgorithms / Ciphers / MACs pinning, so KEXINIT is the big
+    real-world one (measured >1024 payload bytes on OpenSSH 10.5)."""
+
+    def __init__(self, workdir: Path, bind: str = "127.0.0.1",
+                 stock: bool = False) -> None:
         self.dir = workdir
         self.bind = bind
+        self.stock = stock
         self.port = free_port()
         self.user = getpass.getuser()
         self.sshd = find_sshd()
@@ -427,6 +481,23 @@ class LocalSshd:
             ["ssh-keygen", "-q", "-t", "ecdsa", "-b", "256", "-N", "",
              "-f", str(self.dir / "hostkey_ecdsa")],
             check=True)
+        hostkeys = ["HostKey " + str(self.dir / "hostkey_ecdsa") + "\n"]
+        algo_pins = (
+            "KexAlgorithms curve25519-sha256\n"
+            "HostKeyAlgorithms ecdsa-sha2-nistp256\n"
+            "PubkeyAcceptedAlgorithms ecdsa-sha2-nistp256\n"
+            "Ciphers chacha20-poly1305@openssh.com\n"
+            "MACs hmac-sha2-256\n")
+        if self.stock:
+            for kind, bits, name in (("ed25519", None, "hostkey_ed25519"),
+                                     ("rsa", 3072, "hostkey_rsa")):
+                args = ["ssh-keygen", "-q", "-t", kind]
+                if bits:
+                    args += ["-b", str(bits)]
+                subprocess.run(args + ["-N", "", "-f", str(self.dir / name)],
+                               check=True)
+                hostkeys.append(f"HostKey {self.dir / name}\n")
+            algo_pins = ""               # stock sshd: its own default lists
         subprocess.run(
             [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", self.bind,
              "--port", str(self.port), "--user", self.user, "--new-key",
@@ -436,13 +507,9 @@ class LocalSshd:
         cfg.write_text(
             f"Port {self.port}\n"
             f"ListenAddress {self.bind}\n"
-            f"HostKey {self.dir / 'hostkey_ecdsa'}\n"
+            + "".join(hostkeys) +
             f"PidFile {self.dir / 'sshd.pid'}\n"
-            "KexAlgorithms curve25519-sha256\n"
-            "HostKeyAlgorithms ecdsa-sha2-nistp256\n"
-            "PubkeyAcceptedAlgorithms ecdsa-sha2-nistp256\n"
-            "Ciphers chacha20-poly1305@openssh.com\n"
-            "MACs hmac-sha2-256\n"
+            + algo_pins +
             "PubkeyAuthentication yes\n"
             f"AuthorizedKeysFile {self.dir / 'authorized_keys'}\n"
             "PasswordAuthentication no\n"
@@ -764,33 +831,45 @@ CLIENT_LIBS = ["nistcurves-p256-comb-onchip.a", "x25519.a", "sha2-sha256.a",
                "chacha20poly1305-compact.a"]
 
 
-def build_client(inc_dir: Path, out_dir: Path) -> tuple[Path, Path]:
-    """Assemble and link the client with ssh_config.inc from inc_dir.
+def build_client(inc_dir: Path, out_dir: Path,
+                 variant: str = "40") -> tuple[Path, Path]:
+    """Assemble and link a client variant with ssh_config.inc from inc_dir.
+
+    variant "40" = 40x25 full-colour build (-D BUILD40, objects build/40/,
+    no amber palette module); variant "80" = 80x25 monochrome build
+    (-D BUILD80, objects build/80/).
 
     ca65 resolves `.include "ssh_config.inc"` relative to the including source
     file first, so `-I inc_dir` alone does not override src/ssh_config.inc.
     The two sources that include the config (c64ssh.s, ssh_net.s) are copied
     next to the alternate ssh_config.inc and assembled from there; all other
-    objects come from build/ (built by `make`).
+    objects come from build/<variant>/ (built by `make`).
     """
+    assert variant in ("40", "80")
+    define = f"BUILD{variant}"
+    vdir = BUILD / variant
     out_dir.mkdir(parents=True, exist_ok=True)
     objs: list[str] = []
     for name in CLIENT_OBJS:
+        if variant == "40" and name == "amber":
+            continue                      # amber CRT is an 80-column feature
         if name in ("c64ssh", "ssh_net"):
             src = inc_dir / f"{name}.s"
             shutil.copyfile(SRC / f"{name}.s", src)
             obj = out_dir / f"{name}.o"
             cmd = ["ca65", "-I", str(inc_dir), "-I", str(SRC), "-I", str(CRYPTO),
+                   "-D", define, "--bin-include-dir", str(BUILD / "fonts"),
                    "-o", str(obj), str(src)]
             subprocess.run(cmd, check=True)
         else:
-            obj = BUILD / f"{name}.o"
+            obj = vdir / f"{name}.o"
             if not obj.exists():
                 raise SystemExit(f"missing {obj}; run `make` first")
         objs.append(str(obj))
-    prg = out_dir / "c64ssh.prg"
-    lbl = out_dir / "c64ssh.lbl"
-    cmd = ["ld65", "-C", str(SRC / "c64ssh.cfg"), "-m", str(out_dir / "c64ssh.map"),
+    prg = out_dir / f"c64ssh{variant}.prg"
+    lbl = out_dir / f"c64ssh{variant}.lbl"
+    cmd = ["ld65", "-C", str(SRC / "c64ssh.cfg"),
+           "-m", str(out_dir / f"c64ssh{variant}.map"),
            "-Ln", str(lbl), "-o", str(prg)] + objs + \
           [str(CRYPTO / lib) for lib in CLIENT_LIBS]
     subprocess.run(cmd, check=True)
@@ -855,19 +934,32 @@ def test_hw_checks() -> None:
 # ---------------------------------------------------------------------------
 # layer 1: display profiles + amber palette (no server)
 # ---------------------------------------------------------------------------
+def _profile_cfg(work: Path, dead_port: int) -> tuple[Path, Path, Path]:
+    cfg = work / "cfg"
+    cfg.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+         "--port", str(dead_port), "--user", getpass.getuser(), "--new-key",
+         "--output", str(cfg / "ssh_config.inc")],
+        capture_output=True, text=True, check=True)
+    return cfg, cfg / "ssh_config.inc", cfg
+
+
 def test_profiles() -> None:
+    """The two client builds carry only their own display profile:
+
+    * c64ssh40 (40x25 full colour): boots in 40 columns, menu offers
+      '1=40x25 colour' (no 80-column keys), key 2 is ignored, key 1 connects
+      in 40 columns to the dead port, the palette is never touched;
+    * c64ssh80 (80x25 monochrome): boots in 80 columns with '2=80x25 green /
+      3=80x25 amber / 4=80x25 white' (no key 1), key 3 turns C64 colour 7
+      into FF B0 00 via SET_PALETTE_COLOR, leaving amber restores it."""
     work = Path(tempfile.mkdtemp(prefix="c64prof_"))
     emu: EmuRun | None = None
     try:
-        cfg = work / "cfg"
-        cfg.mkdir()
         dead_port = free_port()   # nobody listens here -> open fails at once
-        subprocess.run(
-            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
-             "--port", str(dead_port), "--user", getpass.getuser(), "--new-key",
-             "--output", str(cfg / "ssh_config.inc")],
-            capture_output=True, text=True, check=True)
-        prg, lbl = build_client(cfg, work / "build")
+        cfg, _, _ = _profile_cfg(work / "a", dead_port)
+        prg, lbl = build_client(cfg, work / "build40", "40")
 
         emu = EmuRun(prg, lbl)
         t0 = time.time()
@@ -878,11 +970,56 @@ def test_profiles() -> None:
         time.sleep(0.1)
         assert "Turbo off" not in flatten(emu.screen_text()), \
             f"turbo hint shown although $D031 is writable:\n{emu.screen_text()}"
-        assert emu.byte("t_cols") == 40, "menu must start in the 40-column profile"
+        assert emu.byte("t_cols") == 40, "40-col build must boot in 40 columns"
+        menu = emu.screen_text()
+        assert "1=40x25 colour" in menu, menu
+        assert "2=80x25" not in menu and "3=80x25" not in menu, menu
+        assert "5 = Connection settings" in menu, menu
         pal = emu.palette()
         assert palette_entry(pal, PALETTE_INDEX_YELLOW) == PALETTE_YELLOW_DEFAULT, \
             f"unexpected default palette: {pal.hex()}"
-        print(f"  PASS boot menu, 40 columns, stock palette ({time.time() - t0:.1f}s)")
+        print(f"  PASS 40-col build: menu 1=40x25 colour only, 40 columns, "
+              f"stock palette ({time.time() - t0:.1f}s)")
+
+        # key 2 (80-column green in the old single build) does nothing here
+        emu.tap("2")
+        time.sleep(0.5)
+        assert emu.byte("t_cols") == 40
+        assert "Select display profile" in emu.screen_text(), \
+            "key 2 must be ignored by the 40-col build"
+        print("  PASS 40-col build: 80-column key 2 ignored")
+
+        emu.tap("1")
+        emu.wait_for("Could not open the TCP connection", timeout=120)
+        emu.wait_for("Press any key for menu", timeout=30)
+        assert emu.byte("t_cols") == 40, "profile 1 is 40 columns"
+        assert palette_entry(emu.palette(), PALETTE_INDEX_YELLOW) == \
+            PALETTE_YELLOW_DEFAULT, "40-col build must not reprogram the palette"
+        emu.tap("x")
+        emu.wait_for("Select display profile", timeout=60)
+        print(f"  PASS 40-col build: profile 1 connects in 40 columns ({time.time() - t0:.1f}s)")
+        emu.quit()
+        emu = None
+
+        # --- 80-column monochrome build -------------------------------------
+        cfg, _, _ = _profile_cfg(work / "b", dead_port)
+        prg, lbl = build_client(cfg, work / "build80", "80")
+        emu = EmuRun(prg, lbl)
+        t1 = time.time()
+        txt = emu.wait_for("Select display profile", timeout=60)
+        assert "C64SSH 0.2" in txt
+        assert emu.byte("t_cols") == 80, "80-col build must boot in 80 columns"
+        menu = emu.screen_text()
+        assert "2=80x25 green" in menu, menu
+        assert "3=80x25 amber" in menu, menu
+        assert "4=80x25 white" in menu, menu
+        assert "1=40x25" not in menu, menu
+        assert "5 = Connection settings" in menu, menu
+        pal = emu.palette()
+        assert palette_entry(pal, PALETTE_INDEX_YELLOW) == PALETTE_YELLOW_DEFAULT, \
+            f"unexpected default palette: {pal.hex()}"
+        print(f"  PASS 80-col build: menu 2/3/4, 80 columns green, stock palette "
+              f"({time.time() - t1:.1f}s)")
 
         def dismiss_result() -> None:
             emu.wait_for("Could not open the TCP connection", timeout=120)
@@ -890,32 +1027,36 @@ def test_profiles() -> None:
             emu.tap("x")
             emu.wait_for("Select display profile", timeout=60)
 
+        # key 1 (40-column colour) does nothing in the 80-col build
+        emu.tap("1")
+        time.sleep(0.5)
+        assert "Select display profile" in emu.screen_text(), \
+            "key 1 must be ignored by the 80-col build"
+        print("  PASS 80-col build: 40-column key 1 ignored")
+
         # 3 = 80x25 amber: palette colour 7 becomes FF B0 00
         emu.tap("3")
-        emu.wait_until(lambda: emu.byte("t_cols") == 80, "80 columns for profile 3", timeout=30)
         emu.wait_until(lambda: palette_entry(emu.palette(), PALETTE_INDEX_YELLOW) == PALETTE_AMBER,
                        "amber palette entry FF B0 00", timeout=30)
         dismiss_result()
-        print(f"  PASS profile 3: 80 columns, colour 7 -> amber FF B0 00 ({time.time() - t0:.1f}s)")
+        print(f"  PASS profile 3: 80 columns, colour 7 -> amber FF B0 00 ({time.time() - t1:.1f}s)")
 
-        # back to 1 = 40x25 colour: 40 columns, palette restored
-        emu.tap("1")
-        emu.wait_until(lambda: emu.byte("t_cols") == 40, "40 columns for profile 1", timeout=30)
+        # 2 = green: palette restored after leaving amber
+        emu.tap("2")
         emu.wait_until(lambda: palette_entry(emu.palette(), PALETTE_INDEX_YELLOW) == PALETTE_YELLOW_DEFAULT,
                        "palette restored after leaving amber", timeout=30)
         dismiss_result()
-        print(f"  PASS profile 1: 40 columns, palette restored ({time.time() - t0:.1f}s)")
+        print(f"  PASS profile 2: 80 columns green, palette restored ({time.time() - t1:.1f}s)")
 
-        for key, name in (("2", "green"), ("4", "white")):
-            emu.tap(key)
-            emu.wait_until(lambda: emu.byte("t_cols") == 80,
-                           f"80 columns for profile {key} ({name})", timeout=30)
-            dismiss_result()
-            print(f"  PASS profile {key}: 80 columns ({name}) ({time.time() - t0:.1f}s)")
+        # 4 = white
+        emu.tap("4")
+        emu.wait_until(lambda: emu.byte("t_theme") == 0xF0, "white theme", timeout=30)
+        dismiss_result()
+        print(f"  PASS profile 4: 80 columns white ({time.time() - t1:.1f}s)")
 
         emu.quit()
         emu = None
-        print("  PASS display profiles")
+        print("  PASS display profiles (40-col and 80-col builds)")
     finally:
         if emu is not None:
             emu.close()
@@ -1230,21 +1371,19 @@ def test_vic_display() -> None:
     """The VIC-II picture the emulator renders from the client's memory and
     registers is the terminal screen: hires bitmap mode on (D011=$3B),
     $D016=$08, $D018=$18, VIC bank 0, bitmap stored character-major (8
-    contiguous bytes per cell); the 40-col menu and the 80-col mono profiles
-    all decode to the same text.  The bitmap bytes themselves are checked
-    too, so the emulator model cannot drift along with the renderer."""
+    contiguous bytes per cell).
+
+    40-col colour build: menu (only '1=40x25 colour'), bitmap layout pinned
+    byte for byte, result screen readable on the VIC.
+    80-col monochrome build: green menu, then profiles 2/3/4 (green/amber/
+    white) with the screen matrix set to the theme, amber palette FF B0 00
+    and colour-7 pixels; every screen decodes to the readable text."""
     work = Path(tempfile.mkdtemp(prefix="c64vic_"))
     emu: EmuRun | None = None
     try:
-        cfg = work / "cfg"
-        cfg.mkdir()
         dead_port = free_port()
-        subprocess.run(
-            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
-             "--port", str(dead_port), "--user", "vicuser", "--new-key",
-             "--output", str(cfg / "ssh_config.inc")],
-            capture_output=True, text=True, check=True)
-        prg, lbl = build_client(cfg, work / "build")
+        cfg, _, _ = _profile_cfg(work / "a", dead_port)
+        prg, lbl = build_client(cfg, work / "build40", "40")
 
         emu = EmuRun(prg, lbl)
         emu.wait_for("Select display profile", timeout=60)
@@ -1259,6 +1398,10 @@ def test_vic_display() -> None:
         txt = "\n".join(_vic_text(emu, frame))
         assert "C64SSH 0.2" in txt, f"menu title not readable on the VIC picture:\n{txt}"
         assert "Select display profile" in txt, f"menu not readable on the VIC picture:\n{txt}"
+        assert "1=40x25 colour" in txt, \
+            f"40-col profile line missing on the VIC picture:\n{txt}"
+        assert "2=80x25" not in txt, \
+            f"80-col profile line on the 40-col build's VIC picture:\n{txt}"
         assert "5 = Connection settings" in txt, \
             f"settings line missing on the VIC picture:\n{txt}"
         assert "Host:     127.0.0.1" in txt, \
@@ -1292,7 +1435,48 @@ def test_vic_display() -> None:
             "a character; got " + got[:32].hex() + " want " + bytes(want)[:32].hex())
         print("  PASS bitmap layout: cell = 8 contiguous bytes (character-major)")
 
-        # 80-col profiles: green, amber, white; then back to 40-col colour.
+        # Key 1 connects in 40 columns to the dead port; the result screen is
+        # readable on the VIC picture and returns to the menu.
+        emu.tap("1")
+        emu.wait_for("Could not open the TCP connection", timeout=180)
+        emu.wait_for("Press any key for menu", timeout=30)
+        assert emu.byte("t_cols") == 40, "40-col build stays in 40 columns"
+        frame = _vic_settle(emu)
+        assert emu.dump(0xD011, 1)[0] == 0x3B
+        txt = "\n".join(_vic_text(emu, frame))
+        assert "Could not open the TCP connection" in txt, txt
+        assert "Press any key for menu" in txt, txt
+        print("  PASS 40-col result screen: VIC picture matches the terminal")
+        emu.tap("x")
+        emu.wait_for("Select display profile", timeout=60)
+        frame = _vic_settle(emu)
+        assert "Select display profile" in "\n".join(_vic_text(emu, frame))
+        emu.quit()
+        emu = None
+
+        # --- 80-col monochrome build -----------------------------------
+        cfg, _, _ = _profile_cfg(work / "b", dead_port)
+        prg, lbl = build_client(cfg, work / "build80", "80")
+        emu = EmuRun(prg, lbl)
+        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for("5 = Connection settings", timeout=30)
+        assert emu.byte("t_cols") == 80, "80-col build boots in 80 columns"
+        frame = _vic_settle(emu)
+        txt = "\n".join(_vic_text(emu, frame))
+        assert "C64SSH 0.2" in txt, f"80-col menu title not readable:\n{txt}"
+        assert "2=80x25 green" in txt, f"80-col green line missing:\n{txt}"
+        assert "3=80x25 amber" in txt, f"80-col amber line missing:\n{txt}"
+        assert "4=80x25 white" in txt, f"80-col white line missing:\n{txt}"
+        assert "1=40x25" not in txt, f"40-col line on the 80-col build:\n{txt}"
+        assert "5 = Connection settings" in txt, txt
+        assert "Host:     127.0.0.1" in txt, txt
+        assert f"Port:     {dead_port}" in txt, txt
+        matrix = emu.dump(0x0400, 1000)
+        assert set(matrix) == {0xD0}, \
+            f"80-col boot menu: matrix bytes {sorted(set(matrix))}, want 0xd0"
+        print("  PASS 80-col green menu: VIC picture matches the terminal")
+
+        # 80-col profiles: green, amber, white.
         for key, theme, label in (("2", 0xD0, "green"), ("3", 0x70, "amber"),
                                   ("4", 0xF0, "white")):
             emu.tap(key)
@@ -1320,18 +1504,10 @@ def test_vic_display() -> None:
             txt = "\n".join(_vic_text(emu, frame))
             assert "Select display profile" in txt, \
                 f"80-col {label} menu not readable on the VIC picture:\n{txt}"
-
-        emu.tap("1")
-        emu.wait_until(lambda: emu.byte("t_cols") == 40, "40 columns again", timeout=30)
-        emu.wait_for("Could not open the TCP connection", timeout=180)
-        frame = _vic_settle(emu)
-        assert emu.dump(0xD011, 1)[0] == 0x3B
-        txt = "\n".join(_vic_text(emu, frame))
-        assert "Could not open the TCP connection" in txt, txt
-        print("  PASS back to 40-col colour: VIC picture matches the terminal")
     finally:
         if emu is not None:
             emu.close()
+        shutil.rmtree(work, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1375,9 +1551,10 @@ def test_cpu_port_banking() -> None:
         # scan loop stays idle.
         emu.send("poke 1 34 dc01 ff")
         time.sleep(0.2)
-        emu.tap("2")                    # 80 columns - must be lost
+        emu.tap("5")                    # settings form - key must be lost
         time.sleep(0.5)
-        assert emu.byte("t_cols") == 40, "a key still reached CIA1 with $01 = $34"
+        assert "RUN/STOP back" not in emu.screen_text(), \
+            "a key still reached CIA1 with $01 = $34"
         emu.send("poke d011 0b")        # text mode, display off -> RAM only
         time.sleep(0.2)
         frame = _vic_settle(emu)
@@ -1388,10 +1565,9 @@ def test_cpu_port_banking() -> None:
         # Restore I/O: the keyboard and the VIC respond again.
         emu.send("poke 1 35")
         time.sleep(0.2)
-        emu.tap("2")
-        emu.wait_until(lambda: emu.byte("t_cols") == 80, "80 columns after $35",
-                       timeout=30)
-        print("  PASS $01 = $35 restores I/O: keyboard selects the 80-col profile")
+        emu.tap("5")
+        emu.wait_for("RUN/STOP back", timeout=30)
+        print("  PASS $01 = $35 restores I/O: keyboard opens the settings form")
     finally:
         if emu is not None:
             emu.close()
@@ -2011,6 +2187,7 @@ def test_reu_cache() -> None:
 # layer 3: end-to-end against a real sshd
 # ---------------------------------------------------------------------------
 def test_e2e() -> None:
+    """40-column colour build against a pinned-algorithm local OpenSSH sshd."""
     work = Path(tempfile.mkdtemp(prefix="c64e2e_"))
     server = LocalSshd(work)
     emu: EmuRun | None = None
@@ -2018,24 +2195,23 @@ def test_e2e() -> None:
         print("  starting local sshd ...")
         server.setup()
         print(f"  sshd on 127.0.0.1:{server.port} (user {server.user})")
-        prg, lbl = build_client(work, work / "build")
+        prg, lbl = build_client(work, work / "build", "40")
 
         emu = EmuRun(prg, lbl)
         t0 = time.time()
 
-        # 1. boot menu, 40-column colour profile
+        # 1. boot menu, 40-column colour build
         txt = emu.wait_for("Select display profile", timeout=60)
         assert "C64SSH 0.2" in txt
+        assert "1=40x25 colour" in txt
         assert emu.byte("t_cols") == 40
         print(f"  PASS boot menu ({time.time() - t0:.1f}s)")
 
-        # 2. choose profile 3 = 80x25 amber; the client connects immediately
-        emu.tap("3")
-        emu.wait_until(lambda: emu.byte("t_cols") == 80,
-                       "80-column profile", timeout=30)
-        emu.wait_until(lambda: palette_entry(emu.palette(), PALETTE_INDEX_YELLOW) == PALETTE_AMBER,
-                       "amber palette entry FF B0 00", timeout=30)
-        print(f"  PASS profile 3 -> 80 columns, amber palette ({time.time() - t0:.1f}s)")
+        # 2. choose profile 1 = 40x25 colour; the client connects immediately
+        emu.tap("1")
+        emu.wait_until(lambda: emu.byte("t_cols") == 40,
+                       "40-column profile", timeout=30)
+        print(f"  PASS profile 1 -> 40 columns ({time.time() - t0:.1f}s)")
 
         # 3. connect: KEX + TOFU prompt
         txt = emu.wait_for("Trust this host key?", timeout=300)
@@ -2095,9 +2271,97 @@ def test_e2e() -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def test_e2e_stock() -> None:
+    """80-column monochrome build against a stock-config OpenSSH sshd.
+
+    The server has ed25519 + ecdsa + rsa host keys and no algorithm pinning,
+    so its KEXINIT is the big stock one (>1024 payload bytes) - the exact
+    thing the old fixed is_buf cap rejected with 'KEX/host key failed'.  The
+    80-col build boots in green, key 3 selects amber, then the whole flow:
+    TOFU prompt, public-key auth, shell, echo, disconnect, Accepted publickey."""
+    work = Path(tempfile.mkdtemp(prefix="c64e2es_"))
+    server = LocalSshd(work, stock=True)
+    emu: EmuRun | None = None
+    try:
+        print("  starting stock-config local sshd ...")
+        server.setup()
+        print(f"  sshd on 127.0.0.1:{server.port} (user {server.user})")
+        banner, kexinit = kexinit_probe("127.0.0.1", server.port)
+        print(f"  server banner {banner.decode(errors='replace')!r}, "
+              f"KEXINIT payload {len(kexinit)} bytes")
+        assert len(kexinit) > 1024, (
+            f"stock sshd KEXINIT is only {len(kexinit)} payload bytes; this "
+            "test must exercise the >1024 case the old cap rejected")
+
+        prg, lbl = build_client(work, work / "build", "80")
+        emu = EmuRun(prg, lbl)
+        t0 = time.time()
+
+        # 1. boot menu: 80 columns, green, then key 3 = amber
+        txt = emu.wait_for("Select display profile", timeout=60)
+        assert "C64SSH 0.2" in txt
+        assert "3=80x25 amber" in txt
+        assert emu.byte("t_cols") == 80, "80-col build boots in 80 columns"
+        emu.tap("3")
+        emu.wait_until(lambda: palette_entry(emu.palette(), PALETTE_INDEX_YELLOW) == PALETTE_AMBER,
+                       "amber palette entry FF B0 00", timeout=30)
+        print(f"  PASS 80-col build, profile 3 -> amber palette ({time.time() - t0:.1f}s)")
+
+        # 2. KEX against the big stock KEXINIT -> TOFU prompt
+        txt = emu.wait_for("Trust this host key?", timeout=300)
+        flat = flatten(txt)
+        assert "SHA256:" in flat, txt
+        print(f"  PASS TOFU prompt after big KEXINIT ({time.time() - t0:.1f}s)")
+
+        # 3. accept the host key; public-key auth + shell
+        emu.tap("y")
+        server.wait_log("Starting session", timeout=300)
+
+        def session_ready() -> bool:
+            s = emu.screen_text()
+            f = flatten(s)
+            return (bool(s.strip())
+                    and "Trust this host key" not in f
+                    and "Opening session channel" not in f
+                    and "Authenticating" not in f)
+
+        emu.wait_until(session_ready, "interactive shell prompt", timeout=300)
+        print(f"  PASS public-key auth + shell at 80 columns ({time.time() - t0:.1f}s)")
+
+        # 4. type a command and look for its output
+        emu.type_checked("echo C64SSH_OK\n")
+        txt = emu.wait_for("C64SSH_OK", timeout=180)
+        assert "C64SSH_OK" in flatten(txt)
+        print(f"  PASS shell echo ({time.time() - t0:.1f}s)")
+
+        # 5. C= + RUN/STOP disconnects -> result screen -> menu
+        emu.disconnect_combo()
+        txt = emu.wait_for("Disconnected", timeout=120)
+        assert "Press any key for menu" in flatten(txt)
+        emu.tap("x")
+        txt = emu.wait_for("Select display profile", timeout=60)
+        assert "C64SSH 0.2" in txt
+        print(f"  PASS disconnect -> result -> menu ({time.time() - t0:.1f}s)")
+
+        # 6. sshd log should show a successful publickey login
+        log = server.wait_log("Accepted publickey", timeout=10)
+        assert "Accepted publickey" in log
+        print("  PASS stock sshd accepted the public key")
+
+        emu.quit()
+        emu = None
+        print("  PASS end-to-end (stock-config sshd, big KEXINIT)")
+    finally:
+        if emu is not None:
+            emu.close()
+        server.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
 def main() -> int:
-    if not EMU.exists() or not PRG.exists():
-        print("build/emu6502 or build/c64ssh.prg missing; run make first", file=sys.stderr)
+    if not EMU.exists() or not PRG40.exists() or not PRG80.exists():
+        print("build/emu6502 or build/c64ssh40.prg / build/c64ssh80.prg missing; "
+              "run make first", file=sys.stderr)
         return 2
     if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
         print(__doc__)
@@ -2162,6 +2426,12 @@ def main() -> int:
             except AssertionError as e:
                 print(f"  FAIL end-to-end: {e}")
                 ok = False
+    if ok and not no_e2e and find_sshd() is not None and shutil.which("ssh-keygen"):
+        try:
+            test_e2e_stock()
+        except AssertionError as e:
+            print(f"  FAIL end-to-end (stock sshd): {e}")
+            ok = False
     if ok:
         print("All client tests PASS")
     return 0 if ok else 1

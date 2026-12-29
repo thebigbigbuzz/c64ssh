@@ -26,13 +26,18 @@
 > **Full SSH-2 client (2026-12-29):** the transport layer, ChaCha20-Poly1305
 > record cipher (`chacha20-poly1305@openssh.com`), terminal parser, 40-column
 > colour and 80-column monochrome renderers, keyboard scanner, amber CRT palette
-> and config generator are implemented in assembly and complete: `make client`
-> builds `build/c64ssh.prg` (51,201 bytes). `tests/test_client.py` runs the whole
-> client in `build/emu6502` against a real OpenSSH `sshd` — boot menu, four
-> display profiles (incl. the amber palette reprogram/restore through the mock
-> UCI Control target), `curve25519-sha256` KEX, TOFU host-key fingerprint
-> prompt, `ecdsa-sha2-nistp256` public-key auth, pty + shell, `echo C64SSH_OK`
-> echoed back, and C= + RUN/STOP disconnect back to the result screen and menu.
+> and config generator are implemented in assembly and complete. The client is
+> split into two PRGs to free memory — `build/c64ssh40.prg` (40×25 colour,
+> menu key `1`) and `build/c64ssh80.prg` (80×25 monochrome green/amber/white,
+> menu keys `2`/`3`/`4`) — 51,201 bytes each, built from the same sources with
+> `-D BUILD40` / `-D BUILD80`. `tests/test_client.py` runs each build in
+> `build/emu6502` against a real OpenSSH `sshd` — boot menu, profiles (incl.
+> the amber palette reprogram/restore through the mock UCI Control target),
+> `curve25519-sha256` KEX (server KEXINIT streamed into the exchange hash, no
+> 1024-byte cap — a stock OpenSSH 10.x 1035-byte KEXINIT works),
+> TOFU host-key fingerprint prompt, `ecdsa-sha2-nistp256` public-key auth
+> (or username/password), pty + shell, `echo C64SSH_OK` echoed back, and
+> C= + RUN/STOP disconnect back to the result screen and menu.
 > See [docs/CLIENT.md](docs/CLIENT.md) and [README.md](README.md).
 >
 > **P-256 REU cache (2026-12-29):** `src/reu_cache.s` now validates a 48-byte

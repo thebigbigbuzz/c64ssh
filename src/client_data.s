@@ -6,39 +6,44 @@
 ;     tx_buf),
 ;   * a transient union shared by the KEX phase and the authentication phase.
 ;
-; KEX union (size 1981, in the BSS area at $E000, offsets from union_base):
-;   is_buf        0     1024  server KEXINIT payload (I_S)
-;   ic_buf        1024  384   client KEXINIT payload (I_C; 268 bytes today,
+; The server KEXINIT (I_S) has no buffer: ssh_kex_parse_kexinit absorbs it
+; straight from rx_pkt into the running SHA-256 of the exchange hash H, so
+; there is no KEXINIT size limit (rx_pkt is sized for a stock OpenSSH 10.x
+; KEXINIT) and the union lost its old 1024-byte is_buf.
+;
+; KEX union (in the BSS area at $E000, offsets from union_base):
+;   ic_buf        0     384   client KEXINIT payload (I_C; 268 bytes today,
 ;                             must not overrun into vs_buf)
 ;                             (verify_struct aliases ic_buf: I_C is dead once
 ;                              H has been computed, before verification)
-;   vs_buf        1408  128   server version string (V_S)
-;   ks_buf        1536  128   server host key blob (K_S)
-;   sig_buf       1664  128   server signature blob
+;   vs_buf        384   128   server version string (V_S)
+;   ks_buf        512   128   server host key blob (K_S)
+;   sig_buf       640   128   server signature blob
 ;                             (x25_priv_copy at +0 and kex_cookie at +32 are
 ;                              dead before sig_buf is written)
-;   qc_buf        1792  32    client ephemeral public key (Q_C)
-;   qs_buf        1824  32    server ephemeral public key (Q_S)
-;   k_secret      1856  32    X25519 shared secret
-;   k_mpint       1888  40    SSH mpint K
-;   h_buf         1928  32    exchange hash H (mp_be aliases h_buf: mp_be is
+;   qc_buf        768   32    client ephemeral public key (Q_C)
+;   qs_buf        800   32    server ephemeral public key (Q_S)
+;   k_secret      832   32    X25519 shared secret
+;   k_mpint       864   40    SSH mpint K
+;   h_buf         904   32    exchange hash H (mp_be aliases h_buf: mp_be is
 ;                             only used before H is computed)
-;   ic_len        1960  2
-;   is_len        1962  2
-;   vs_len        1964  2
-;   ks_len        1966  2
-;   sig_len       1968  2
-;   k_mpint_len   1970  2
-;   kdf_letter    1972  1
-;   kdf_dst       1973  2
-;   kdf_len       1975  2
-;   hash4         1977  4
+;   ic_len        936   2
+;   vs_len        938   2
+;   ks_len        940   2
+;   sig_len       942   2
+;   k_mpint_len   944   2
+;   kdf_letter    946   1
+;   kdf_dst       947   2
+;   kdf_len       949   2
+;   hash4         951   4
+;   (the KEX block is 955 bytes and is padded to the 1602 bytes the
+;    auth-phase aliases below span)
 ;
-; Auth union aliases (all inside the KEX union area; the KEX fields are dead
+; Auth union aliases (all inside the union area; the KEX fields are dead
 ; once NEWKEYS/KDF have run):
 ;   hostkey_hash  0     32    SHA-256(K_S) for the TOFU prompt (after KEX)
 ;   hostkey_b64   32    48    base64 fingerprint
-;   (auth aliases overlay the KEX union: max offset 1602 <= 1981)
+;   (auth aliases overlay the KEX union: max offset 1602 <= union size)
 ;   sign_buf      0     352   string(session_id) || request prefix
 ;   sign_len      352   2
 ;   sig_r         384   32
@@ -97,7 +102,6 @@ uci_buf = tx_buf
 ; --- transient union (BSS area, zeroed at boot) ------------------------------
 .segment "BSS_UNION"
 union_base:
-is_buf:          .res 1024
 ic_buf:          .res 384
 vs_buf:          .res 128
 ks_buf:          .res 128
@@ -108,7 +112,6 @@ k_secret:        .res 32
 k_mpint:         .res 40
 h_buf:           .res 32
 ic_len:          .res 2
-is_len:          .res 2
 vs_len:          .res 2
 ks_len:          .res 2
 sig_len:         .res 2
@@ -118,6 +121,10 @@ kdf_dst:         .res 2
 kdf_len:         .res 2
 hash4:           .res 4
 kex_union_end:
+; The auth-phase aliases below reach union_base+1601; the union span must
+; cover the larger of the two layouts.
+.assert (* - union_base) <= 1602, error, "KEX union grew past the auth aliases"
+.res 1602 - (* - union_base)
 
 ; --- aliases (KEX overlaps) ---------------------------------------------------
 verify_struct  = ic_buf
@@ -161,7 +168,7 @@ sig_inner      = union_base + 1504
 req_len        = union_base + 1600
 
 .export mp_be, tx_buf, uci_buf
-.export ic_buf, ic_len, is_buf, is_len
+.export ic_buf, ic_len
 .export vs_buf, vs_len, ks_buf, ks_len, sig_buf, sig_len
 .export qc_buf, qs_buf, k_secret, h_buf, session_id, kex_cookie, keys
 .export verify_struct, kex_flags, kex_err, x25_priv_copy

@@ -32,12 +32,20 @@ authentication (`ecdsa-sha2-nistp256` with RFC 6979 deterministic nonces).
   `ecdsa-sha2-nistp256`; cipher `chacha20-poly1305@openssh.com` (both
   directions); MAC `hmac-sha2-256`; compression `none`.
 - Server KEXINIT parser validates the server name-lists, records strict-KEX
-  negotiation in `kex_flags` bit 0, copies `I_S`, and rejects trailing bytes.
+  negotiation in `kex_flags` bit 0, and rejects trailing bytes. It also
+  **starts the exchange hash**: `sha256_init`, then absorbs `V_C`, `V_S`,
+  `I_C` and `I_S` (the server KEXINIT is hashed in place from `rx_pkt`). There
+  is no server-KEXINIT copy buffer and no size cap any more: a stock OpenSSH
+  10.x server sends a ~1035-byte KEXINIT payload (ed25519 + ecdsa + rsa host
+  keys, unpinned algorithm lists), which the old 1024-byte `is_buf` rejected
+  with `kex_err = KEX_ERR_WIRE` (the real-hardware 'KEX/host key failed.').
+  Now only the transport packet limit (`RX_MAX_PLEN`, 1452) bounds it.
 - `ssh_kex_ecdh_init` derives `Q_C` with X25519 and builds
   `SSH_MSG_KEX_ECDH_INIT` (37 bytes).
 - `ssh_kex_ecdh_reply` parses `K_S`, `Q_S`, and the signature blob; rejects
   zero/oversized/non-canonical mpints; computes the shared secret and rejects
-  all-zero output; builds the SSH mpint `K`; computes
+  all-zero output; builds the SSH mpint `K`; continues the same SHA-256
+  stream with `K_S`, `Q_C`, `Q_S` and `K` and calls `sha256_final` to get
   `H = SHA-256(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K)`; sets
   `session_id` on the first KEX only; parses `K_S` as
   `ecdsa-sha2-nistp256` / `nistp256` / `0x04||X||Y` (65 bytes); parses the
@@ -106,7 +114,7 @@ affine arithmetic, X25519, RFC 6979, SHA-256/HMAC, SSH wire encoding).
 | T2 | X25519 RFC 7748 §6.1 basepoint and shared-secret vectors |
 | T3 | `ecdsa_verify_256` accepts a valid P-256 signature and rejects one with a flipped bit in `r` |
 | T4 | Full KEX transcript: `I_C`, `I_S`, `V_S`, `K_S`, `Q_C`, `Q_S`, `K` mpint, `H`, `session_id`, NEWKEYS payload, and all 384 KDF bytes (A–F) |
-| T4b | Same transcript with a tampered host signature in `ECDH_REPLY` is rejected with `KEX_ERR_HOSTSIG` |
+| T4b | Same transcript (the harness re-parses KEXINIT first, restarting the streamed exchange hash) with a tampered host signature in `ECDH_REPLY` is rejected with `KEX_ERR_HOSTSIG` |
 | T5 | Public key derivation (`Q = d·G`) and RFC 6979 ECDSA signing against RFC 6979 A.2.5 ("sample", SHA-256) with low-S normalization |
 | T6 | Signed `SSH_MSG_USERAUTH_REQUEST` over the T4 `session_id`: parsed field-by-field, signature verified independently by the pure-Python verifier |
 | T7 | Invalid private keys `d = 0` and `d = n` are rejected with `AUTH_ERR_KEY` |

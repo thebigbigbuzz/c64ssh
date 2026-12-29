@@ -1,6 +1,11 @@
 ; ===========================================================================
 ; render.s - VIC-II hires bitmap terminal renderer (40x25 colour / 80x25 mono)
 ;
+; The client is built as two separate PRGs so each carries only the renderer,
+; font and state it needs (see the Makefile -D BUILD40 / -D BUILD80):
+;   BUILD40  only the 40-column colour renderer (8x8 font, per-cell colour)
+;   BUILD80  only the 80-column monochrome renderer (4x8 font, theme)
+;
 ; VIC bank 0: screen matrix $0400, bitmap $2000, screen byte = (fg<<4)|bg.
 ; The hires bitmap is stored the way a VIC-II fetches a character cell: the
 ; eight pixel-row bytes of one cell are CONTIGUOUS, so glyph row py of
@@ -63,8 +68,10 @@ r_attr:  .res 1
 r_crow:  .res 1
 r_ccol:  .res 1
 r_buf:   .res 8
+.ifndef BUILD40
 r_nib:   .res 8
 r_xtab:  .res 64
+.endif
 
 .segment "CODE"
 
@@ -108,6 +115,7 @@ render_init:
     iny
     dex
     bne @t
+.ifndef BUILD40
     ; xtab: 0 identity, 1 reverse (n^$0F), 2 bold (n|n>>1), 3 bold(reverse)
     ldx #0
 @xt:
@@ -128,6 +136,7 @@ render_init:
     inx
     cpx #16
     bne @xt
+.endif
     lda #$FF
     sta r_crow
     sta r_ccol
@@ -139,12 +148,21 @@ render_init:
 ; render_profile: A = profile 0..3
 ; ---------------------------------------------------------------------------
 render_profile:
+.ifdef BUILD40
+    ; 40-column colour build: the only profile (A is ignored)
+    lda #0
+    sta t_profile
+    sta t_theme
+    lda #$0B
+    sta VIC_D011          ; display off while switching
+    lda #40
+    jsr term_init
+    lda #$F0              ; fg 15, bg 0
+.else
     sta t_profile
     lda #$0B
     sta VIC_D011          ; display off while switching
-    lda t_profile
-    beq @p40
-    ; 80-column profiles: theme byte
+    ; 80-column profiles: theme byte (1 green $D0, 2 amber $70, 3 white $F0)
     ldx #$D0
     lda t_profile
     cmp #2
@@ -160,13 +178,7 @@ render_profile:
     lda #80
     jsr term_init
     lda t_theme
-    jmp @fill
-@p40:
-    lda #0
-    sta t_theme
-    lda #40
-    jsr term_init
-    lda #$F0              ; fg 15, bg 0
+.endif
 @fill:
     sta cz_a
     lda #<SCREEN
@@ -341,21 +353,19 @@ r_row_base:
     lda cz_c
     adc #>SCREEN
     sta cz_p0+1
-    ; cell base = row*40 or row*80
+    ; cell base: row*40 (40-col build) or row*80 (80-col build)
     lda cz_d
     sta r_base
     lda cz_c
     sta r_base+1
-    lda t_cols
-    cmp #80
-    bne @bmp
+.ifndef BUILD40
     lda r_base
     asl a
     sta r_base
     lda r_base+1
     rol a
     sta r_base+1
-@bmp:
+.endif
     ; bitmap = BITMAP + row*320 ; low = (row<<6)&$FF, high = $20+row+row>>2
     lda r_row
     asl a
@@ -381,13 +391,13 @@ r_row_base:
 r_draw_row:
     sta r_row
     jsr r_row_base
-    lda t_cols
-    cmp #40
-    bne @go80
+.ifdef BUILD40
     jmp r_draw40
-@go80:
+.else
     jmp r_draw80
+.endif
 
+.ifdef BUILD40
 ; ---------------------------------------------------------------------------
 ; r_expand40: A = glyph index (0x20..0x9F), r_attr = attributes
 ;   -> r_buf[0..7] 8 bitmap bytes, bold/underline applied
@@ -543,6 +553,7 @@ r_draw40:
     rts
 @again:
     jmp @loop
+.endif ; BUILD40
 
 ; ---------------------------------------------------------------------------
 ; r_cell_ptr: cz_q = cz_p1 + r_col*8 (address of the bitmap cell's first
@@ -581,6 +592,7 @@ r_blit8:
     bpl @l
     rts
 
+.ifndef BUILD40
 ; ---------------------------------------------------------------------------
 ; r_xnib: A = nibble, cz_c = combo<<4 -> A = r_xtab[combo<<4 | nibble]
 ; ---------------------------------------------------------------------------
@@ -795,13 +807,17 @@ r_draw80:
 @again:
     jmp @loop
 
+.endif ; BUILD80 renderer
+
 ; ---------------------------------------------------------------------------
-; client fonts: trimmed 128-glyph versions (0x20-0x9F)
+; client font: only the one this build renders with (trimmed 128 glyphs)
 ; ---------------------------------------------------------------------------
+.ifdef BUILD40
 .segment "FONT8"
 font8:
     .incbin "font8x8_c64_128.bin"
-
+.else
 .segment "FONT4"
 font4:
     .incbin "font4x8_c64_128.bin"
+.endif

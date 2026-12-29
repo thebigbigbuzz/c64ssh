@@ -7,14 +7,15 @@
 ;   BSS2 $0200-$03FF  small state variables (BASIC input buffer, free once
 ;                     BASIC/KERNAL are banked out)
 ;
+; The client is built as two variants (-D BUILD40 / -D BUILD80, see
+; Makefile and src/render.s): a 40x25 full-colour build and an 80x25
+; monochrome build.  Each allocates only the terminal grid its renderer uses.
+;
 ; Terminal grid:
-;   term_chars 2000  glyph per cell
-;   term_attr  2000  style bits (1 reverse, 2 bold, 4 underline)
-;   term_color       = term_attr + 1000: 40-column colour byte per cell
-;                    ((fg<<4)|bg, cells 0..999).  In 40-column mode cells
-;                    1000..1999 do not exist, so the colour bytes live in the
-;                    upper half of term_attr; in 80-column mode the renderer
-;                    never reads term_color and the terminal never writes it.
+;   BUILD40: term_chars 1000, term_attr 1000 and term_color 1000 (separate
+;            arrays: 40x25 cells, colour byte (fg<<4)|bg per cell).
+;   BUILD80: term_chars 2000, term_attr 2000 (style bits 1 reverse, 2 bold,
+;            4 underline); term_color is an unused alias into the upper half.
 ; ===========================================================================
 
 .segment "BSS"
@@ -24,13 +25,22 @@ bss_start:
 
 ; --- terminal grid -----------------------------------------------------------
 .export term_chars, term_attr, term_color
-term_chars:     .res 2000      ; glyph index per cell
+.ifdef BUILD40
+term_chars:     .res 1000      ; glyph index per cell (40x25)
+term_attr:      .res 1000      ; style bits: 1 reverse, 2 bold, 4 underline
+term_color:     .res 1000      ; colour byte per cell: (fg<<4)|bg
+.else
+term_chars:     .res 2000      ; glyph index per cell (80x25)
 term_attr:      .res 2000      ; style bits: 1 reverse, 2 bold, 4 underline
-term_color      = term_attr + 1000
+term_color      = term_attr + 1000      ; unused in the 80-column build
+.endif
 
 ; --- packet / network buffers ------------------------------------------------
+; rx_pkt is sized for a stock OpenSSH 10.x server KEXINIT (about 1.3 KB):
+; the exchange hash absorbs the server KEXINIT straight from this buffer
+; (src/ssh_kex.s), so no separate I_S buffer exists.
 .export rx_pkt, tx_pkt, resp_buf
-rx_pkt:         .res 1216
+rx_pkt:         .res 1472
 tx_pkt:         .res 384
 resp_buf:       .res 520
 
@@ -105,7 +115,8 @@ net_rtmp:       .res 2
 resp_ptr:       .res 2
 resp_max:       .res 2
 
-; --- amber palette state -----------------------------------------------------
+; --- amber palette state (80-column build only: main/amber.o) ---------------
+.ifndef BUILD40
 .export pal_ok, amber_on, pal_saved, pal_buf, pal_idx, pal_r, pal_g, pal_b
 .export pal_count
 pal_ok:         .res 1
@@ -117,6 +128,7 @@ pal_r:          .res 1
 pal_g:          .res 1
 pal_b:          .res 1
 pal_count:      .res 1
+.endif
 
 ; --- transport state ---------------------------------------------------------
 .export tx_seq, rx_seq, tx_enc, rx_enc, rx_have, rx_need, rx_msg

@@ -51,7 +51,8 @@ NET_EOF    = 2
 NET_ERR    = 3
 
 TX_MAX_PAYLOAD = 340      ; fits tx_pkt (384 B) with header, pad and tag
-RX_MAX_PLEN    = 1196     ; 4 len + 1196 + 16 tag = 1216 = rx_pkt
+RX_MAX_PLEN    = 1452     ; 4 len + 1452 + 16 tag = 1472 = rx_pkt (fits a
+                          ; stock OpenSSH 10.x server KEXINIT, ~1.0-1.3 KB)
 
 .segment "APP"
 ts_ptr:  .res 2
@@ -258,7 +259,7 @@ transport_recv:
     bcs @not_tiny
     jmp @bad
 @not_tiny:
-    ; maximum packet_length is RX_MAX_PLEN ($04AC = 1196)
+    ; maximum packet_length is RX_MAX_PLEN (1452)
     lda cz_b
     cmp #>RX_MAX_PLEN
     bcc @len_ok

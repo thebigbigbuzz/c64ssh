@@ -42,7 +42,7 @@
 .import ssh_kex_ecdh_init, ssh_kex_ecdh_reply, ssh_kex_build_newkeys
 .import ssh_kex_derive_keys
 
-.import tx_buf, ic_buf, ic_len, is_buf, is_len, vs_buf, vs_len
+.import tx_buf, ic_buf, ic_len, vs_buf, vs_len
 .import qc_buf, qs_buf, k_secret, h_buf, session_id, kex_cookie, keys
 .import verify_struct, kex_flags, kex_err, x25_priv_copy
 .import str_ver_client, str_n256
@@ -387,6 +387,21 @@ start:
     sta tout_kex_final
 
     ; ---- T4b: a reply with a tampered host signature must be rejected ----
+    ; ssh_kex_parse_kexinit (re)starts the exchange-hash stream
+    ; (V_C || V_S || I_C || I_S): parse the server KEXINIT again so this
+    ; reply is checked against a freshly computed H.
+    lda #<tin_kexinit
+    sta inptr
+    lda #>tin_kexinit
+    sta inptr+1
+    lda tin_kexinit_len
+    sta inlen
+    lda tin_kexinit_len+1
+    sta inlen+1
+    jsr ssh_kex_parse_kexinit
+    bcc :+
+    jmp @kex_fail
+:
     lda #<tin_reply_bad
     sta inptr
     lda #>tin_reply_bad

@@ -33,19 +33,26 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
     `src/ssh_strings.s`, `src/ssh_wire.s`, `src/ssh_kex.s`, `src/ssh_pubkey.s`
   - Test build: `build/crypto_test.prg` + `build/emu6502`
   - Result: [docs/CRYPTO-KEX-AUTH.md](docs/CRYPTO-KEX-AUTH.md)
-- **C64SSH client (SSH-2):** **complete** — `make client` builds
-  `build/c64ssh.prg` (51,201 bytes, load `$0801`, BASIC `SYS 2061`).
+- **C64SSH client (SSH-2):** **complete**, built as **two PRGs** so each
+  display mode carries only its own renderer, font and grid and gets the
+  memory back — `make client` builds
+  `build/c64ssh40.prg` (40×25 full colour) and `build/c64ssh80.prg`
+  (80×25 monochrome, amber CRT option), 51,201 bytes each, load `$0801`,
+  BASIC `SYS 2061`. Same sources with `-D BUILD40` / `-D BUILD80`.
   - Sources: `src/c64ssh.s`, `ssh_transport.s`, `ssh_cipher.s`, `ssh_kex.s`,
     `ssh_pubkey.s`, `login.s`, `ssh_wire.s`, `ssh_strings.s`, `ssh_net.s`,
-    `amber.s`, `terminal.s`, `render.s`, `keyboard.s`, `client_*.s`;
-    documentation: [docs/CLIENT.md](docs/CLIENT.md)
+    `amber.s` (80-col build only), `terminal.s`, `render.s`, `keyboard.s`,
+    `client_*.s`; documentation: [docs/CLIENT.md](docs/CLIENT.md)
   - Startup: the deterministic P-256 comb table is cached in REU bank 2 with
     format/library-version metadata and a SHA-256 integrity check. A valid
     table survives a warm PRG reload and skips the ~32 s rebuild; zeroed,
     stale, garbage, or corrupted contents fall back to rebuilding.
-  - Features: 40×25 full-colour and 80×25 monochrome profiles (green / amber
-    CRT / white), amber palette override via UCI Control (`FF B0 00`,
-    restored on leaving amber), `curve25519-sha256` KEX, TOFU host-key
+  - Features: **40×25 full-colour** (`c64ssh40`, menu `1`) and **80×25
+    monochrome** green / amber CRT / white (`c64ssh80`, menu `2`/`3`/`4`),
+    amber palette override via UCI Control (`FF B0 00`, restored on leaving
+    amber, 80-col build only), `curve25519-sha256` KEX (server KEXINIT is
+    streamed into the exchange hash — no size cap, stock OpenSSH 10.x
+    ~1035-byte KEXINIT accepted), TOFU host-key
     fingerprint prompt with `ecdsa-sha2-nistp256` verification, RFC 6979
     `ecdsa-sha2-nistp256` public-key userauth **or username/password userauth**
     (menu `5` opens the on-screen *Connection settings* form: server **Host**
@@ -55,9 +62,12 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
     `chacha20-poly1305@openssh.com` record cipher, pty + shell session,
     VT100/ANSI terminal, C64 keyboard map, C= + RUN/STOP disconnect.
   - Verified end-to-end in `build/emu6502` against a real OpenSSH `sshd`
-    (`tests/test_client.py`): menu, 80-column amber profile, KEX, TOFU, auth,
-    shell echo, disconnect, menu return, `Accepted publickey` in the sshd log;
-    plus the four-profile + amber palette restore layer, the connection-
+    (`tests/test_client.py`): the 40-col build (menu, profile 1, KEX, TOFU,
+    public-key auth, shell echo, disconnect, menu return, `Accepted publickey`
+    in the sshd log) and the 80-col build against a **stock-config** sshd
+    (ed25519+ecdsa+rsa host keys, no algorithm pinning, KEXINIT payload
+    1035 bytes > the old 1024 cap; amber profile 3, same flow);
+    plus the per-build profile + amber palette restore layer, the connection-
     settings UI layer (including runtime Host/Port editing, validation and a
     connection that reaches the edited target), password authentication
     against a stdlib mock SSH-2 server (accepted and rejected passwords), and
@@ -78,10 +88,12 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   over its REST API (`runners:run_prg`, `machine:readmem`, `machine:input`).
   Boot menu in 40-column colour, VIC state (`D011=$3B` hires bitmap,
   `D018=$18`, bank 0, matrix `$F0`/`$0F`) and **all 1000 bitmap cells** checked
-  byte for byte against `font8` in the character-major layout; profile 3
-  (80×25 amber) + curve25519 KEX + TOFU prompt (~30 s); public-key auth and an
-  interactive shell (`echo hello123` → `hello123` line) against a throwaway
-  sshd on the LAN, `Accepted publickey` in its log (~41 s end to end).  Two
+  byte for byte against `font8` in the character-major layout; profile 1
+  (40×25 colour) + curve25519 KEX + TOFU prompt, public-key auth and an
+  interactive shell (`echo hello123` → `hello123` line); then the 80-col build
+  (`2/3/4` menu, matrix `$D0` green → `$70` amber) through the same flow,
+  against a throwaway **stock-config** sshd on the LAN (big KEXINIT) with
+  `Accepted publickey` in its log (~41 s end to end per build).  Two
   bugs only real hardware could show were found and fixed this way: `$01` must
   be `$35` (see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)) and the REU
   address/length registers advance after a transfer, so a second command must
@@ -110,8 +122,8 @@ Requirements:
   crypto test needs only the Python standard library
 
 ```sh
-make          # c64ssh.prg, m0_video.prg, m0_uci.prg, crypto/cipher test PRGs, emu6502, previews
-make client   # just build build/c64ssh.prg (the SSH client)
+make          # c64ssh40.prg + c64ssh80.prg, m0_video.prg, m0_uci.prg, crypto/cipher test PRGs, emu6502, previews
+make client   # just build build/c64ssh40.prg and build/c64ssh80.prg
 make test     # every host harness (py65 for M0, emu6502 for crypto/cipher/client/emulator;
               # the client end-to-end layer needs sshd + ssh-keygen)
 make test-hw  # real hardware: finds a C64 Ultimate on the LAN and runs the whole
@@ -160,8 +172,10 @@ off by default; see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)):
    the client's `$D031 = $8F` write takes effect (64 MHz, no badline stalls).
 4. Connect Ethernet or Wi-Fi. Exit the menu and press `Y` to save.
 
-Run `build/c64ssh.prg` from the file browser, optionally configure the server
-and login with `5` (Connection settings), pick a profile with `1`–`4`,
+Run `build/c64ssh40.prg` (40×25 colour) or `build/c64ssh80.prg` (80×25
+monochrome) from the file browser, optionally configure the server
+and login with `5` (Connection settings), pick the profile (`1` in the
+40-col build; `2` green / `3` amber / `4` white in the 80-col build),
 accept the TOFU fingerprint
 with `Y`, and use the shell; `C=` + `RUN/STOP` disconnects and any key returns
 to the menu. The client checks these settings
@@ -207,16 +221,20 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   oracle, including the worked example from
   draft-ietf-sshm-chacha20-poly1305-04 and packets across the Poly1305 chunk
   boundary; a tampered tag must be rejected.
-- [tests/test_client.py](tests/test_client.py) runs the real client
-  `build/c64ssh.prg` in `build/emu6502` with the mock UCI device. **Hardware
+- [tests/test_client.py](tests/test_client.py) builds whichever client variant
+  each layer needs (`build_client(..., "40"|"80")` → `c64ssh40.prg` /
+  `c64ssh80.prg`, temporary `ssh_config.inc`) and runs it in `build/emu6502`
+  with the mock UCI device. **Hardware
   checks layer** (no server): simulates a default C64U with `--no-turbo`
   (`$D031` reads `$FF`) and `--no-reu` (`$DF00`–`$DF0A` open bus), checks the
   turbo hint on the boot menu and the REU-disabled setup message after a
   profile is chosen (the client must not attempt KEX without a REU).
-  **Profiles layer** (no server): boots to the menu, walks the four display profiles and
-  checks the resulting `t_cols` and the mock Control-target palette (colour 7
-  → `FF B0 00` on profile 3, restored when leaving amber), plus the failed-
-  connection result screen. **Connection settings layer** (no server): menu
+  **Profiles layer** (no server): boots each build to its menu — the 40-col
+  build offers only `1=40x25 colour`, ignores key `2`, connects in 40 columns
+  and never touches the palette; the 80-col build offers `2/3/4`, ignores
+  key `1`, boots in 80 columns green — and checks `t_cols`, the mock
+  Control-target palette (colour 7 → `FF B0 00` on profile 3, restored when
+  leaving amber), plus the failed-connection result screen. **Connection settings layer** (no server): menu
   `5` opens the form; DEL + typing edit the user name, SPACE toggles Auth to
   `password`, the typed password shows only as `*******`, cursor up/down moves
   between fields, RETURN saves to the menu, RUN/STOP keeps the edits.
@@ -229,8 +247,9 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   **VIC display layer** (no server): `build/emu6502` models the VIC-II at
   picture level (`$D011`/`$D016`/`$D018`/`$DD00` and a `frame FILE` command
   that renders the 320×200 hires bitmap the chip would fetch), and the test
-  asserts that picture — every pixel of the 40-column menu and of the 80-col
-  green/amber/white screens — equals the terminal model and decodes back to
+  asserts that picture — every pixel of the 40-col build's menu and result
+  screen and of the 80-col build's green/amber/white screens — equals the
+  terminal model and decodes back to
   the readable screen text.  This is what catches bitmap-layout bugs: a VIC-II
   hires cell is 8 contiguous bytes, `bitmap + row*320 + col*8 + py` (the chip
   reuses its character fetch), not 40 bytes per pixel row - that scrambles
@@ -254,14 +273,18 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   `ec_precompute_256` and still derive the exact configured public key. Stale
   library metadata, deterministic garbage, and a table flip behind a valid
   header must all trigger a rebuild. Every saved header is checked
-  independently with Python SHA-256. **End-to-end layer** (real OpenSSH `sshd` on
-  127.0.0.1 with an ECDSA host key and a fresh user key): 80-column amber
-  profile, `curve25519-sha256` KEX, TOFU fingerprint prompt, public-key auth,
-  shell prompt, `echo C64SSH_OK` echoed back, C= + RUN/STOP → `Disconnected.`
-  result screen → back to the menu, and `Accepted publickey` in the sshd log.
-  It builds its own client PRG with a temporary `ssh_config.inc` and never
-  touches `src/ssh_config.inc`; the end-to-end part is skipped when no
-  `sshd`/`ssh-keygen` is found (`--no-e2e` runs all non-server layers).
+  independently with Python SHA-256. **End-to-end layer** (real OpenSSH `sshd`
+  on 127.0.0.1 with an ECDSA host key and a fresh user key): the 40-col build
+  — profile 1, `curve25519-sha256` KEX, TOFU fingerprint prompt, public-key
+  auth, shell prompt, `echo C64SSH_OK` echoed back, C= + RUN/STOP →
+  `Disconnected.` result screen → back to the menu, and `Accepted publickey`
+  in the sshd log. **Stock-server end-to-end layer**: the same sshd without
+  algorithm pinning and with ed25519 + ecdsa + rsa host keys (so its KEXINIT
+  payload is >1024 bytes; `kexinit_probe` asserts that), the 80-col build,
+  profile 3 amber, same flow.  Every layer builds its own client PRG with a
+  temporary `ssh_config.inc` and never touches `src/ssh_config.inc`; the
+  end-to-end parts are skipped when no `sshd`/`ssh-keygen` is found
+  (`--no-e2e` runs all non-server layers).
 
 `tests/test_m0_video.py` also exercises the amber palette path against a mock
 UCI Control target (palette supported, palette unknown, and UCI absent).
@@ -411,15 +434,15 @@ build/                 generated (fonts/, cards/, preview/, *.prg, *.map, *.lbl,
 
 ## Next steps
 
-1. **Hardware run of `build/c64ssh.prg` on a C64 Ultimate**: enable Command
-   Interface, the RAM Expansion Unit (RAM & ROMs) and Turbo Control =
-   C64U Turbo Registers (64 MHz), connect to an OpenSSH server, confirm the TOFU
-   fingerprint matches `ssh-keygen -lf`, public-key login, interactive typing
-   and 40-column colour / 80-column monochrome legibility over HDMI, the amber
-   palette override (`3`) and restore, and measure the on-hardware timings
-   (cold P-256 table build ≈ 32 s at 64 MHz, cached rebuild avoidance, KEX,
-   per-keystroke latency). Verify cache survival over a real C64U reset and a
-   full power cycle.
+1. **Hardware checks still open on `build/c64ssh40.prg` / `build/c64ssh80.prg`**:
+   enable Command Interface, the RAM Expansion Unit (RAM & ROMs) and Turbo
+   Control = C64U Turbo Registers (64 MHz), connect to an OpenSSH server,
+   confirm the TOFU fingerprint matches `ssh-keygen -lf`, public-key login,
+   interactive typing and 40-column colour / 80-column monochrome legibility
+   over HDMI, the amber palette override (`3`) and restore, and measure the
+   on-hardware timings (cold P-256 table build ≈ 32 s at 64 MHz, cached rebuild
+   avoidance, KEX, per-keystroke latency). Verify cache survival over a real
+   C64U reset and a full power cycle.
 2. Persist host keys (`known_hosts`-style) instead of TOFU every connection.
 3. Optional protocol width: rekeying, Ed25519/RSA host and user keys,
    `known_hosts` import, password/keyboard-interactive auth, scrollback or

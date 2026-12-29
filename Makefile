@@ -4,7 +4,8 @@
 #   make            build the C64SSH client PRG, M0 video + UCI spike PRGs,
 #                   crypto/cipher test PRGs, the fast 6502 emulator,
 #                   fonts/cards/previews
-#   make client     build build/c64ssh.prg (the SSH client)
+#   make client     build the two SSH client PRGs: build/c64ssh40.prg (40x25
+#                   full-colour) and build/c64ssh80.prg (80x25 monochrome)
 #   make crypto     build the SSH crypto/KEX/public-key test harness
 #   make ciphers    build the ChaCha20-Poly1305 record-cipher test harness
 #   make emu        build tools/emu6502 (dev/test emulator)
@@ -85,19 +86,21 @@ CRYPTO_LINK_OBJS := $(BUILD)/crypto_test.o $(BUILD)/ssh_wire.o \
 EMU        := $(BUILD)/emu6502
 
 # --- C64SSH client ----------------------------------------------------------
-CLIENT_PRG := $(BUILD)/c64ssh.prg
-CLIENT_MAP := $(BUILD)/c64ssh.map
-CLIENT_LBL := $(BUILD)/c64ssh.lbl
+# The client is built as two separate PRGs so each carries only the renderer,
+# font and terminal buffers its display mode needs (-D BUILD40 / -D BUILD80):
+#   build/c64ssh40.prg   40x25 full-colour client  (menu 1, 5)
+#   build/c64ssh80.prg   80x25 monochrome client   (menu 2/3/4, 5; amber CRT)
+CLIENT_SRCS_FULL := c64ssh ssh_transport terminal render keyboard client_data \
+                    client_buffers client_zp chacha_zp ssh_net hwcheck \
+                    reu_cache amber ssh_cipher ssh_kex ssh_pubkey ssh_wire \
+                    ssh_strings login ssh_zp
+CLIENT_SRCS_40   := $(filter-out amber,$(CLIENT_SRCS_FULL))
 # Link order matters: c64ssh.o first so BOOT lands at $0801 (BASIC SYS 2061).
-CLIENT_OBJS := $(BUILD)/c64ssh.o $(BUILD)/ssh_transport.o \
-               $(BUILD)/terminal.o $(BUILD)/render.o $(BUILD)/keyboard.o \
-               $(BUILD)/client_data.o $(BUILD)/client_buffers.o \
-               $(BUILD)/client_zp.o $(BUILD)/chacha_zp.o $(BUILD)/ssh_net.o \
-               $(BUILD)/hwcheck.o $(BUILD)/reu_cache.o $(BUILD)/amber.o \
-               $(BUILD)/ssh_cipher.o \
-               $(BUILD)/ssh_kex.o \
-               $(BUILD)/ssh_pubkey.o $(BUILD)/ssh_wire.o $(BUILD)/ssh_strings.o \
-               $(BUILD)/login.o $(BUILD)/ssh_zp.o
+CLIENT40_OBJS := $(addprefix $(BUILD)/40/,$(addsuffix .o,$(CLIENT_SRCS_40)))
+CLIENT80_OBJS := $(addprefix $(BUILD)/80/,$(addsuffix .o,$(CLIENT_SRCS_FULL)))
+CLIENT40_PRG  := $(BUILD)/c64ssh40.prg
+CLIENT80_PRG  := $(BUILD)/c64ssh80.prg
+CLIENT_PRG    := $(CLIENT40_PRG) $(CLIENT80_PRG)
 CLIENT_LIBS := $(CRYPTO_DIR)/nistcurves-p256-comb-onchip.a \
                $(CRYPTO_DIR)/x25519.a $(CRYPTO_DIR)/sha2-sha256.a \
                $(CHACHA_LIB)
@@ -151,24 +154,35 @@ $(CIPHER_PRG): $(CIPHER_OBJS) src/cipher_test.cfg $(CHACHA_LIB) $(CRYPTO_DIR)/ni
 crypto: $(CRYPTO_PRG)
 ciphers: $(CIPHER_PRG)
 emu: $(EMU)
-client: $(CLIENT_PRG)
+client: $(CLIENT40_PRG) $(CLIENT80_PRG)
 
 # --- C64SSH client build -----------------------------------------------------
-$(BUILD)/render.o: src/render.s $(FONT_DIR)/font8x8_c64_128.bin $(FONT_DIR)/font4x8_c64_128.bin | $(BUILD)
-	$(CA65) $(CRYPTO_INC) --bin-include-dir $(FONT_DIR) -o $@ $<
-
 # src/ssh_config.inc holds the C64's private key and is git-ignored. On a fresh
 # clone, generate a default one (placeholder host, new random key) when missing;
 # reconfigure it with tools/sshconfig.py before connecting to a real server.
 src/ssh_config.inc:
 	$(PYTHON) tools/sshconfig.py
 
-$(BUILD)/c64ssh.o: src/c64ssh.s src/ssh_config.inc src/ssh_defs.inc | $(BUILD)
-$(BUILD)/ssh_net.o: src/ssh_net.s src/ssh_config.inc src/ssh_defs.inc | $(BUILD)
+$(BUILD)/40 $(BUILD)/80:
+	mkdir -p $@
 
-$(CLIENT_PRG): $(CLIENT_OBJS) src/c64ssh.cfg $(CLIENT_LIBS) | $(BUILD)
-	$(LD65) -C src/c64ssh.cfg -m $(CLIENT_MAP) -Ln $(CLIENT_LBL) \
-	    -o $@ $(CLIENT_OBJS) $(CLIENT_LIBS)
+# Variant objects: every client module is assembled once per build with its
+# display define (-D BUILD40 / -D BUILD80).
+$(BUILD)/40/%.o: src/%.s src/ssh_defs.inc $(FONTS) | $(BUILD)/40
+	$(CA65) $(CRYPTO_INC) -D BUILD40 --bin-include-dir $(FONT_DIR) -o $@ $<
+$(BUILD)/80/%.o: src/%.s src/ssh_defs.inc $(FONTS) | $(BUILD)/80
+	$(CA65) $(CRYPTO_INC) -D BUILD80 --bin-include-dir $(FONT_DIR) -o $@ $<
+
+$(BUILD)/40/c64ssh.o $(BUILD)/40/ssh_net.o: src/ssh_config.inc
+$(BUILD)/80/c64ssh.o $(BUILD)/80/ssh_net.o: src/ssh_config.inc
+
+$(CLIENT40_PRG): $(CLIENT40_OBJS) src/c64ssh.cfg $(CLIENT_LIBS) | $(BUILD)
+	$(LD65) -C src/c64ssh.cfg -m $(BUILD)/c64ssh40.map -Ln $(BUILD)/c64ssh40.lbl \
+	    -o $@ $(CLIENT40_OBJS) $(CLIENT_LIBS)
+
+$(CLIENT80_PRG): $(CLIENT80_OBJS) src/c64ssh.cfg $(CLIENT_LIBS) | $(BUILD)
+	$(LD65) -C src/c64ssh.cfg -m $(BUILD)/c64ssh80.map -Ln $(BUILD)/c64ssh80.lbl \
+	    -o $@ $(CLIENT80_OBJS) $(CLIENT_LIBS)
 
 test: all
 	$(PYTHON) tests/test_m0_video.py

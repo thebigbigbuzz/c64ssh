@@ -33,7 +33,9 @@
 ;     the REU aliases bank 2 into bank 0; the probe decides).
 ; ===========================================================================
 
-.import pal_init
+.ifndef BUILD40
+.import pal_init            ; 80-column build only (amber CRT palette)
+.endif
 .import t_pp, t_puts
 .import s_menu, s_menu_choice
 .import login_print_menu
@@ -71,7 +73,9 @@ reu_probe:      .res 4
 ; hw_init: boot hook, called from client_main where pal_init used to be
 ; ---------------------------------------------------------------------------
 hw_init:
+.ifndef BUILD40
     jsr pal_init
+.endif
     ; falls through to hw_check
 
 ; ---------------------------------------------------------------------------

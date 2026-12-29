@@ -26,13 +26,15 @@
 .import term_init, term_feed_buf, term_putc, t_puts, term_clear_home
 .import t_pp, t_inp, t_inlen, t_cols
 .import kbd_init, kbd_scan, kbd_get, kbd_wait_ascii, kbd_disc
-.import amber_apply, amber_release
+.ifndef BUILD40
+.import amber_apply, amber_release      ; 80-column build only (amber CRT)
+.endif
 .import hw_init, print_menu, check_prereqs
 .import net_open, net_close, net_write, net_poll, rng_fill
 .import net_pos, net_len, resp_buf, net_wptr, net_wlen
 .import transport_recv, transport_send, ts_ptr, ts_len
 .import rx_msg, rx_payoff, rx_paylen, rx_seq, rx_enc, tx_seq, tx_enc
-.import keys, session_id, tx_buf, ic_buf, is_buf, ks_buf, ks_len
+.import keys, session_id, tx_buf, ic_buf, ks_buf, ks_len
 .import vs_buf, vs_len
 .import x25_priv_copy, kex_cookie, kex_flags, kex_err
 .import auth_user, auth_priv, pubkey_blob, pubkey_blob_len
@@ -214,7 +216,11 @@ client_main:
     sta lib_ready
 
 menu_loop:
-    lda #0
+.ifdef BUILD40
+    lda #0                ; 40-column colour build: its only profile
+.else
+    lda #1                ; 80-column build boots into 80x25 green
+.endif
     jsr select_profile
     jsr term_clear_home
     jsr print_menu
@@ -222,14 +228,20 @@ menu_loop:
 @key:
     jsr kbd_wait_ascii
     bcc @key
-    cmp #'1'
-    bcc @key
-    cmp #'5'+1
-    bcs @key
     cmp #'5'
     beq @login
+.ifdef BUILD40
+    cmp #'1'              ; BUILD40: 1 = 40x25 colour
+    bne @key
+    lda #0
+.else
+    cmp #'2'              ; BUILD80: 2/3/4 = 80x25 green/amber/white
+    bcc @key
+    cmp #'4'+1
+    bcs @key
     sec
-    sbc #'1'
+    sbc #'1'              ; '2'..'4' -> profile 1..3
+.endif
     jsr select_profile
     jsr run_connection
     jsr show_result
@@ -238,9 +250,16 @@ menu_loop:
     jsr login_edit
     jmp menu_loop
 
-; select_profile: A = 0..3 (0 = 40 colour, 1 = 80 green, 2 = 80 amber,
-; 3 = 80 white)
+; select_profile: profile number in A (40 build: 0; 80 build: 1 green,
+; 2 amber, 3 white)
 select_profile:
+.ifdef BUILD40
+    lda #0
+    sta cz_a
+    jsr render_profile
+    jsr term_clear_home
+    jmp render_dirty
+.else
     sta cz_a
     cmp #2
     beq @amber
@@ -254,6 +273,7 @@ select_profile:
     jsr term_clear_home
     jsr render_dirty
     rts
+.endif
 
 ; ---------------------------------------------------------------------------
 ; show_result: A = result code; print message, wait for a key
@@ -1530,9 +1550,14 @@ ssh_key_d:    SSH_EMIT_KEY_D
 s_menu:
     .byte $0D, $0A
     .byte "  C64SSH 0.2 - C64 Ultimate SSH", $0D, $0A, $0D, $0A
+.ifdef BUILD40
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
-    .byte "   1=40x25 colour  2=80x25 green", $0D, $0A
-    .byte "   3=80x25 amber   4=80x25 white", $0D, $0A
+    .byte "   1=40x25 colour", $0D, $0A
+.else
+    .byte "  Select display profile:", $0D, $0A, $0D, $0A
+    .byte "   2=80x25 green   3=80x25 amber", $0D, $0A
+    .byte "   4=80x25 white", $0D, $0A
+.endif
     .byte 0
 ; login_print_menu (login.s) prints the "5 = Connection settings" block here.
 s_menu_choice:

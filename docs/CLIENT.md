@@ -1,18 +1,32 @@
 # C64SSH client — architecture, usage, and verification
 
-`build/c64ssh.prg` is a native 6502 SSH-2 client for the **Commodore 64
-Ultimate (C64U)**: 40-column full-colour and 80-column monochrome display
-profiles (green, amber CRT, white), an amber palette override through the C64
-Ultimate's UCI Control target, `curve25519-sha256` key exchange,
-`ecdsa-sha2-nistp256` host-key verification (trust-on-first-use), **public-key
-or username/password** user authentication (entered at runtime in the on-screen
-*Connection settings* form, where the server IPv4 address and port are also
-edited at runtime), `chacha20-poly1305@openssh.com` session records, and an
-interactive pty shell over the UCI Network target.
+The C64SSH client is a native 6502 SSH-2 client for the **Commodore 64
+Ultimate (C64U)**, built as **two separate PRGs** so each display mode carries
+only the renderer, font and terminal grid it needs and the freed memory is
+available to the rest of the client (the single-binary build left 3 bytes
+free in BANK and none in HIGH):
 
-The PRG loads at `$0801` (BASIC `SYS 2061`), banks out the KERNAL/BASIC (but
+| PRG | Display | Font | Grid | Menu profile keys |
+|---|---|---|---|---|
+| `build/c64ssh40.prg` | 40×25 **full colour** (16 fg × 16 bg per cell) | 8×8 | 1000 cells × (chars, attr, colour) | `1` (and `5` settings) |
+| `build/c64ssh80.prg` | 80×25 **monochrome** green / amber CRT / white | 4×8 | 2000 cells × (chars, attr) | `2` green, `3` amber, `4` white (and `5` settings) |
+
+Both builds share the protocol code and features: `curve25519-sha256` key
+exchange, `ecdsa-sha2-nistp256` host-key verification (trust-on-first-use),
+**public-key or username/password** user authentication (entered at runtime in
+the on-screen *Connection settings* form, where the server IPv4 address and
+port are also edited at runtime), `chacha20-poly1305@openssh.com` session
+records, and an interactive pty shell over the UCI Network target. The
+80-column build additionally has the amber CRT palette override through the
+C64 Ultimate's UCI Control target (`src/amber.s` is linked into `c64ssh80`
+only).
+
+Each PRG loads at `$0801` (BASIC `SYS 2061`), banks out the KERNAL/BASIC (but
 not I/O), switches to a VIC-II hires bitmap display and runs entirely in
-assembly. `make client` builds it (51,201 bytes).
+assembly. `make client` builds both (51,201 bytes each), from the same sources
+with `-D BUILD40` / `-D BUILD80` (`src/render.s`, `src/c64ssh.s`,
+`src/client_buffers.s`, `src/hwcheck.s` use the defines; `BUILD40` excludes
+`amber.s`).
 
 ## 1. Source map
 
@@ -29,12 +43,12 @@ assembly. `make client` builds it (51,201 bytes).
 | `src/ssh_net.s` | UCI Network target driver: IDENTIFY, OPEN_TCP, READ_SOCKET, WRITE_SOCKET, CLOSE_SOCKET, GET_RANDOM, timeouts |
 | `src/hwcheck.s` | C64U prerequisites: `$D031` turbo-register readback (boot-menu hint) and REU bank-2 STASH/FETCH probe (`check_prereqs`, result code 12) |
 | `src/reu_cache.s` | Versioned P-256 comb-table cache in REU bank 2; full-table SHA-256 validation and header store (`comb_cache_valid`, `comb_cache_store`) |
-| `src/amber.s` | UCI Control target palette: `GET_PALETTE`, `SET_PALETTE_COLOR` (colour 7 → `FF B0 00`), restore / `RESET_PALETTE` |
+| `src/amber.s` | UCI Control target palette: `GET_PALETTE`, `SET_PALETTE_COLOR` (colour 7 → `FF B0 00`), restore / `RESET_PALETTE` (80-column build only) |
 | `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes, scrolling, DEC graphics, UTF-8 → Latin-1 |
-| `src/render.s` | VIC-II hires bitmap renderer: 8×8 glyphs with per-cell fg/bg (40 col) or 4×8 glyphs with one theme (80 col), dirty-row incremental redraw; writes the bitmap character-major as the VIC fetches it (8 contiguous bytes per cell, `bitmap + row*320 + col*8 + py`; `r_cell_ptr`/`r_blit8`) |
+| `src/render.s` | VIC-II hires bitmap renderer, conditional per build: `-D BUILD40` keeps only the 8×8 glyph path with per-cell fg/bg (`r_expand40`/`r_draw40`, `font8`); `-D BUILD80` keeps only the 4×8 glyph path with one theme (`r_expand4`/`r_draw80`/`r_xtab`, `font4`). Dirty-row incremental redraw; writes the bitmap character-major as the VIC fetches it (8 contiguous bytes per cell, `bitmap + row*320 + col*8 + py`; `r_cell_ptr`/`r_blit8`) |
 | `src/keyboard.s` | CIA1 matrix scanner, edge detection, 10 Hz auto-repeat, key map to ANSI/VT byte sequences, C= + RUN/STOP disconnect |
 | `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`, incl. `auth_user`, `auth_priv`) |
-| `src/client_data.s` | KEX/auth buffers (union at `$F7E8`), compact transport `keys[128]` (KDF C/D), session ID, tx buffer |
+| `src/client_data.s` | KEX/auth buffers (`BSS_UNION`, at `$F500` in the 40-col build and `$F8E8` in the 80-col build), compact transport `keys[128]` (KDF C/D), session ID, tx buffer |
 | `src/client_zp.s`, `src/chacha_zp.s`, `src/ssh_zp.s` | Zero-page allocations (`$84`–`$BA`) |
 | `src/c64ssh.cfg` | ld65 memory map |
 | `src/ssh_config.inc` | **Generated** boot-default Host/Port/User + user private key (`tools/sshconfig.py`); everything but the key is editable at runtime in menu `5` |
@@ -53,8 +67,9 @@ RAM at `$A000-$BFFF` and `$E000-$FFFF`, I/O still at `$D000-$DFFF`; never
 `$D031 = $8F` (64 MHz turbo, badline/sprite CPU stalls off — only effective
 when Turbo Control is a registers mode), points the IRQ/NMI vectors at an
 `RTI`, and zeroes BSS2 (`$0200`–`$03FF`) and BSS (`$E000`–`$FFF9`).
-`hw_init` (in `hwcheck.s`) then runs `pal_init` and checks the hardware:
-`$D031` is read back (bit 0 of `hw_flags` in BSS2) and `check_prereqs`
+`hw_init` (in `hwcheck.s`) then checks the hardware: in the 80-col build it
+first runs `pal_init` (save colour 7), then `$D031` is read back (bit 0 of
+`hw_flags` in BSS2) and `check_prereqs`
 probes REU bank 2 on every connection attempt. `reu_probe` (4 bytes) is also
 in BSS2 (`hw_flags`/`reu_probe` live at the end of the BSS2 area).
 
@@ -71,18 +86,36 @@ in BSS2 (`hw_flags`/`reu_probe` live at the end of the BSS2 area).
 | BSS | `$E000`–`$FFF9` | Terminal grid, packet buffers, crypto union |
 | Vectors | `$FFFA`–`$FFFF` | IRQ/NMI/RESET re-pointed at `isr_rti` |
 
+Both builds use the same linker config; only the conditional buffers differ.
+End of each area and bytes left free (from `build/c64ssh40.map` /
+`build/c64ssh80.map`):
+
+| Area | Range | 40-col build ends / free | 80-col build ends / free |
+|---|---|---|---|
+| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FEB` / 19 B | `$1FFE` / 1 B |
+| HIGH (`CLIENT_HIGH`) | `$4000`–`$9BFF` | `$99FF` / 512 B (`font8` 1 KB linked; `font4` absent) | `$97FF` / 1024 B (`font4` 512 B linked; `font8` absent) |
+| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CC3D` / 962 B | `$CE8B` / 372 B |
+| BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / ~1207 B | `$FF29` / 208 B |
+
 BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
 
-- `term_chars` 2000 B (glyph index per cell), `term_attr` 2000 B (bit 0 reverse,
-  bit 1 bold, bit 2 underline), `term_color = term_attr + 1000` — 1000 B of
-  `(fg<<4)|bg` for the 40-column profile, aliased over the second half of
-  `term_attr` because the 80-column profile has no per-cell colour.
-- `rx_pkt` 1216 B, `tx_pkt` 384 B, `resp_buf` 520 B. Before networking,
-  cache validation reuses 256 B of `rx_pkt` as a REU FETCH staging page and
-  48 B of `resp_buf` for the cache header; no additional BSS is required.
-- `BSS_UNION` (`$F7E8`): KEX/auth scratch — `is_buf` 1024, `ic_buf` 384,
-  `vs_buf` 128, `ks_buf` 128, `sig_buf` 128, `qc_buf`/`qs_buf` 32,
-  `k_secret` 32, `k_mpint` 40, `h_buf` 32, lengths.
+- Terminal grid, conditional per build: the **40-col build** has `term_chars`
+  1000 B (glyph index per cell), `term_attr` 1000 B (bit 0 reverse, bit 1
+  bold, bit 2 underline) and a separate `term_color` 1000 B of `(fg<<4)|bg`.
+  The **80-col build** has `term_chars` 2000 B and `term_attr` 2000 B (no
+  per-cell colour: the whole matrix is one theme byte; `term_color` is an
+  unused alias at `term_attr + 1000`).
+- `rx_pkt` 1472 B (`RX_MAX_PLEN` 1452 payload bytes — enough for a stock
+  OpenSSH 10.x KEXINIT, measured 1035 payload bytes), `tx_pkt` 384 B,
+  `resp_buf` 520 B. Before networking, cache validation reuses 256 B of
+  `rx_pkt` as a REU FETCH staging page and 48 B of `resp_buf` for the cache
+  header; no additional BSS is required.
+- `BSS_UNION` (starts at `$F500` in the 40 build, `$F8E8` in the 80 build):
+  KEX/auth scratch — `ic_buf` 384, `vs_buf` 128, `ks_buf` 128, `sig_buf` 128,
+  `qc_buf`/`qs_buf` 32, `k_secret` 32, `k_mpint` 40, `h_buf` 32, lengths,
+  padded to 1602 B so the fixed-offset auth-phase aliases (`req_len` at
+  1600–1601) do not move. There is no server-KEXINIT copy buffer: the
+  exchange hash is streamed into SHA-256 straight from `rx_pkt` (see below).
 - Persistent KEX/auth data (`APP`): `session_id` 32, `keys` 128 (KDF C/D,
   64 B each), `pubkey_blob` 128, `tx_buf` 320.
 - Authentication identity and server address edited in `login.s`:
@@ -117,19 +150,36 @@ derives only those two required keys; the standalone crypto harness retains
 the full 384-byte A–F array and verifies every byte against the Python oracle.
 This compaction reclaims 256 B of the tightly packed `BANK` area.
 
+### Exchange hash streaming (no KEXINIT size cap)
+
+The first single-binary client copied the server KEXINIT into a 1024-byte
+`is_buf` (`SSH_KEXINIT_MAX`). A stock OpenSSH 10.x server (ed25519 + ecdsa +
+rsa host keys, no algorithm pinning) sends a KEXINIT payload of ~1035 bytes,
+which the cap rejected before parsing — `KEX/host key failed.` with
+`kex_err = KEX_ERR_WIRE` on real hardware. `ssh_kex_parse_kexinit` now calls
+`sha256_init` and absorbs `V_C ‖ V_S ‖ I_C ‖ I_S` directly (I_S is read in
+place from `rx_pkt`, which is sized for it), and `ssh_kex_ecdh_reply`
+continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
+`sha256_final`. The only limit left is the transport packet size
+(`RX_MAX_PLEN` 1452).
+
 ## 3. Connection flow
 
-1. **Boot**: `render_init` (VIC hires bitmap, display off), `pal_init` (probe
-   UCI Control palette support and save colour 7), `kbd_init`, `login_init`
+1. **Boot**: `render_init` (VIC hires bitmap, display off), `pal_init` —
+   80-col build only: probe UCI Control palette support and save colour 7 —
+   `kbd_init`, `login_init`
    (copy `SSH_USER` to the editable `auth_user`, parse the default
    `SSH_PORT_STR` into `srv_port_num`, default method public key), menu.
-2. **Menu** (`Select display profile`): `1` = 40×25 full colour, `2` = 80×25
-   green, `3` = 80×25 amber, `4` = 80×25 white, `5` = **Connection settings**
+2. **Menu** (`Select display profile`): the 40-col build offers `1` = 40×25
+   colour only; the 80-col build offers `2` = 80×25 green, `3` = 80×25 amber,
+   `4` = 80×25 white. Both offer `5` = **Connection settings**
    (the block under the profiles shows the current `Host:`, `Port:`, `User:`,
    `Auth:` and `Password:`), plus the turbo hint when applicable. Selecting a
-   profile applies / releases the amber palette, sets the renderer profile
-   and starts the connection immediately to the current `srv_host` /
-   `srv_port_num` (the `Server: host:port` header is printed first).
+   profile sets the renderer profile (in the 80-col build: applies / releases
+   the amber palette; the 40-col build never touches the palette) and starts
+   the connection immediately to the current `srv_host` /
+   `srv_port_num` (the `Server: host:port` header is printed first). Keys
+   that belong to the other build are ignored.
 
    **Connection settings screen (`5`)**: a five-field form — `Host:` (server
    IPv4 address, up to 15 chars, digits and `.`), `Port:` (digits only, up
@@ -171,7 +221,9 @@ This compaction reclaims 256 B of the tightly packed `BANK` area.
    MAC `hmac-sha2-256`; compression `none`), receive server KEXINIT, send
    `SSH_MSG_KEX_ECDH_INIT` (X25519 public key), receive
    `KEX_ECDH_REPLY` (host key blob, server public value, signature), build
-   `H = SHA256(V_C ‖ V_S ‖ I_C ‖ I_S ‖ K_S ‖ Q_C ‖ Q_S ‖ mpint(K))`, verify the
+   `H = SHA256(V_C ‖ V_S ‖ I_C ‖ I_S ‖ K_S ‖ Q_C ‖ Q_S ‖ mpint(K))` (streamed:
+   see "Exchange hash streaming" in §2; a server KEXINIT is bounded only by
+   `RX_MAX_PLEN`), verify the
    P-256 host signature over `SHA256(H)`, **TOFU prompt** showing
    `SHA256:` fingerprint (base64 of `SHA256(K_S)`), send NEWKEYS, derive the
    production transport KDF C/D (strict KEX resets sequence numbers at NEWKEYS).
@@ -229,19 +281,22 @@ This compaction reclaims 256 B of the tightly packed `BANK` area.
 
 ## 4. Display profiles and the amber CRT option
 
-| Key | Profile | Grid | Glyph | Colour |
-|---|---|---|---|---|
-| `1` | Full colour | 40×25 | 8×8 | 16 foreground × 16 background per cell |
-| `2` | Monochrome green | 80×25 | 4×8 | one screen-wide theme |
-| `3` | Monochrome amber | 80×25 | 4×8 | theme `$70` + UCI palette colour 7 → `FF B0 00` |
-| `4` | Monochrome white | 80×25 | 4×8 | one screen-wide theme |
+Each build carries only its own profile(s):
 
-Amber (`src/amber.s`): at boot `pal_init` sends UCI Control `GET_PALETTE`
-(`$04 $51`) and saves colour 7's RGB. Selecting profile 3 sends
+| Build | Key | Profile | Grid | Glyph | Colour |
+|---|---|---|---|---|---|
+| `c64ssh40` | `1` | Full colour | 40×25 | 8×8 | 16 foreground × 16 background per cell |
+| `c64ssh80` | `2` | Monochrome green | 80×25 | 4×8 | one screen-wide theme `$D0` |
+| `c64ssh80` | `3` | Monochrome amber | 80×25 | 4×8 | theme `$70` + UCI palette colour 7 → `FF B0 00` |
+| `c64ssh80` | `4` | Monochrome white | 80×25 | 4×8 | one screen-wide theme `$F0` |
+
+Amber (`src/amber.s`, 80-col build only): at boot `pal_init` sends UCI Control
+`GET_PALETTE` (`$04 $51`) and saves colour 7's RGB. Selecting profile 3 sends
 `SET_PALETTE_COLOR` (`$04 $53 07 FF B0 00`); leaving profile 3 restores the
 saved RGB (or `RESET_PALETTE` `$04 $54` if the restore fails). When the
 firmware has no palette commands `amber_apply` is a no-op and profile 3 falls
-back to the stock yellow `$70`.
+back to the stock yellow `$70`. The 40-col build has no amber option and
+never reprograms the palette.
 
 Rendering (`src/render.s`) is incremental: the terminal marks dirty rows
 (`t_dirty`) and `render_dirty` repaints only those rows. Each rendered row
@@ -286,7 +341,8 @@ python3 tools/sshconfig.py --host my.server --port 22 --user alice --new-key
   (`ecdsa-sha2-nistp256 AAAA... c64ssh@host`); `--show` prints the line;
   `--if-missing` leaves an existing file alone.
 - The include contains the private key: treat it (and the built PRG) as a
-  secret; do not commit or publish it. `build/c64ssh.prg` embeds it.
+  secret; do not commit or publish it. Both `build/c64ssh40.prg` and
+  `build/c64ssh80.prg` embed it.
 
 Add the generated `authorized_keys` line to `~/.ssh/authorized_keys` on the
 server. A different server, port, user or auth method needs no
@@ -318,16 +374,19 @@ default** on the C64U:
    Manual), the boot menu shows a hint; Manual mode with CPU Speed 64 still
    works, the client just cannot switch off badline stalls.
 4. Configure the server with `tools/sshconfig.py` and rebuild (`make client`).
-5. Copy `build/c64ssh.prg` to USB/SD, run it from the Ultimate file browser
+5. Copy `build/c64ssh40.prg` (40-column colour) and/or `build/c64ssh80.prg`
+   (80-column monochrome) to USB/SD, run one from the Ultimate file browser
    (BASIC `SYS 2061`). Press `5` (Connection settings) to set the server
    Host and Port (defaults come from `ssh_config.inc`), the user name, and
    for password login `SPACE` toggles Auth to `password` then type the
    password; `RETURN` validates and saves.
-   Then choose a display profile, accept the host-key fingerprint at the TOFU
+   Then choose a display profile (`1` in `c64ssh40`; `2` green, `3` amber or
+   `4` white in `c64ssh80`), accept the host-key fingerprint at the TOFU
    prompt (`Y`), and type commands. C= + RUN/STOP disconnects; any key returns
    to the menu.
-6. Amber (`3`) requires firmware with the UCI Control palette commands
-   (`GET_PALETTE`/`SET_PALETTE_COLOR`); otherwise it uses stock yellow.
+6. Amber (`3`, `c64ssh80` only) requires firmware with the UCI Control palette
+   commands (`GET_PALETTE`/`SET_PALETTE_COLOR`); otherwise it uses stock
+   yellow.
 
 If the REU is enabled while the client is at the menu (the C64U menu can be
 opened at any time and pauses the program), simply pick a profile again: the
@@ -365,15 +424,18 @@ be compared out of band (e.g. `ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub`)
 make            # builds the client, M0 PRGs, crypto/cipher harnesses, emu6502
 make test       # runs every harness (needs cc65 + python3; py65 for M0 tests,
                 # sshd/ssh-keygen for the end-to-end part)
-make client     # just build/c64ssh.prg
+make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
 ```
 
-- `tests/test_client.py` — **VIC display layer** (no server): the emulator's
+- `tests/test_client.py` — every layer builds whichever variant it needs
+  (`build_client(..., "40"|"80")`, temporary `ssh_config.inc`). **VIC display
+  layer** (no server): the emulator's
   picture-level VIC-II model (`$D011`/`$D016`/`$D018`/`$DD00`; `frame FILE`
   renders the 320×200 hires bitmap a real chip would fetch) must produce the
-  terminal screen pixel for pixel for the 40-column colour menu and the 80-col
-  green/amber/white profiles, and the picture must decode back to the readable
-  text (catches bitmap layout / VIC mode errors).
+  terminal screen pixel for pixel for the 40-column colour build's menu and
+  result screen and the 80-col build's green/amber/white profiles, and the
+  picture must decode back to the readable text (catches bitmap layout / VIC
+  mode errors).
   **Hardware checks layer** (no server): boots the
   client with `--no-turbo --no-reu` (a default C64U: `$D031` reads `$FF`,
   `$DF00`–`$DF0A` read `$FF` and ignore writes), checks the turbo hint on the
@@ -403,20 +465,27 @@ make client     # just build/c64ssh.prg
   `password`, user `alice`, boolean FALSE and password `s3cret!`, that typed
   channel data is echoed back, and that a rejected password ends on the
   `Authentication failed.` result screen.
-  **Profiles layer** (no server): boots the client
-  with the mock UCI device, taps `3`, `1`, `2`, `4` and checks `t_cols` and the
-  mock Control-target palette (colour 7 → `FF B0 00` on amber, restored on
-  leaving amber), and that a failed connection shows the result screen.
+  **Profiles layer** (no server): boots each build with the mock UCI device.
+  `c64ssh40`: boots in 40 columns, menu offers only `1=40x25 colour`, key `2`
+  is ignored, key `1` connects in 40 columns and the palette is never touched.
+  `c64ssh80`: boots in 80 columns green, menu offers `2`/`3`/`4`, key `1` is
+  ignored, key `3` sets colour 7 to `FF B0 00` via `SET_PALETTE_COLOR` and
+  leaving amber restores the stock RGB. A failed connection shows the result
+  screen.
   **REU cache layer** (no server): `--reu-load` / `--reu-save` preserve the
   real bank-2 bytes between client runs. Cold zeroed REU, a valid warm cache,
   stale library metadata, deterministic garbage, and table corruption with a
   valid header are exercised. Every run derives the configured public key;
   Python independently checks the saved SHA-256 header, and the warm run must
   skip precompute without changing any bank-2 byte.
-  **End-to-end layer** (real `sshd` on 127.0.0.1): boot menu, 80-column amber
-  profile, TOFU fingerprint prompt, public-key auth, shell prompt,
-  `echo C64SSH_OK` echoed back, C= + RUN/STOP → `Disconnected.` result screen
-  → menu, and `Accepted publickey` in the sshd log.
+  **End-to-end layer** (real `sshd` on 127.0.0.1, pinned algorithms): the
+  40-col build — boot menu, profile `1`, TOFU fingerprint prompt, public-key
+  auth, shell prompt, `echo C64SSH_OK` echoed back, C= + RUN/STOP →
+  `Disconnected.` result screen → menu, and `Accepted publickey` in the sshd
+  log. **Stock-server end-to-end layer**: the same sshd configured like a
+  stock OpenSSH install (ed25519 + ecdsa + rsa host keys, no algorithm
+  pinning, so its KEXINIT payload is >1024 bytes — the test probes and
+  asserts that), the 80-col build, profile `3` (amber), same flow.
 - `tests/test_crypto.py` — SHA-256, X25519, ECDSA verification, full KEX
   transcript/H/KDF, RFC 6979 signing and `USERAUTH_REQUEST` against a
   pure-Python oracle.

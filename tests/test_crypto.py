@@ -395,8 +395,6 @@ def build_vectors() -> tuple[dict[str, bytes], dict[str, bytes]]:
     exp["ic_len"] = len(i_c).to_bytes(2, "little")
     exp["vs_buf"] = V_S
     exp["vs_len"] = len(V_S).to_bytes(2, "little")
-    exp["is_buf"] = i_s
-    exp["is_len"] = len(i_s).to_bytes(2, "little")
     exp["ks_buf"] = k_s
     exp["ks_len"] = len(k_s).to_bytes(2, "little")
     exp["tout_qc_init"] = bytes([30]) + ssh_str(q_c) + b"\x00" * 3
@@ -541,8 +539,6 @@ def build_vectors() -> tuple[dict[str, bytes], dict[str, bytes]]:
         "ic_len": 2,
         "vs_buf": 64,
         "vs_len": 2,
-        "is_buf": 512,
-        "is_len": 2,
         "ks_buf": 160,
         "ks_len": 2,
         "tout_auth_prep": 1,

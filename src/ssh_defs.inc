@@ -28,7 +28,6 @@ SSH_SHA256_LEN      = 32
 SSH_COOKIE_LEN      = 16
 SSH_HOSTKEY_MAX     = 128
 SSH_SIG_MAX         = 128
-SSH_KEXINIT_MAX     = 1024
 SSH_USER_MAX        = 64
 
 ; --- kex status codes (ssh_status) -------------------------------------------

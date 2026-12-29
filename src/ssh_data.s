@@ -10,7 +10,7 @@
 
 .export mp_be
 .export tx_buf
-.export ic_buf, ic_len, is_buf, is_len
+.export ic_buf, ic_len
 .export vs_buf, vs_len, ks_buf, ks_len, sig_buf, sig_len
 .export qc_buf, qs_buf, k_secret, h_buf, session_id, kex_cookie
 .export keys
@@ -41,8 +41,6 @@ tx_buf:       .res 512         ; current outgoing payload (KEX / auth)
 kex_cookie:   .res 16          ; client KEXINIT cookie (from DRBG)
 ic_buf:       .res 320         ; I_C: client KEXINIT payload
 ic_len:       .res 2
-is_buf:       .res 1024        ; I_S: server KEXINIT payload
-is_len:       .res 2
 vs_buf:       .res 256         ; V_S: server identification string (no CRLF)
 vs_len:       .res 2
 ks_buf:       .res 256         ; K_S: server host key blob

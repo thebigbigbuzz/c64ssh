@@ -5,6 +5,10 @@
 ;   kex          : curve25519-sha256 / curve25519-sha256@libssh.org
 ;   host key     : ecdsa-sha2-nistp256 (verified with c64-nist-curves)
 ;   exchange hash: SHA-256 over V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K
+;                  streamed: ssh_kex_parse_kexinit absorbs V_C, V_S, I_C and
+;                  the server KEXINIT (I_S) straight from the received packet
+;                  (no copy, no size cap), and ssh_kex_ecdh_reply continues
+;                  the same SHA-256 stream with K_S, Q_C, Q_S and K.
 ;   KDF          : RFC 4253 §7.2 expansion (letters A..F, 64 bytes each)
 ;   strict KEX   : recognized from the server name-list (kex-strict-s-v00)
 ;
@@ -42,7 +46,7 @@
 .import x25_scalar, x25_u, x25_result
 .import ecdsa_verify_256
 
-.import tx_buf, ic_buf, ic_len, is_buf, is_len, vs_buf, vs_len
+.import tx_buf, ic_buf, ic_len, vs_buf, vs_len
 .import ks_buf, ks_len, sig_buf, sig_len, qc_buf, qs_buf
 .import k_secret, h_buf, session_id, kex_cookie, keys
 .import verify_struct, kex_flags, kex_err, x25_priv_copy
@@ -161,8 +165,6 @@ ssh_kex_reset:
     sta kex_err
     sta ic_len
     sta ic_len+1
-    sta is_len
-    sta is_len+1
     ; NOTE: vs_buf/vs_len (V_S) are set by ssh_kex_set_server_version before
     ; kex_phase and are still needed for the exchange hash H, so they are
     ; deliberately not cleared here.
@@ -325,34 +327,45 @@ ssh_kex_build_kexinit:
 ssh_kex_parse_kexinit:
     lda #0
     sta kex_flags
-    ; copy payload to is_buf (limit SSH_KEXINIT_MAX)
-    lda inlen+1
-    cmp #>(SSH_KEXINIT_MAX)
-    bcc @len_ok
-    bne @len_bad
-    lda inlen
-    cmp #<SSH_KEXINIT_MAX
-    bcc @len_ok
-@len_bad:
-    jmp @bad
-@len_ok:
-    lda inlen
-    sta is_len
-    lda inlen+1
-    sta is_len+1
-    lda inptr
+    ; --- begin the exchange hash stream: V_C || V_S || I_C || I_S ---------
+    ; I_S is absorbed straight from the received packet: there is no copy
+    ; buffer and therefore no KEXINIT size cap beyond the transport's
+    ; RX_MAX_PLEN (a stock OpenSSH 10.x KEXINIT is > 1024 bytes).
+    ; ssh_kex_ecdh_reply continues this same SHA-256 stream.
+    jsr sha256_init
+    lda #<str_ver_client     ; V_C
+    sta srcp
+    lda #>str_ver_client
+    sta srcp+1
+    jsr cstr_len
+    jsr kex_hash_str
+    lda #<vs_buf             ; V_S
+    sta srcp
+    lda #>vs_buf
+    sta srcp+1
+    lda vs_len
+    sta len16
+    lda vs_len+1
+    sta len16+1
+    jsr kex_hash_str
+    lda #<ic_buf             ; I_C
+    sta srcp
+    lda #>ic_buf
+    sta srcp+1
+    lda ic_len
+    sta len16
+    lda ic_len+1
+    sta len16+1
+    jsr kex_hash_str
+    lda inptr                ; I_S (the packet payload, in place)
     sta srcp
     lda inptr+1
     sta srcp+1
-    lda #<is_buf
-    sta dstp
-    lda #>is_buf
-    sta dstp+1
     lda inlen
     sta len16
     lda inlen+1
     sta len16+1
-    jsr mem_copy
+    jsr kex_hash_str
 
     ; reader bounds
     lda inptr
@@ -636,8 +649,8 @@ ssh_kex_ecdh_init:
 ; ---------------------------------------------------------------------------
 ; ssh_kex_ecdh_reply
 ; in: inptr/inlen = SSH_MSG_KEX_ECDH_REPLY payload
-;     x25_scalar (clamped), x25_priv_copy, vs_buf/vs_len, ic_buf/ic_len,
-;     is_buf/is_len, qc_buf
+;     x25_scalar (clamped), x25_priv_copy, qc_buf, and the SHA-256 stream
+;     started by ssh_kex_parse_kexinit (V_C || V_S || I_C || I_S)
 ; out: qs_buf, k_secret, k_mpint, h_buf, session_id (first KEX only),
 ;      kex_err = KEX_OK on success (host signature verified).
 ; ---------------------------------------------------------------------------
@@ -833,50 +846,9 @@ ssh_kex_ecdh_reply:
     sbc #>k_mpint
     sta k_mpint_len+1
 
-    ; --- exchange hash H = SHA256(V_C || V_S || I_C || I_S || K_S || Q_C || Q_S || K)
-    jsr sha256_init
-
-    ; V_C (client identification string, no CRLF)
-    lda #<str_ver_client
-    sta srcp
-    lda #>str_ver_client
-    sta srcp+1
-    jsr cstr_len
-    jsr kex_hash_str
-
-    ; V_S
-    lda #<vs_buf
-    sta srcp
-    lda #>vs_buf
-    sta srcp+1
-    lda vs_len
-    sta len16
-    lda vs_len+1
-    sta len16+1
-    jsr kex_hash_str
-
-    ; I_C
-    lda #<ic_buf
-    sta srcp
-    lda #>ic_buf
-    sta srcp+1
-    lda ic_len
-    sta len16
-    lda ic_len+1
-    sta len16+1
-    jsr kex_hash_str
-
-    ; I_S
-    lda #<is_buf
-    sta srcp
-    lda #>is_buf
-    sta srcp+1
-    lda is_len
-    sta len16
-    lda is_len+1
-    sta len16+1
-    jsr kex_hash_str
-
+    ; --- finish the exchange hash H = SHA256(V_C || V_S || I_C || I_S ||
+    ;     K_S || Q_C || Q_S || K).  V_C, V_S, I_C and I_S were absorbed by
+    ;     ssh_kex_parse_kexinit; continue that stream with K_S onwards.
     ; K_S
     lda #<ks_buf
     sta srcp
