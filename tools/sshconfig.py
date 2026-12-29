@@ -6,14 +6,17 @@ key in one compile-time include, so the whole client is a single 6502 PRG:
 
     .define SSH_HOST "..."
     .define SSH_PORT 22
-    .define SSH_PORT_STR "22"     ; the port as text for the settings screen
+    .define SSH_PORT_STR "22"     ; the port as text for the login form
     .define SSH_USER "..."
     .macro  SSH_EMIT_KEY_D        ; 32 raw key bytes (big-endian)
 
-The settings are only boot defaults: host, port, user, auth method and
-password are all editable on the C64 in the Connection settings screen
-(menu 5).  SSH_HOST must be an IPv4 dotted quad of at most 15 characters
-and SSH_PORT 1..65535, because both fields are edited as text on screen.
+The settings are only boot defaults: host, port and user are editable on
+the C64 in the login form (the 40-col build's boot screen, shown after the
+profile choice in the 80-col build); the password is typed there at
+runtime (RAM only, never stored in this include) and authentication is
+password-only for now.  SSH_HOST must be an IPv4 dotted quad of at most 15
+characters and SSH_PORT 1..65535, because both fields are edited as text
+on screen.
 
 The tool also derives the matching public key Q = d*G (pure-Python P-256,
 standard library only) and prints the OpenSSH authorized_keys line to paste

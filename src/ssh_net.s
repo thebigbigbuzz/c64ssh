@@ -19,7 +19,7 @@
 .include "ssh_config.inc"
 
 ; the runtime server address: srv_host (IPv4 text) and srv_port_num (binary),
-; both edited in the Connection settings screen (login.s)
+; both edited in the login form (login.s)
 .import srv_host, srv_port_num
 .import sha256_init, sha256_update, sha256_final, sha256_digest
 .importzp sha2_src, sha2_len

@@ -235,7 +235,7 @@ core 1.50** (`/v1/info`: `git_commit_hash 800f9579`, hostname
 | Write the C64 | `PUT /v1/machine:writemem?address=XXXX&data=HHHH…` (decoded through the bank configuration in force; works for `$DF00-$DF0A` REU registers) |
 | Run a PRG | `POST /v1/runners:run_prg` with the PRG as the request body: resets the machine, DMA-loads and runs it |
 | Keystrokes | `POST /v1/machine:input` with `{"events":[{"kind":"keyboard","inputs":["3"],"transition":"tap"}]}`. Verified key names on firmware 1.2.1: single chars (`0`–`9`, `a`–`z`), `space`, `return`, `period`, `inst_del` (DEL), `cursor_up_down` (cursor down; hold `left_shift` for cursor up), `run_stop`, `left_shift`, `commodore`, …; `down`/`del` are rejected. A batched burst can drop characters against a client that also services the network between matrix scans - space taps ~0.35 s apart |
-| Settings screen | Verified on the device: tap `5`, `cursor_up_down` to Port, `inst_del` to erase, digits + `return` save; `99999` shows `! Port 1-65535`, `10.0.0.` shows `! Bad IP`, `srv_port_num` and the menu update on a valid save |
+| Login form | Verified on the device (40-col build boots into it; 80-col build after profile key `3`): `cursor_up_down` to Port, `inst_del` to erase, digits + `return` validates and connects; `99999` shows `! Port 1-65535`, `10.0.0.` shows `! Bad IP` (form stays open, `srv_port_num` kept); `PUT /v1/machine:writemem` can flip `lg_method` in RAM for test use |
 | Menu screen | `GET /v1/machine:menu_screen` (1000 char + 1000 colour bytes) - answers `404 {"errors":["Menu screen unavailable."]}` while the Ultimate menu is closed |
 | Other probes | `GET /v1/machine:debugreg` → `{"value":"00"}`; `/v1/configs` lists categories and items (`C64 and Cartridge Settings` → `RAM Expansion Unit`, `REU Size`, `Command Interface`, `Map Ultimate Audio $DF20-DFFF`). `machine:info`, `machine:screenshot` and `GET runners:run_prg` answered 404 on 1.2.1s2p24; `/openapi.yaml` on the device lists only configs/drives/help/info/version |
 
@@ -243,18 +243,22 @@ Real-hardware verification done this way (`make test-hw`, both client builds,
 against a **stock-config** OpenSSH 10.5 sshd on the LAN — ed25519 + ecdsa +
 rsa host keys, no algorithm pinning):
 
-- **c64ssh40.prg** (40×25 colour): landing screen at 40 columns with **no
-  profile chooser** — title, `5 = Connection settings` with the compiled
-  Host/Port, `Press any key to connect.`
+- **c64ssh40.prg** (40×25 colour): boots straight into the **login form** at
+  40 columns with **no profile chooser** and no settings menu — title, `Host:` /
+  `Port:` / `User:` / `Password:` (no `Auth:` row, Host active, `lg_method =
+  1` password-only), `RETURN connect`
   (VIC `D011=$3B`, `D018=$19` read back = `$18 | 1`, `DD00=$97` → bank 0,
-  `D031=$8F` turbo accepted, matrix `$F0` + `0x0F` cursor, all 1000 bitmap
-  cells == `font8` character-major); any key (space) → KEX + TOFU prompt
-  ≈ 30 s after boot; `y` → public-key auth → interactive shell at ≈ 32 s;
-  `echo hello123` output at ≈ 38 s; sshd log `Accepted publickey`.
-- **c64ssh80.prg** (80×25 monochrome): boot menu at 80 columns (matrix `$D0`
-  green, keys `2=80x25 green / 3=80x25 amber / 4=80x25 white`); `3` → matrix
-  `$70` amber, KEX + TOFU prompt ≈ 30 s; public-key auth + shell ≈ 33 s;
-  `echo hello123` at ≈ 38 s; sshd log `Accepted publickey`.
+  `D031=$8F` turbo accepted, matrix `$F0` with `0x0F` for the reverse-video
+  Host field and the cursor cell, all 1000 bitmap cells == `font8`
+  character-major); `RETURN` → KEX + TOFU prompt
+  ≈ 30 s after boot; `y` → public-key auth (enabled for the test by writing
+  `lg_method = 0` in RAM; the UI is password-only) → interactive shell at
+  ≈ 32 s; `echo hello123` output at ≈ 38 s; sshd log `Accepted publickey`.
+- **c64ssh80.prg** (80×25 monochrome): profile chooser at 80 columns (matrix
+  `$D0` green, keys `2=80x25 green / 3=80x25 amber / 4=80x25 white`, no
+  settings block); `3` → matrix `$70` amber **login form** (Host active,
+  no Auth row), `RETURN` → KEX + TOFU prompt ≈ 30 s; public-key auth + shell
+  ≈ 33 s; `echo hello123` at ≈ 38 s; sshd log `Accepted publickey`.
 
 **KEXINIT size finding (fixed):** the first single-binary client capped the
 server KEXINIT at 1024 payload bytes (`SSH_KEXINIT_MAX` / `is_buf`). A stock
@@ -271,10 +275,10 @@ with `K_S‖Q_C‖Q_S‖K`) and bounds a server KEXINIT only by `RX_MAX_PLEN`
 
 **Two-build split:** to recover memory the client is built as
 `build/c64ssh40.prg` (40×25 colour: `font8` 1 KB, 3 × 1000-byte grids,
-no amber module, no display-profile chooser — any key connects) and
+no amber module, no display-profile chooser — boots into the login form) and
 `build/c64ssh80.prg` (80×25 monochrome: `font4` 512 B, 2 × 2000-byte grids,
-amber CRT, menu keys `2/3/4`), from the same sources with `-D BUILD40` /
-`-D BUILD80`. See the memory table in
+amber CRT, profile chooser keys `2/3/4` → login form), from the same sources
+with `-D BUILD40` / `-D BUILD80`. See the memory table in
 [CLIENT.md](CLIENT.md#2-memory-map-srcc64sshcfg).
 
 ## 9. Sources

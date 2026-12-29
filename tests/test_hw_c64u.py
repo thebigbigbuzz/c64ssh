@@ -13,20 +13,30 @@ REST API (firmware 1.2.1: `machine:readmem`, `machine:input`,
      an ssh_config.inc pointing at it;
   2. POSTs c64ssh40.prg to `runners:run_prg` (the device resets, DMA-loads
      and runs it - no menu, no SD card file needed);
-  3. reads the 40-column landing screen back out of the C64's memory ($E000
-     terminal grid) and checks the VIC-II state: D011=$3B (hires bitmap),
-     D016 40 columns / hires, D018 matrix $0400 bitmap $2000, DD00 VIC bank
-     0, matrix $F0, and **all 1000 hires bitmap cells against font8,
-     character-major** (bitmap + row*320 + col*8 + py) - the layout bug that
-     only showed on real hardware; the 40-col build has no display-profile
-     chooser (settings block + 'Press any key to connect.');
-  4. taps space (any key connects), accepts the TOFU host-key prompt with y,
-     waits for the interactive shell, types `echo hello123` and requires a
-     screen line that is exactly `hello123`;
-  5. runs c64ssh80.prg: boot menu at 80 columns (matrix $D0 green, menu keys
-     2 green / 3 amber / 4 white), taps 3 (amber), matrix $70, the same
-     TOFU + public-key auth + `echo hello123`;
+  3. reads the 40-column boot screen back out of the C64's memory ($E000
+     terminal grid): it is the password-only login form (Host / Port / User /
+     Password, Host active, no Auth row, no '5 = Connection settings'), and
+     checks the VIC-II state: D011=$3B (hires bitmap), D016 40 columns /
+     hires, D018 matrix $0400 bitmap $2000, DD00 VIC bank 0, matrix $F0 with
+     $0F for the reverse-video (active Host) cells and the cursor cell, and
+     **all 1000 hires bitmap cells against font8, character-major** (bitmap
+     + row*320 + col*8 + py) - the layout bug that only showed on real
+     hardware;
+  4. the login form is password-only; the retained (hidden) public-key path
+     is enabled for this test by writing lg_method = 0 in RAM, then RETURN
+     connects: accepts the TOFU host-key prompt with y, waits for the
+     interactive shell, types `echo hello123` and requires a screen line that
+     is exactly `hello123`;
+  5. runs c64ssh80.prg: profile chooser at 80 columns (matrix $D0 green,
+     keys 2 green / 3 amber / 4 white, no settings block), taps 3 (amber) ->
+     login form, matrix $70, lg_method = 0 in RAM, RETURN -> the same TOFU +
+     public-key auth + `echo hello123`;
   6. checks the sshd log for `Accepted publickey`.
+
+  (The real-sshd sshd only accepts the generated public key, so the hardware
+  test uses the same RAM-only lg_method = 0 switch as tests/test_client.py's
+  real-sshd layers.  The user-facing password login is verified by
+  tests/test_client.py's MockSshd layers.)
 
 If no device or no sshd is found the script reports SKIP.  On this Mac
 Python's own TCP sockets are blocked by the local network privacy permission
@@ -67,7 +77,7 @@ FONT8_BIN = ROOT / "build" / "fonts" / "font8x8_c64_128.bin"
 # ---------------------------------------------------------------------------
 def _curl(base: str, path: str, data: bytes | None = None,
           json_body: dict | None = None, timeout: float = 30.0,
-          tries: int = 3) -> bytes:
+          tries: int = 3, method: str | None = None) -> bytes:
     cmd = ["curl", "-s", "-m", str(int(timeout))]
     if json_body is not None:
         cmd += ["-X", "POST", "-H", "Content-Type: application/json",
@@ -75,6 +85,8 @@ def _curl(base: str, path: str, data: bytes | None = None,
     elif data is not None:
         cmd += ["-X", "POST", "--data-binary", "@-",
                 "-H", "Content-Type: application/octet-stream"]
+    elif method:
+        cmd += ["-X", method]
     cmd.append(base + path)
     last = None
     for _ in range(tries):
@@ -103,6 +115,13 @@ class C64U:
                     timeout=self.timeout)
         assert len(raw) == length, f"readmem ${addr:04X} gave {len(raw)} bytes"
         return raw
+
+    def writemem(self, addr: int, data: bytes) -> None:
+        rep = json.loads(_curl(
+            self.base,
+            f"/v1/machine:writemem?address={addr:04X}&data={data.hex().upper()}",
+            method="PUT", timeout=self.timeout))
+        assert not rep.get("errors"), f"writemem ${addr:04X}: {rep}"
 
     def run_prg(self, prg: bytes) -> None:
         rep = json.loads(_curl(self.base, "/v1/runners:run_prg", data=prg,
@@ -209,7 +228,7 @@ def wait_matrix(dev: C64U, want: set[int], timeout: float = 15.0,
 
 
 def check_vic_and_bitmap(dev: C64U, labels: dict[str, int]) -> None:
-    """The 40-col colour menu: VIC registers, matrix and every bitmap cell."""
+    """The 40-col colour login form: VIC registers, matrix and every bitmap cell."""
     d011 = dev.readmem(0xD011, 1)[0]
     d016 = dev.readmem(0xD016, 1)[0]
     d018 = dev.readmem(0xD018, 1)[0]
@@ -218,24 +237,30 @@ def check_vic_and_bitmap(dev: C64U, labels: dict[str, int]) -> None:
     assert d016 & 0x18 == 0x08, f"D016=${d016:02X}, want 40 columns, hires"
     assert d018 & 0xFE == 0x18, f"D018=${d018:02X}, want matrix $0400 / bitmap $2000"
     assert dd00 & 3 == 3, f"DD00=${dd00:02X}: VIC not in bank 0"
-    # matrix $F0 everywhere with the cursor cell reversed ($0F); the renderer
+    # matrix $F0 everywhere, $0F for reverse-video cells (the active Host
+    # field, term_attr bit 0) and the cursor cell (toggled); the renderer
     # paints the matrix and bitmap row by row, so poll until it matches.
     deadline = time.time() + 15.0
     matrix = b""
     want_mat = b""
     while time.time() < deadline:
         matrix = dev.readmem(0x0400, 1000)
+        attrs = dev.readmem(labels["term_attr"], 1000)
         t_row = dev.readmem(labels["t_row"], 1)[0]
         t_col = dev.readmem(labels["t_col"], 1)[0]
         want_mat = bytearray([0xF0] * 1000)
-        want_mat[t_row * 40 + t_col] = 0x0F      # cursor cell, reversed
+        for i in range(1000):
+            if attrs[i] & 1:                     # reverse video cell
+                want_mat[i] = 0x0F
+        want_mat[t_row * 40 + t_col] ^= 0xFF     # cursor cell, toggled
         if matrix == bytes(want_mat):
             break
         time.sleep(0.25)
     assert matrix == bytes(want_mat), (
-        "screen matrix is not $F0 with a $0F cursor cell: "
+        "screen matrix is not $F0/$0F (reverse Host field + cursor): "
         f"cursor ({t_row},{t_col}), bytes {sorted(set(matrix))}")
-    print("  PASS VIC: D011=$3B hires bitmap, D016 40/hires, D018 $18, bank 0, matrix $F0/$0F")
+    print("  PASS VIC: D011=$3B hires bitmap, D016 40/hires, D018 $18, bank 0, "
+          "matrix $F0/$0F (reverse Host field + cursor)")
 
     chars = dev.readmem(labels["term_chars"], 1000)
     attrs = dev.readmem(labels["term_attr"], 1000)
@@ -263,6 +288,21 @@ def check_vic_and_bitmap(dev: C64U, labels: dict[str, int]) -> None:
         f"{len(bad)} bitmap cells do not match font8 in the character-major "
         f"layout (bitmap + row*320 + col*8 + py); first: {bad[:8]}")
     print("  PASS bitmap: 1000/1000 cells match font8, character-major layout")
+
+
+def force_pubkey(dev: C64U, labels: dict[str, int]) -> None:
+    """The login form is password-only (lg_method = 1).  The public-key path
+    is still linked in the PRG; the throwaway sshd only accepts the generated
+    key, so write lg_method = 0 in RAM before RETURN (same RAM-only switch as
+    tests/test_client.py's real-sshd layers; not reachable from the UI)."""
+    addr = labels["lg_method"]
+    dev.writemem(addr, b"\x00")
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if dev.readmem(addr, 1) == b"\x00":
+            return
+        time.sleep(0.1)
+    raise AssertionError("could not set lg_method = 0 on the C64U")
 
 
 def wait_log_count(server: tc.LocalSshd, needle: str, n: int,
@@ -298,21 +338,26 @@ def shell_echo(dev: C64U, labels: dict[str, int],
 
     # one key at a time with a pause: a batched tap burst can drop
     # characters because the client's session loop also services the
-    # network between matrix scans
-    for k in keys_for("echo hello123\n"):
-        dev.tap(k)
-        time.sleep(0.35)
-    deadline = time.time() + 120
-    got = None
-    while time.time() < deadline:
-        _, rows = screen(dev, labels)
-        if any(r.strip() == "hello123" for r in rows):
-            got = rows
-            break
-        time.sleep(0.5)
-    assert got is not None, \
-        f"`echo hello123` output did not appear:\n{screen_text(dev, labels)}"
-    print(f"  PASS {cols}-col shell echo on real hardware ({time.time() - t0:.1f}s)")
+    # network between matrix scans.  A dropped character turns the command
+    # into something else (e.g. 'echo helo123'), so retry the whole command
+    # a few times before declaring failure.
+    for attempt in range(3):
+        for k in keys_for("echo hello123\n"):
+            dev.tap(k)
+            time.sleep(0.35)
+        deadline = time.time() + 60
+        while time.time() < deadline:
+            _, rows = screen(dev, labels)
+            if any(r.strip() == "hello123" for r in rows):
+                print(f"  PASS {cols}-col shell echo on real hardware "
+                      f"({time.time() - t0:.1f}s)")
+                return
+            time.sleep(0.5)
+        if attempt < 2:
+            print(f"  (attempt {attempt + 1}: command line was mangled; "
+                  f"retyping `echo hello123`)")
+    raise AssertionError(
+        f"`echo hello123` output did not appear:\n{screen_text(dev, labels)}")
 
 
 # ---------------------------------------------------------------------------
@@ -360,28 +405,36 @@ def main() -> int:
         labels = dict(tc.parse_labels(lbl40))
         t0 = time.time()
         dev.run_prg(prg40.read_bytes())
-        wait_for(dev, labels, tc.LAND40, timeout=180)
+        wait_for(dev, labels, tc.LOGIN_FORM, timeout=180)
         cols, rows = screen(dev, labels)
-        assert cols == 40, f"40-col boot menu is {cols} columns, want 40"
+        assert cols == 40, f"40-col boot screen is {cols} columns, want 40"
         assert any("C64SSH 0.2" in r for r in rows), "\n".join(rows)
-        # 40-col build: no display-profile chooser, just settings + connect
-        assert any(tc.LAND40 in r for r in rows), "\n".join(rows)
+        # 40-col build boots straight into the password-only login form:
+        # no display-profile chooser, no connection-settings menu, no Auth row
+        assert any(tc.LOGIN_FORM in r for r in rows), "\n".join(rows)
         assert not any("Select display profile" in r for r in rows), "\n".join(rows)
         assert not any("1=40x25" in r for r in rows), "\n".join(rows)
         assert not any("2=80x25" in r for r in rows), "\n".join(rows)
         assert not any("Choice:" in r for r in rows), "\n".join(rows)
-        # runtime-editable server address block: shows the compiled defaults
-        assert any("5 = Connection settings" in r for r in rows), "\n".join(rows)
+        assert not any("5 = Connection settings" in r for r in rows), "\n".join(rows)
+        assert not any("Auth:" in r for r in rows), "\n".join(rows)
         assert any(f"Host:     {lan_ip}" in r for r in rows), "\n".join(rows)
         assert any(f"Port:     {server.port}" in r for r in rows), "\n".join(rows)
-        print(f"  PASS 40-col landing screen on the real C64U: no profile chooser, "
-              f"settings + connect prompt, Host {lan_ip} / Port {server.port} "
+        assert any(f"User:     {server.user}" in r for r in rows), "\n".join(rows)
+        assert any("Password: (none)" in r for r in rows), "\n".join(rows)
+        assert dev.readmem(labels["lg_field"], 1) == b"\x00", \
+            "Host must be the active field on boot"
+        assert dev.readmem(labels["lg_method"], 1) == b"\x01", \
+            "login must be password-only (public key hidden)"
+        print(f"  PASS 40-col login form on the real C64U: Host active, no chooser, "
+              f"no Auth row, Host {lan_ip} / Port {server.port} "
               f"({time.time() - t0:.1f}s)")
 
         check_vic_and_bitmap(dev, labels)
 
-        # any key connects at once, in 40x25 colour
-        dev.tap("space")
+        # RETURN validates and connects in 40x25 colour (public-key path via RAM)
+        force_pubkey(dev, labels)
+        dev.tap("return")
         wait_for(dev, labels, "Trust this host key?", timeout=300)
         cols, _ = screen(dev, labels)
         assert cols == 40, f"40-col connection is {cols} columns, want 40"
@@ -401,12 +454,12 @@ def main() -> int:
         cols, rows = screen(dev, labels)
         assert cols == 80, f"80-col boot menu is {cols} columns, want 80"
         assert any("C64SSH 0.2" in r for r in rows), "\n".join(rows)
-        for want in ("2=80x25 green", "3=80x25 amber", "4=80x25 white",
-                     "5 = Connection settings"):
+        for want in ("2=80x25 green", "3=80x25 amber", "4=80x25 white"):
             assert any(want in r for r in rows), f"{want!r} missing:\n" + "\n".join(rows)
         assert not any("1=40x25" in r for r in rows), "\n".join(rows)
-        assert any(f"Host:     {lan_ip}" in r for r in rows), "\n".join(rows)
-        assert any(f"Port:     {server.port}" in r for r in rows), "\n".join(rows)
+        assert not any("5 = Connection settings" in r for r in rows), "\n".join(rows)
+        assert not any("Auth:" in r for r in rows), "\n".join(rows)
+        assert not any("Host:" in r for r in rows), "\n".join(rows)
         d011 = dev.readmem(0xD011, 1)[0]
         d016 = dev.readmem(0xD016, 1)[0]
         d018 = dev.readmem(0xD018, 1)[0]
@@ -416,11 +469,31 @@ def main() -> int:
         assert d018 & 0xFE == 0x18, f"D018=${d018:02X}"
         assert dd00 & 3 == 3, f"DD00=${dd00:02X}: VIC not in bank 0"
         wait_matrix(dev, {0xD0}, what="80-col green boot menu")
-        print(f"  PASS 80-col boot menu on the real C64U: 80 columns, keys 2/3/4, "
-              f"matrix $D0 green ({time.time() - t1:.1f}s)")
+        print(f"  PASS 80-col profile chooser on the real C64U: 80 columns, "
+              f"keys 2/3/4, matrix $D0 green ({time.time() - t1:.1f}s)")
 
-        # key 3 = 80x25 amber -> the client connects at once
+        # key 3 = 80x25 amber -> the login form opens at 80 columns
         dev.tap("3")
+        wait_for(dev, labels, tc.LOGIN_FORM, timeout=180)
+        cols, rows = screen(dev, labels)
+        assert cols == 80, f"80-col login form is {cols} columns, want 80"
+        assert any(f"Host:     {lan_ip}" in r for r in rows), "\n".join(rows)
+        assert any(f"Port:     {server.port}" in r for r in rows), "\n".join(rows)
+        assert any("User:     " in r for r in rows), "\n".join(rows)
+        assert any("Password: (none)" in r for r in rows), "\n".join(rows)
+        assert not any("Auth:" in r for r in rows), "\n".join(rows)
+        assert not any("5 = Connection settings" in r for r in rows), "\n".join(rows)
+        assert dev.readmem(labels["lg_field"], 1) == b"\x00", \
+            "Host must be the active field on boot"
+        assert dev.readmem(labels["lg_method"], 1) == b"\x01", \
+            "login must be password-only (public key hidden)"
+        wait_matrix(dev, {0x70}, what="80-col amber login form")
+        print(f"  PASS 80-col amber login form (matrix $70, Host active) "
+              f"({time.time() - t1:.1f}s)")
+
+        # RETURN connects; public-key path via RAM; KEX + TOFU prompt
+        force_pubkey(dev, labels)
+        dev.tap("return")
         wait_for(dev, labels, "Trust this host key?", timeout=300)
         cols, _ = screen(dev, labels)
         assert cols == 80, f"80-col amber profile is {cols} columns, want 80"

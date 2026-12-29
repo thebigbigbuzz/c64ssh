@@ -9,9 +9,10 @@
 ; The boot stub writes $D031 = $8F (src/c64ssh.s BOOT).  $D031 only responds
 ; when Turbo Control is a registers mode (C64U Turbo Registers / TurboEnable
 ; Bit); with Off or Manual it reads $FF and the write is ignored.  hw_check
-; reads it back and sets HW_TURBO in hw_flags; print_menu appends a one-line
-; hint to the boot menu when it is missing.  Turbo is advisory: with Manual
-; mode the CPU can still run fast from the menu's CPU Speed item.
+; reads it back and sets HW_TURBO in hw_flags; print_turbo_hint appends a
+; two-line hint to the 80-column profile chooser (print_menu) and the login
+; form (login.s lg_render) when it is missing.  Turbo is advisory: with
+; Manual mode the CPU can still run fast from the menu's CPU Speed item.
 ;
 ; The REU is mandatory: ec_precompute_256 builds the P-256 Lim-Lee comb
 ; table in REU bank 2 offset $0000 (16 KB).  check_prereqs probes bank 2
@@ -37,10 +38,14 @@
 .import pal_init            ; 80-column build only (amber CRT palette)
 .endif
 .import t_pp, t_puts
+.ifndef BUILD40
 .import s_menu, s_menu_choice
-.import login_print_menu
+.endif
 
-.export hw_init, print_menu, check_prereqs, hw_flags, reu_wait
+.export hw_init, print_turbo_hint, check_prereqs, hw_flags, reu_wait
+.ifndef BUILD40
+.export print_menu
+.endif
 
 REU_STATUS      = $DF00
 REU_COMMAND     = $DF01
@@ -183,8 +188,10 @@ reu_wait:
 reu_magic:
     .byte $A5, $5A, $C3, $3C
 
+.ifndef BUILD40
 ; ---------------------------------------------------------------------------
-; print_menu: boot menu, plus a hint when turbo registers are not reachable
+; print_menu: 80-column profile chooser, followed by the turbo hint when
+; turbo registers are not reachable
 ; ---------------------------------------------------------------------------
 print_menu:
     lda #<s_menu
@@ -192,12 +199,20 @@ print_menu:
     lda #>s_menu
     sta t_pp+1
     jsr t_puts
-    jsr login_print_menu
     lda #<s_menu_choice
     sta t_pp
     lda #>s_menu_choice
     sta t_pp+1
     jsr t_puts
+    jmp print_turbo_hint
+.endif
+
+; ---------------------------------------------------------------------------
+; print_turbo_hint: print the turbo warning when $D031 is not writable
+; (called from print_menu in the 80-column build and from lg_render in
+; login.s for both builds)
+; ---------------------------------------------------------------------------
+print_turbo_hint:
     lda hw_flags
     and #HW_TURBO
     bne @done
@@ -205,7 +220,7 @@ print_menu:
     sta t_pp
     lda #>s_warn_turbo
     sta t_pp+1
-    jsr t_puts
+    jmp t_puts
 @done:
     rts
 

@@ -48,63 +48,74 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
     table survives a warm PRG reload and skips the ~32 s rebuild; zeroed,
     stale, garbage, or corrupted contents fall back to rebuilding.
   - Features: **40×25 full-colour** (`c64ssh40` — no display-profile chooser:
-    its landing screen shows the Connection settings and `Press any key to
-    connect.`, `5` opens the settings, any other key connects) and **80×25
-    monochrome** green / amber CRT / white (`c64ssh80`, menu `2`/`3`/`4`),
-    amber palette override via UCI Control (`FF B0 00`, restored on leaving
-    amber, 80-col build only), `curve25519-sha256` KEX (server KEXINIT is
-    streamed into the exchange hash — no size cap, stock OpenSSH 10.x
-    ~1035-byte KEXINIT accepted), TOFU host-key
-    fingerprint prompt with `ecdsa-sha2-nistp256` verification, RFC 6979
-    `ecdsa-sha2-nistp256` public-key userauth **or username/password userauth**
-    (menu `5` opens the on-screen *Connection settings* form: server **Host**
-    (IPv4) and **Port**, both editable at runtime so no rebuild is needed to
-    change the target, plus user name, Auth method `public key`/`password`,
-    and a masked password),
-    `chacha20-poly1305@openssh.com` record cipher, pty + shell session,
-    VT100/ANSI terminal, C64 keyboard map, C= + RUN/STOP disconnect.
+    it boots straight into the **login form**) and **80×25 monochrome** green /
+    amber CRT / white (`c64ssh80`, profile chooser `2`/`3`/`4` first), amber
+    palette override via UCI Control (`FF B0 00`, restored on leaving amber,
+    80-col build only), `curve25519-sha256` KEX (server KEXINIT is streamed
+    into the exchange hash — no size cap, stock OpenSSH 10.x ~1035-byte
+    KEXINIT accepted), TOFU host-key fingerprint prompt with
+    `ecdsa-sha2-nistp256` verification, username/password userauth, and the
+    public-key userauth implementation kept in `ssh_pubkey.s` (hidden from
+    the UI for now: `lg_method` is forced to password), `chacha20-poly1305@openssh.com`
+    record cipher, pty + shell session, VT100/ANSI terminal, C64 keyboard map,
+    C= + RUN/STOP disconnect.
+  - The **login form** (boot screen of the 40-col build, shown after the
+    profile choice in the 80-col build) has four fields — **Host** (IPv4) and
+    **Port** editable at runtime so no rebuild is needed to change the target,
+    **User**, and a masked **Password** (shown as `*`, kept in RAM only, never
+    written to the PRG or config). It opens with the Host field active
+    (reverse video); UP/DOWN move between fields, DEL erases, RETURN
+    validates (`! Bad IP`, `! Port 1-65535`) and connects. There is no
+    separate Connection-settings menu and no Auth row.
   - Verified end-to-end in `build/emu6502` against a real OpenSSH `sshd`
-    (`tests/test_client.py`): the 40-col build (menu, profile 1, KEX, TOFU,
-    public-key auth, shell echo, disconnect, menu return, `Accepted publickey`
-    in the sshd log) and the 80-col build against a **stock-config** sshd
-    (ed25519+ecdsa+rsa host keys, no algorithm pinning, KEXINIT payload
-    1035 bytes > the old 1024 cap; amber profile 3, same flow);
-    plus the per-build profile + amber palette restore layer, the connection-
-    settings UI layer (including runtime Host/Port editing, validation and a
-    connection that reaches the edited target), password authentication
-    against a stdlib mock SSH-2 server (accepted and rejected passwords), and
-    cold/warm/stale/garbage/corrupted REU cache tests.
+    (`tests/test_client.py`): the 40-col build (login form, 40 columns, KEX,
+    TOFU, public-key auth, shell echo, disconnect, login-form return,
+    `Accepted publickey` in the sshd log) and the 80-col build against a
+    **stock-config** sshd (ed25519+ecdsa+rsa host keys, no algorithm pinning,
+    KEXINIT payload 1035 bytes > the old 1024 cap; amber profile 3, same
+    flow) — the UI is password-only, so these real-sshd layers enable the
+    retained public-key path with a RAM-only `lg_method = 0` write; the
+    user-facing password login is verified against a stdlib mock SSH-2 server
+    (accepted and rejected passwords); plus the per-build profile + amber
+    palette restore layer, the login-form UI layer (Host first, DEL/typing,
+    masked password, cursor up/down, RETURN, lone ESC, C= + RUN/STOP ignored,
+    runtime Host/Port editing, validation and a connection that reaches the
+    edited target), and cold/warm/stale/garbage/corrupted REU cache tests.
   - C64U hardware prerequisites are checked at runtime ([src/hwcheck.s](src/hwcheck.s)):
-    the boot menu hints when `$D031` is not writable (Turbo Control not
-    `C64U Turbo Registers`), and a connection attempt probes REU bank 2 and
-    stops with setup instructions when the RAM Expansion Unit is disabled.
+    the login form (and the 80-col profile chooser) hints when `$D031` is not
+    writable (Turbo Control not `C64U Turbo Registers`), and a connection
+    attempt probes REU bank 2 and stops with setup instructions when the RAM
+    Expansion Unit is disabled.
   - Configure the boot defaults with `tools/sshconfig.py` (host, port, user,
     key → `src/ssh_config.inc` + `authorized_keys` line), then `make client`.
-    Host, Port, User and Auth can all be changed at runtime in menu `5`
-    (*Connection settings*), so the compiled-in address is only the starting
-    value.
+    Host, Port and User can all be changed at runtime in the login form, so
+    the compiled-in address is only the starting value.
   - C64U specs, required settings and what the hardware does (and does not)
     do for 80-column mode: [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md).
 - **Verified on a real C64 Ultimate** (`make test-hw`, `tests/test_hw_c64u.py`):
   the device is found by the Ultimate Ident Service (UDP port 64) and driven
-  over its REST API (`runners:run_prg`, `machine:readmem`, `machine:input`).
-  Boot menu in 40-column colour, VIC state (`D011=$3B` hires bitmap,
-  `D018=$18`, bank 0, matrix `$F0`/`$0F`) and **all 1000 bitmap cells** checked
-  byte for byte against `font8` in the character-major layout; profile 1
-  (40×25 colour) + curve25519 KEX + TOFU prompt, public-key auth and an
-  interactive shell (`echo hello123` → `hello123` line); then the 80-col build
-  (`2/3/4` menu, matrix `$D0` green → `$70` amber) through the same flow,
-  against a throwaway **stock-config** sshd on the LAN (big KEXINIT) with
-  `Accepted publickey` in its log (~41 s end to end per build).  Two
-  bugs only real hardware could show were found and fixed this way: `$01` must
-  be `$35` (see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)) and the REU
-  address/length registers advance after a transfer, so a second command must
-  rewrite them (the client's REU probe did not, and the emulator did not model
-  the advance). The menu `5` *Connection settings* screen was also driven on the
-  device (`machine:input`: `cursor_up_down`, `inst_del`, digits, `return`):
-  invalid Host `10.0.0.` → `! Bad IP`, invalid Port `99999` →
-  `! Port 1-65535` (form stays open, old port kept), valid Host/Port saved to
-  `srv_host`/`srv_port_num` and shown on the menu.
+  over its REST API (`runners:run_prg`, `machine:readmem`, `machine:writemem`,
+  `machine:input`).  The 40-col build boots into its login form in 40-column
+  colour (Host active, Host/Port/User/Password, no chooser, no Auth row, no
+  settings menu), VIC state (`D011=$3B` hires bitmap, `D018=$18`, bank 0,
+  matrix `$F0` with `$0F` for the reverse-video Host field and cursor cell)
+  and **all 1000 bitmap cells** checked byte for byte against `font8` in the
+  character-major layout; RETURN + curve25519 KEX + TOFU prompt, public-key
+  auth and an interactive shell (`echo hello123` → `hello123` line); then the
+  80-col build (`2/3/4` profile chooser, matrix `$D0` green → key `3` →
+  amber login form, matrix `$70`) through the same flow, against a throwaway
+  **stock-config** sshd on the LAN (big KEXINIT) with `Accepted publickey`
+  in its log (~38 s end to end per build).  The real-sshd hardware flow uses
+  the retained public-key path via a RAM-only `lg_method = 0` write (the UI
+  is password-only).  Two bugs only real hardware could show were found and
+  fixed earlier this way: `$01` must be `$35` (see
+  [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)) and the REU address/length
+  registers advance after a transfer, so a second command must rewrite them
+  (the client's REU probe did not, and the emulator did not model the
+  advance). The login form was also driven on the device (`machine:input`:
+  `cursor_up_down`, `inst_del`, digits, `return`): invalid Host `10.0.0.` →
+  `! Bad IP`, invalid Port `99999` → `! Port 1-65535` (form stays open, old
+  port kept), valid Host/Port saved to `srv_host`/`srv_port_num`.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a
@@ -143,11 +154,11 @@ If `ca65`/`ld65` are not on `PATH`, pass `CA65=/path/to/ca65 LD65=/path/to/ld65`
 `src/ssh_config.inc` (boot-default server host/port, user name, and the
 client's ECDSA private key) is generated by `tools/sshconfig.py` — edit the
 tool, not the file. The host (IPv4 dotted quad, up to 15 characters), port
-(1–65535), user name and auth method are only the **boot defaults**: the C64
-lets you change them at runtime in the *Connection settings* screen (menu `5`).
-It is **git-ignored** because it holds the C64's private key; a fresh clone has
-no such file and `make` creates a default one (placeholder host, new random
-key) on first build. To configure a real server:
+(1–65535) and user name are only the **boot defaults**: the C64 lets you
+change them at runtime in the login form. It is **git-ignored** because it
+holds the C64's private key; a fresh clone has no such file and `make`
+creates a default one (placeholder host, new random key) on first build. To
+configure a real server:
 
 ```sh
 python3 tools/sshconfig.py --host 192.168.1.10 --port 22 --user alice --new-key \
@@ -156,13 +167,15 @@ make client
 ```
 
 Add the printed `authorized_keys` line to `~/.ssh/authorized_keys` on the server
-(for public-key auth). Password auth and a different server need no config
-change: at the boot menu press `5` (Connection settings) to edit the server
-`Host` and `Port`, the user name, toggle Auth to `password` with `SPACE`, type
-the password (shown as `*`, kept in RAM only, never written to the PRG or
-config) and press `RETURN`. Invalid values are rejected on the spot
-(`! Bad IP` unless Host is a dotted quad of four octets 0–255; `! Port
-1-65535`), and the form stays open until corrected. The include embeds the private key:
+(public-key auth is hidden from the UI for now). Password auth and a
+different server need no config change: the client boots into the login form
+(40-col build) or shows it after the profile choice (80-col build). Edit the
+server `Host` and `Port` (both pre-filled from the config), the user name,
+and type the password (shown as `*`, kept in RAM only, never written to the
+PRG or config); the Host field is active first. Invalid values are rejected on
+the spot (`! Bad IP` unless Host is a dotted quad of four octets 0–255;
+`! Port 1-65535`) and `RETURN` re-validates; once valid, `RETURN` connects.
+The include embeds the private key (used only by the hidden public-key path):
 keep it and the built PRG secret. On the C64 Ultimate (all three settings are
 off by default; see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)):
 
@@ -175,15 +188,16 @@ off by default; see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)):
 4. Connect Ethernet or Wi-Fi. Exit the menu and press `Y` to save.
 
 Run `build/c64ssh40.prg` (40×25 colour) or `build/c64ssh80.prg` (80×25
-monochrome) from the file browser, optionally configure the server
-and login with `5` (Connection settings); the 40-col build has no
-profile chooser — any other key connects at once in 40×25 colour — while
-the 80-col build asks for a profile (`2` green / `3` amber / `4` white).
-Then accept the TOFU fingerprint
-with `Y`, and use the shell; `C=` + `RUN/STOP` disconnects and any key returns
-to the landing screen. The client checks these settings
-itself: a missing turbo mode adds a hint to the boot menu, and a disabled REU
-stops the connection with the exact menu steps instead of failing inside KEX.
+monochrome) from the file browser. The 40-col build boots straight into the
+login form (no profile chooser, no settings menu); the 80-col build asks for
+a profile first (`2` green / `3` amber / `4` white) and then shows the same
+login form. Check Host / Port / User, type the password, press `RETURN` to
+connect. Accept the TOFU fingerprint with `Y`, and use the shell; `C=` +
+`RUN/STOP` disconnects and any key returns to the login form (40-col, fields
+kept) or the profile chooser (80-col). The client checks the C64U settings
+itself: a missing turbo mode adds a hint to the login form (and the 80-col
+profile chooser), and a disabled REU stops the connection with the exact menu
+steps instead of failing inside KEX.
 See [docs/CLIENT.md](docs/CLIENT.md) for the architecture, memory map, keyboard
 map, protocol details, limitations and emulator harness.
 
@@ -230,32 +244,36 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   with the mock UCI device. **Hardware
   checks layer** (no server): simulates a default C64U with `--no-turbo`
   (`$D031` reads `$FF`) and `--no-reu` (`$DF00`–`$DF0A` open bus), checks the
-  turbo hint on the boot menu and the REU-disabled setup message after a
-  profile is chosen (the client must not attempt KEX without a REU).
-  **Profiles layer** (no server): boots each build to its landing screen —
-  the 40-col build has **no display-profile chooser** (no `Select display
-  profile`, no `1=40x25 colour`, no `Choice:`; it shows the settings block and
-  `Press any key to connect.`), key `5` opens the settings form without
-  connecting, any other key connects in 40 columns and the palette is never
-  touched; the 80-col build offers `2/3/4`, ignores key `1`, boots in 80
-  columns green — and checks `t_cols`, the mock Control-target palette
-  (colour 7 → `FF B0 00` on profile 3, restored when leaving amber), plus the
-  failed-connection result screen. **Connection settings layer** (no server): menu
-  `5` opens the form; DEL + typing edit the user name, SPACE toggles Auth to
-  `password`, the typed password shows only as `*******`, cursor up/down moves
-  between fields, RETURN saves to the menu, RUN/STOP keeps the edits.
+  turbo hint on the login form and the REU-disabled setup message after RETURN
+  (the client must not attempt KEX without a REU).
+  **Profiles layer** (no server): boots each build — the 40-col build has
+  **no display-profile chooser** and **no connection-settings menu**: it boots
+  straight into the login form (no `Select display profile`, no `1=40x25
+  colour`, no `Choice:`, no `5 = Connection settings`, no `Auth:`), Host is
+  the active field, RETURN connects in 40 columns and the palette is never
+  touched; the 80-col build's boot screen is the chooser (`2/3/4`, ignores key
+  `1`), a profile choice opens the login form, boots in 80 columns green — and
+  checks `t_cols`, the mock Control-target palette (colour 7 → `FF B0 00` on
+  profile 3, restored when leaving amber), plus the failed-connection result
+  screen. **Login form layer** (no server): the 40-col boot screen has four
+  fields (Host, Port, User, Password — no Auth row, `lg_method = 1`); DEL +
+  typing edit the user name, the typed password shows only as `*******`,
+  cursor up/down moves between fields, RETURN validates and connects, lone ESC
+  (RUN/STOP) does the same, C= + RUN/STOP is ignored, and the result screen
+  returns to the form with the edits kept.
   **Server address layer** (no server): Host and Port are the first two form
   fields; port `99999` is rejected (`! Port 1-65535`, `srv_port_num` kept),
   host `10.0.0.` is rejected (`! Bad IP`, form stays open), a valid pair is
-  saved with RETURN and shown on the menu, and the next connection attempt
-  opens TCP to the edited host:port (a listener bound to that exact address
-  receives the client's SSH banner; `Server: host:port` is shown on screen).
+  accepted by RETURN and stored in `srv_host`/`srv_port`/`srv_port_num`; the
+  connection attempt opens TCP to the edited host:port (a listener bound to
+  that exact address receives the client's SSH banner; `Server: host:port` is
+  shown on screen).
   **VIC display layer** (no server): `build/emu6502` models the VIC-II at
   picture level (`$D011`/`$D016`/`$D018`/`$DD00` and a `frame FILE` command
   that renders the 320×200 hires bitmap the chip would fetch), and the test
-  asserts that picture — every pixel of the 40-col build's landing screen and
-  result screen and of the 80-col build's green/amber/white screens — equals
-  the terminal model and decodes back to
+  asserts that picture — every pixel of the 40-col build's login form and
+  result screen and of the 80-col build's green/amber/white chooser, login
+  form and result screens — equals the terminal model and decodes back to
   the readable screen text.  This is what catches bitmap-layout bugs: a VIC-II
   hires cell is 8 contiguous bytes, `bitmap + row*320 + col*8 + py` (the chip
   reuses its character fetch), not 40 bytes per pixel row - that scrambles
@@ -272,7 +290,7 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   arrive, and that `$35` restores both.  **Password auth layer** (no sshd needed): a stdlib `MockSshd` in the test
   file speaks the same KEX/cipher/protocol and checks the client's
   `SSH_MSG_USERAUTH_REQUEST` (method `password`, boolean FALSE, user/password
-  from the settings screen), that password mode skips the public-key derivation,
+  from the login form), that password mode skips the public-key derivation,
   that channel data is echoed, and that a rejected password shows
   `Authentication failed.`. **REU cache layer** (no server): a cold zeroed
   bank builds and saves the real 16 KB table; a warm preload must skip
@@ -281,13 +299,16 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   header must all trigger a rebuild. Every saved header is checked
   independently with Python SHA-256. **End-to-end layer** (real OpenSSH `sshd`
   on 127.0.0.1 with an ECDSA host key and a fresh user key): the 40-col build
-  — profile 1, `curve25519-sha256` KEX, TOFU fingerprint prompt, public-key
+  — login form, `curve25519-sha256` KEX, TOFU fingerprint prompt, public-key
   auth, shell prompt, `echo C64SSH_OK` echoed back, C= + RUN/STOP →
-  `Disconnected.` result screen → back to the menu, and `Accepted publickey`
-  in the sshd log. **Stock-server end-to-end layer**: the same sshd without
-  algorithm pinning and with ed25519 + ecdsa + rsa host keys (so its KEXINIT
-  payload is >1024 bytes; `kexinit_probe` asserts that), the 80-col build,
-  profile 3 amber, same flow.  Every layer builds its own client PRG with a
+  `Disconnected.` result screen → back to the login form, and `Accepted
+  publickey` in the sshd log. **Stock-server end-to-end layer**: the same sshd
+  without algorithm pinning and with ed25519 + ecdsa + rsa host keys (so its
+  KEXINIT payload is >1024 bytes; `kexinit_probe` asserts that), the 80-col
+  build, profile 3 amber → login form, same flow.  (The UI is password-only;
+  these real-sshd layers exercise the retained public-key path by writing
+  `lg_method = 0` in RAM via the emulator's `poke`, as documented in the test
+  file.)  Every layer builds its own client PRG with a
   temporary `ssh_config.inc` and never touches `src/ssh_config.inc`; the
   end-to-end parts are skipped when no `sshd`/`ssh-keygen` is found
   (`--no-e2e` runs all non-server layers).

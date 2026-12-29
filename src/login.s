@@ -1,26 +1,31 @@
 ; ===========================================================================
-; login.s - connection settings screen (server IP + port, user, auth) and
+; login.s - login form (server IP + port, user, password) and
 ;           username/password authentication
 ;
-; The settings screen (boot menu choice 5) edits five fields on the C64:
+; The login form is the 40-column build's boot screen and follows the
+; display-profile chooser in the 80-column build.  It edits four fields:
 ;   Host      server IPv4 address (digits and '.', up to 15 characters)
 ;   Port      TCP port, 1..65535 (digits only, up to 5 characters)
 ;   User      SSH user name (up to 40 characters)
-;   Auth      public key / password (SPACE toggles)
 ;   Password  masked, kept in RAM only
+;
+; Authentication is password-only: lg_method is forced to 1 (password) in
+; login_init and the public-key path in c64ssh.s (ssh_pubkey.s) is kept in
+; the tree but not reachable from the UI (hidden for now).
 ;
 ; Host and Port are the runtime server address used by net_open: srv_host is
 ; a NUL-terminated text buffer (c64ssh.s RODATA, writable in place, boot
 ; default SSH_HOST plus slack) and srv_port_num the parsed 16-bit port.  The
 ; port text (srv_port, boot default SSH_PORT_STR) is parsed by srv_validate.
-; RETURN validates the fields (IPv4 dotted quad, port 1..65535) and saves; an
-; error is printed under the help text and the form stays open until the next
-; key.  The password is never written to the PRG, ssh_config.inc or the screen.
+; RETURN validates the fields (IPv4 dotted quad, port 1..65535) and connects;
+; an error is printed under the help text and the form stays open until the
+; next key.  The password is never written to the PRG, ssh_config.inc or the
+; screen.
 ;
-; Screen keys: UP/DOWN select field, SPACE toggles the method on the Auth
-; field (and types a space in the text fields), DEL erases the last
-; character, RETURN saves, RUN/STOP (lone ESC) returns to the menu.  Edits
-; are live: there is no separate cancel buffer.
+; Screen keys: UP/DOWN select field, DEL erases the last character, RETURN
+; validates and connects (lone ESC / RUN/STOP does the same).  Edits are
+; live: there is no separate cancel buffer, and the fields are kept when the
+; form is shown again after a session ends.
 ;
 ; The 64 KB image is full, so the routines are spread over the linker's free
 ; areas (see src/c64ssh.cfg); every routine is self-contained in one area and
@@ -29,7 +34,7 @@
 ;                  (tail of the VIC bitmap area, never fetched)
 ;   CLIENT_LOW     login_build_request (LOW tail, before TERM_CODE)
 ;   CLIENT_HIGHB   lg_put, lg_key, lg_del       (HIGH alignment hole 1)
-;   CLIENT_HIGHC   login_print_menu, lg_esc     (HIGH alignment hole 2)
+;   CLIENT_HIGHC   lg_esc                       (HIGH alignment hole 2)
 ;   CLIENT_HIGH    lg_mask                      (HIGH tail; and c64ssh.s code)
 ;   CODE           srv_validate, sp_num, login_edit  (BANK)
 ;   RODATA         strings, field and string tables (BANK)
@@ -38,66 +43,62 @@
 .include "ssh_defs.inc"
 
 .import t_pp, t_puts, term_putc, term_clear_home
-.import render_dirty
+.import render_dirty, print_turbo_hint
 .import kbd_scan, kbd_get, kbd_disc
 .import auth_user, tx_buf, ssh_user_str, srv_host, srv_port
 .importzp wp, srcp, tx_len, cz_p0, cz_a, cz_b, cz_c, cz_d, cz_e, cz_f, cz_g
 .import w_u8, w_cstr
 .import str_ssh_connection, str_password
 
-.export login_init, login_print_menu, login_edit, login_build_request
+.export login_init, login_edit, login_build_request
 .export lg_method, lg_field, lg_flags, lg_pass, srv_port_num
 
 USER_MAX = 40
 PASS_MAX = 32
 HOST_MAX = 15
 PORT_MAX = 5
-NFIELDS  = 5
+NFIELDS  = 4
 
 F_HOST   = 0
 F_PORT   = 1
 F_USER   = 2
-F_AUTH   = 3
-F_PASS   = 4
+F_PASS   = 3
 
-; string table indexes (lg_tab_lo/hi); the first two are the Auth values
-; "public key" / "password" and match lg_method directly
-LG_APK    = 0
-LG_APW    = 1
-LG_TITLE  = 2
-LG_HELP   = 3
-LG_NONE   = 4
-LG_REVON  = 5
-LG_REVOFF = 6
-LG_MENU   = 7
-LG_NL2    = 8
-LG_HOST   = 9
-LG_PORT   = 10
-LG_USER   = 11
-LG_AUTH   = 12
-LG_PASS   = 13
-LG_ERRH   = 14
-LG_ERRP   = 15
+; string table indexes (lg_tab_lo/hi); the labels are consecutive
+; (LG_HOST..LG_PASS) so lg_rows can index them with LG_HOST + field
+LG_TITLE  = 0
+LG_HELP   = 1
+LG_NONE   = 2
+LG_REVON  = 3
+LG_REVOFF = 4
+LG_NL2    = 5
+LG_HOST   = 6
+LG_PORT   = 7
+LG_USER   = 8
+LG_PASS   = 9
+LG_ERRH   = 10
+LG_ERRP   = 11
 
 .segment "BSS2"
-lg_method:    .res 1      ; 0 = public key, 1 = password
-lg_field:     .res 1      ; 0 host, 1 port, 2 user, 3 auth, 4 password
+lg_method:    .res 1      ; 0 = public key, 1 = password (forced to 1)
+lg_field:     .res 1      ; 0 host, 1 port, 2 user, 3 password
 lg_flags:     .res 1      ; bit 0 dirty, bit 1 done
 lg_tmp:       .res 1
 lg_tmp2:      .res 1      ; scratch for lg_mask (lg_tmp holds the row index)
-lg_nul:       .res 1      ; always 0: dummy buffer of the Auth field
 lg_hi:        .res 1      ; field drawn in reverse video ($FF = none)
 srv_port_num: .res 2      ; parsed port 1..65535, sent by net_open
 lg_pass:      .res PASS_MAX+1
 
 ; ---------------------------------------------------------------------------
-; login_init: boot hook - user name from SSH_USER into auth_user, then parse
-; the default port text.  (srv_host / srv_port are RODATA buffers that already
-; hold SSH_HOST / SSH_PORT_STR; lg_method and the password are zeroed with
-; BSS2 = public key, empty password.)
+; login_init: boot hook - user name from SSH_USER into auth_user, force
+; password authentication (public-key UI hidden) and parse the default port
+; text.  (srv_host / srv_port are RODATA buffers that already hold
+; SSH_HOST / SSH_PORT_STR; the password is zeroed with BSS2.)
 ; ---------------------------------------------------------------------------
 .segment "CLIENT_SPARE"
 login_init:
+    lda #1                ; lg_method: password only
+    sta lg_method
     ldx #0
 @u:
     lda ssh_user_str,x
@@ -110,16 +111,6 @@ login_init:
     lda #0
     sta auth_user,x
     jmp srv_validate       ; sets srv_port_num from the port text
-
-; ---------------------------------------------------------------------------
-; login_print_menu: boot menu block (printed between s_menu and s_menu_choice)
-; ---------------------------------------------------------------------------
-.segment "CLIENT_HIGHC"
-login_print_menu:
-    ldx #LG_MENU
-    jsr lg_put
-    lda #$FF              ; boot-menu block: no highlighted field
-    jmp lg_rows
 
 ; ---------------------------------------------------------------------------
 ; lg_put: print string table entry X (NUL-terminated) via t_puts
@@ -179,7 +170,8 @@ lg_rows:
     rts
 
 ; ---------------------------------------------------------------------------
-; lg_render: draw the settings form into the terminal grid
+; lg_render: draw the login form into the terminal grid, followed by the
+; turbo hint when $D031 is not writable
 ; ---------------------------------------------------------------------------
 lg_render:
     ldx #LG_TITLE
@@ -187,27 +179,21 @@ lg_render:
     lda lg_field
     jsr lg_rows
     ldx #LG_HELP
-    jmp lg_put
+    jsr lg_put
+    jmp print_turbo_hint
 
 ; ---------------------------------------------------------------------------
-; lg_value: print field X's value at the cursor: its text, the auth method
-; name, or the masked password
+; lg_value: print field X's value at the cursor: its text, or the masked
+; password (sf_max bit 7 set)
 ; ---------------------------------------------------------------------------
 lg_value:
     lda sf_max,x
-    beq @toggle
     bmi @masked
     lda sf_blo,x
     sta t_pp
     lda sf_bhi,x
     sta t_pp+1
     jmp t_puts
-@toggle:
-    lda lg_method
-    clc
-    adc #LG_APK
-    tax
-    jmp lg_put
 @masked:
     jmp lg_mask
 
@@ -394,18 +380,24 @@ sp_num:
     rts
 
 ; ---------------------------------------------------------------------------
-; login_edit: modal settings screen; returns on RETURN or RUN/STOP
+; login_edit: modal login form (boot screen in the 40-column build, after
+; the profile chooser in the 80-column build); returns on RETURN / ESC once
+; the Host and Port fields validate.  Host is the active field on entry.
 ; ---------------------------------------------------------------------------
 .segment "CODE"
 login_edit:
     lda #0
-    sta lg_field
+    sta lg_field          ; start with entering the host
     sta lg_flags
     jsr lg_draw
 @loop:
     jsr kbd_scan
     lda kbd_disc
-    bne @cancel
+    beq @get
+    lda #0                ; C= + RUN/STOP: ignore, stay in the form
+    sta kbd_disc
+    jmp @loop
+@get:
     jsr kbd_get
     bcc @idle
     pha                   ; keep the key byte: lg_key takes it in A
@@ -424,14 +416,10 @@ login_edit:
     sta lg_flags
     jsr lg_draw
     jmp @loop
-@cancel:
-    lda #0
-    sta kbd_disc
-    rts
 
 ; ---------------------------------------------------------------------------
 ; lg_key: handle one keyboard byte in A
-;   lg_field 0 host, 1 port, 2 user, 3 auth method, 4 password
+;   lg_field 0 host, 1 port, 2 user, 3 password
 ; ---------------------------------------------------------------------------
 .segment "CLIENT_HIGHB"
 lg_key:
@@ -447,26 +435,12 @@ lg_key:
     bne @k3
     jmp lg_del
 @k3:
-    cmp #' '
-    bne @k4
-    ldx lg_field
-    lda sf_max,x
-    bne @spc              ; SPACE is text in the other fields
-    lda lg_method         ; Auth: SPACE toggles public key <-> password
-    eor #1
-    sta lg_method
-    rts
-@spc:
-    lda #' '
-@k4:
     sta lg_tmp
     cmp #$20
     bcc @ret
     cmp #$7F
     bcs @ret
     ldx lg_field
-    lda sf_max,x
-    beq @ret              ; the Auth field takes no text
     cpx #F_PORT
     bne @app
     lda lg_tmp
@@ -543,7 +517,7 @@ lg_ret:
 
 ; ---------------------------------------------------------------------------
 ; lg_key escape handler (self-contained; entered with jmp from lg_key):
-;   ESC [ A = cursor up, ESC [ B = cursor down, lone ESC / C=+RUN/STOP = save
+;   ESC [ A = cursor up, ESC [ B = cursor down, lone ESC = validate/connect
 ; ---------------------------------------------------------------------------
 .segment "CLIENT_HIGHC"
 lg_esc:
@@ -580,9 +554,7 @@ lg_esc:
     bcs @drain
     rts
 @done2:
-    lda #2
-    sta lg_flags
-    rts
+    jmp lg_ret            ; lone ESC: validate and connect when OK
 
 ; ---------------------------------------------------------------------------
 ; strings, string table and field table
@@ -590,41 +562,34 @@ lg_esc:
 .segment "RODATA"
 
 lg_tab_lo:
-    .byte <s_lg_pk, <s_lg_pw, <s_lg_title, <s_lg_help, <s_lg_none
-    .byte <s_revon, <s_revoff, <s_lg_menu, <s_lg_nl2
-    .byte <s_lbl_host, <s_lbl_port, <s_lbl_user, <s_lbl_auth, <s_lbl_pass
+    .byte <s_lg_title, <s_lg_help, <s_lg_none
+    .byte <s_revon, <s_revoff, <s_lg_nl2
+    .byte <s_lbl_host, <s_lbl_port, <s_lbl_user, <s_lbl_pass
     .byte <s_lg_errh, <s_lg_errp
 lg_tab_hi:
-    .byte >s_lg_pk, >s_lg_pw, >s_lg_title, >s_lg_help, >s_lg_none
-    .byte >s_revon, >s_revoff, >s_lg_menu, >s_lg_nl2
-    .byte >s_lbl_host, >s_lbl_port, >s_lbl_user, >s_lbl_auth, >s_lbl_pass
+    .byte >s_lg_title, >s_lg_help, >s_lg_none
+    .byte >s_revon, >s_revoff, >s_lg_nl2
+    .byte >s_lbl_host, >s_lbl_port, >s_lbl_user, >s_lbl_pass
     .byte >s_lg_errh, >s_lg_errp
 
 ; per-field tables indexed by lg_field: buffer pointers and field kind/max:
-;   sf_max = 0        Auth method (no text, SPACE toggles; its buffer is the
-;                     always-zero lg_nul byte so DEL finds an empty string)
 ;   sf_max = $80|max  masked text (password; max characters = max)
 ;   sf_max = max      plain text, at most max characters
-sf_blo:     .byte <srv_host, <srv_port, <auth_user, <lg_nul, <lg_pass
-sf_bhi:     .byte >srv_host, >srv_port, >auth_user, >lg_nul, >lg_pass
-sf_max:     .byte HOST_MAX, PORT_MAX, USER_MAX, 0, PASS_MAX+$80
+sf_blo:     .byte <srv_host, <srv_port, <auth_user, <lg_pass
+sf_bhi:     .byte >srv_host, >srv_port, >auth_user, >lg_pass
+sf_max:     .byte HOST_MAX, PORT_MAX, USER_MAX, PASS_MAX+$80
 
-s_lg_pk:    .byte "public key", 0
-s_lg_pw     = str_password
-s_lg_title: .byte $0D, $0A, "  Settings", 0
+s_lg_title: .byte $0D, $0A, "  C64SSH 0.2 - C64 Ultimate SSH", 0
 s_lg_help:  .byte $0D, $0A, $0D, $0A
-            .byte " UP/DN field  SPACE auth", $0D, $0A
-            .byte " DEL erase  RETURN save", $0D, $0A
-            .byte " RUN/STOP back", 0
+            .byte " UP/DN field  DEL erase", $0D, $0A
+            .byte " RETURN connect", 0
 s_lg_none:  .byte "(none)", 0
 s_revon:    .byte $1B, "[7m", 0
 s_revoff:   .byte $1B, "[0m", 0
-s_lg_menu:  .byte $0D, $0A, "  5 = Connection settings", 0
 s_lg_nl2:   .byte $0D, $0A, "  ", 0
 s_lbl_host: .byte "Host:     ", 0
 s_lbl_port: .byte "Port:     ", 0
 s_lbl_user: .byte "User:     ", 0
-s_lbl_auth: .byte "Auth:     ", 0
 s_lbl_pass: .byte "Password: ", 0
 s_lg_errh:  .byte $0D, $0A, "  ! Bad IP", 0
 s_lg_errp:  .byte $0D, $0A, "  ! Port 1-65535", 0

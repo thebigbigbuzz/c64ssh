@@ -1,16 +1,19 @@
 ; ===========================================================================
 ; c64ssh.s - C64SSH client main: boot, profile menu, handshake, session loop
 ;
-; Flow: profile menu -> UCI/REU checks -> crypto init (mul tables + cached
-; or rebuilt P-256 comb) -> user public key -> random ephemeral key/cookie
-; -> net_open -> version exchange -> KEX (curve25519-sha256, ECDSA host
-; key, chacha20-poly1305@openssh.com) + TOFU fingerprint prompt -> NEWKEYS
-; -> service + auth (public key per ssh_config.inc, or the password typed
-; in the Connection settings screen, menu 5) -> session channel + pty-req +
-; shell -> interactive loop (terminal + keyboard + channel window accounting).
-; Menu 5 also edits the server IPv4 address and TCP port at runtime
+; Flow: 80-col display-profile chooser (40-col: none) -> login form (server
+; IPv4 + port, user, password; the boot screen in the 40-col build) ->
+; UCI/REU checks -> crypto init (mul tables + cached or rebuilt P-256 comb)
+; -> random ephemeral key/cookie -> net_open -> version exchange -> KEX
+; (curve25519-sha256, ECDSA host key, chacha20-poly1305@openssh.com) + TOFU
+; fingerprint prompt -> NEWKEYS -> service + password auth (the public-key
+; path is kept in ssh_pubkey.s but hidden: lg_method is forced to password)
+; -> session channel + pty-req + shell -> interactive loop (terminal +
+; keyboard + channel window accounting).
+; The login form edits the server IPv4 address and TCP port at runtime
 ; (srv_host / srv_port_num in login.s); ssh_config.inc only supplies the
-; boot defaults.
+; boot defaults.  After a session ends the 40-col build returns to the login
+; form (fields kept) and the 80-col build returns to the profile chooser.
 ;
 ; Return codes (run_connection): 0 clean disconnect, 1 no UCI, 2 open
 ; failed, 3 version exchange failed, 4 KEX/host key failed, 5 host key
@@ -29,7 +32,10 @@
 .ifndef BUILD40
 .import amber_apply, amber_release      ; 80-column build only (amber CRT)
 .endif
-.import hw_init, print_menu, check_prereqs
+.import hw_init, check_prereqs
+.ifndef BUILD40
+.import print_menu
+.endif
 .import net_open, net_close, net_write, net_poll, rng_fill
 .import net_pos, net_len, resp_buf, net_wptr, net_wlen
 .import transport_recv, transport_send, ts_ptr, ts_len
@@ -52,7 +58,7 @@
 .import ssh_kex_ecdh_init, ssh_kex_ecdh_reply, ssh_kex_build_newkeys
 .import ssh_kex_derive_transport_keys
 .import ssh_pubkey_prepare, ssh_pubkey_build_request
-.import login_init, login_edit, login_print_menu, login_build_request
+.import login_init, login_edit, login_build_request
 .import lg_method
 .import str_ver_client
 .import w_u8, w_len32, w_str, w_cstr, w_mem, r_u8, r_u32, r_str
@@ -61,7 +67,10 @@
 .importzp inptr, inlen, tx_len
 .importzp cz_a, cz_b, cz_c, cz_d, cz_e, cz_p0, cz_p1, cz_p2, cz_cur
 
-.export ssh_user_str, ssh_key_d, s_menu, s_menu_choice, srv_host, srv_port
+.export ssh_user_str, ssh_key_d, srv_host, srv_port
+.ifndef BUILD40
+.export s_menu, s_menu_choice
+.endif
 
 SSH_MSG_CHANNEL_OPEN           = 90
 SSH_MSG_CHANNEL_OPEN_CONFIRM   = 91
@@ -215,47 +224,36 @@ client_main:
     lda #0
     sta lib_ready
 
-menu_loop:
 .ifdef BUILD40
     lda #0                ; 40-column colour build: its only profile
-.else
-    lda #1                ; 80-column build boots into 80x25 green
-.endif
     jsr select_profile
-    jsr term_clear_home
+    jmp login_flow        ; boot straight into the login form
+.else
+menu_loop:
+    lda #1                ; 80-column build boots into 80x25 green
+    jsr select_profile
     jsr print_menu
     jsr render_dirty
 @key:
     jsr kbd_wait_ascii
     bcc @key
-    cmp #'5'
-    beq @login
-.ifdef BUILD40
-    ; 40-column build: 40x25 colour is the only display mode, so the landing
-    ; screen has no profile chooser - any other key connects straight away.
-    cmp #$1B              ; ESC (RUN/STOP, cursor/function keys): swallow the
-    bne @connect          ; rest of the escape sequence, keep waiting
-@drain:
-    jsr kbd_get
-    bcs @drain
-    jmp @key
-@connect:
-    lda #0
-.else
-    cmp #'2'              ; BUILD80: 2/3/4 = 80x25 green/amber/white
+    cmp #'2'              ; 2/3/4 = 80x25 green/amber/white
     bcc @key
     cmp #'4'+1
     bcs @key
     sec
     sbc #'1'              ; '2'..'4' -> profile 1..3
-.endif
     jsr select_profile
+.endif
+login_flow:
+    jsr login_edit
     jsr run_connection
     jsr show_result
-    jmp menu_loop
-@login:
-    jsr login_edit
-    jmp menu_loop
+.ifdef BUILD40
+    jmp login_flow        ; back to the login form (fields kept)
+.else
+    jmp menu_loop         ; back to the profile chooser
+.endif
 
 ; select_profile: profile number in A (40 build: 0; 80 build: 1 green,
 ; 2 amber, 3 white)
@@ -1540,9 +1538,9 @@ m_open:
 ; strings (RODATA)
 ; ---------------------------------------------------------------------------
 .segment "RODATA"
-; The server address and port are editable at runtime (Connection settings,
-; menu 5; read by run_connection and net_open): writable text buffers, the
-; ssh_config.inc default followed by the slack the settings screen needs, so
+; The server address and port are editable at runtime (login form in
+; login.s; read by run_connection and net_open): writable text buffers, the
+; ssh_config.inc default followed by the slack the login form needs, so
 ; the host can grow to 15 characters and the port to 5 digits.  They live in
 ; RODATA because that is ordinary RAM at run time.  An over-long SSH_HOST or
 ; SSH_PORT_STR makes the .res count negative and fails the build.
@@ -1554,22 +1552,17 @@ srv_port:     .byte SSH_PORT_STR, 0
 ssh_user_str: .byte SSH_USER, 0
 ssh_key_d:    SSH_EMIT_KEY_D
 
+.ifndef BUILD40
+; 80-column build only: the landing screen is the display-profile chooser.
+; (The 40-column build boots straight into the login form in login.s.)
 s_menu:
     .byte $0D, $0A
     .byte "  C64SSH 0.2 - C64 Ultimate SSH", $0D, $0A
-.ifndef BUILD40
     .byte $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
     .byte "   2=80x25 green   3=80x25 amber", $0D, $0A
     .byte "   4=80x25 white", $0D, $0A
-.endif
     .byte 0
-; login_print_menu (login.s) prints the "5 = Connection settings" block here.
-.ifdef BUILD40
-; 40-column build: no display-profile chooser (40x25 colour is the only mode)
-s_menu_choice:
-    .byte $0D, $0A, $0D, $0A, "  Press any key to connect.", $0D, $0A, 0
-.else
 s_menu_choice:
     .byte $0D, $0A, "  Choice: ", 0
 .endif
@@ -1598,7 +1591,7 @@ s_tofu2:
 s_res_hdr:
     .byte $0D, $0A, 0
 s_press_key:
-    .byte $0D, $0A, $0D, $0A, "Press any key for menu.", 0
+    .byte $0D, $0A, $0D, $0A, "Press any key to continue.", 0
 s_rekey:
     .byte "Rekey not supported", 0
 s_session:
@@ -1620,15 +1613,14 @@ s_r1:
     .byte "UCI (Command Interface) not found.", $0D, $0A
     .byte "F2: enable it and the network, rerun.", $0D, $0A, 0
 s_r2:  .byte "Could not open the TCP connection.", $0D, $0A
-       .byte "Check Host/Port (5) and network.", $0D, $0A, 0
+       .byte "Check Host/Port and network.", $0D, $0A, 0
 s_r3:  .byte "Closed during handshake.", $0D, $0A, 0
 s_r4:  .byte "KEX/host key failed.", $0D, $0A
        .byte "Needs curve25519-sha256, ecdsa-sha2-nistp256,", $0D, $0A
        .byte "chacha20-poly1305@openssh.com.", $0D, $0A, 0
 s_r5:  .byte "Host key not trusted.", $0D, $0A, 0
 s_r6:  .byte "Authentication failed.", $0D, $0A
-       .byte "Password mode: check user/password.", $0D, $0A
-       .byte "Key mode: authorized_keys.", $0D, $0A, 0
+       .byte "Check user/password.", $0D, $0A, 0
 s_r7:  .byte "Could not open the channel.", $0D, $0A, 0
 s_r8:  .byte "Packet MAC check failed.", $0D, $0A, 0
 s_r9:  .byte "Protocol error / link lost.", $0D, $0A, 0

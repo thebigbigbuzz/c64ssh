@@ -28,9 +28,9 @@
 > colour and 80-column monochrome renderers, keyboard scanner, amber CRT palette
 > and config generator are implemented in assembly and complete. The client is
 > split into two PRGs to free memory — `build/c64ssh40.prg` (40×25 colour,
-> no display-profile chooser: settings block + `Press any key to connect.`)
-> and `build/c64ssh80.prg` (80×25 monochrome green/amber/white, menu keys
-> `2`/`3`/`4`) — 51,201 bytes each, built from the same sources with
+> no display-profile chooser: boots into the login form) and
+> `build/c64ssh80.prg` (80×25 monochrome green/amber/white, profile keys
+> `2`/`3`/`4` → login form) — 51,201 bytes each, built from the same sources with
 > `-D BUILD40` / `-D BUILD80`. `tests/test_client.py` runs each build in
 > `build/emu6502` against a real OpenSSH `sshd` — boot menu, profiles (incl.
 > the amber palette reprogram/restore through the mock UCI Control target),
@@ -75,6 +75,23 @@
 > unchanged. `tests/test_client.py` adds a login-UI layer and a password-auth
 > layer against a new stdlib `MockSshd` (accepted + rejected password);
 > `make clean && make test` passes.
+>
+> **Login-only UI (2026-12-29):** the connection-settings menu (`5 =`
+> Connection settings) is gone. The login form is now the 40-col build's boot
+> screen (and follows the profile chooser in the 80-col build), starting with
+> the **Host** field active; it has four fields — Host, Port, User, Password —
+> with the **Auth row removed**: authentication is password-only for now
+> (`login_init` forces `lg_method = 1`; the public-key code in `ssh_pubkey.s`
+> stays linked but hidden from the UI, and the real-sshd tests enable it with
+> a RAM-only `lg_method = 0` write). RETURN validates and connects; lone ESC
+> (RUN/STOP) does the same; C= + RUN/STOP is ignored in the form. The turbo
+> hint moved from the menu to the login form (`print_turbo_hint`). After a
+> session the 40-col build returns to the form with the fields kept, the
+> 80-col build to the profile chooser. Verified on the real C64 Ultimate: both
+> builds' boot screens, VIC state and 1000/1000 bitmap cells, KEX + TOFU,
+> public-key path (RAM-enabled) + interactive shell + `echo hello123`,
+> `Accepted publickey`; `make test` passes (emulator + real sshd + MockSshd
+> password auth).
 >
 > Real C64 Ultimate hardware validation of the display, UCI timing/fences, UCI
 > palette commands, UCI DOS, REU DMA, and `GET_RANDOM` remains pending (no C64
