@@ -23,15 +23,18 @@ Layers (some have sub-layers; see the section comments):
 
   1. Profiles (no server needed): boots each build in build/emu6502 with the
      mock UCI device and injected keyboard events and checks the terminal
-     width (`t_cols`), the menu keys and the C64 Ultimate palette state of
-     the mock Control target: the 40-col build offers only '1=40x25 colour',
-     ignores key 2 and never touches the palette; the 80-col build offers
-     '2=80x25 green / 3=80x25 amber / 4=80x25 white', ignores key 1, and
-     profile 3 must reprogram colour 7 to FF B0 00 through SET_PALETTE_COLOR
-     and selecting a non-amber profile again must restore the saved RGB.
-     Each profile then starts a connection attempt against a closed port,
-     which must fail cleanly to the result screen ("Could not open the TCP
-     connection." / "Press any key for menu.").
+     width (`t_cols`), the landing screen and the C64 Ultimate palette state
+     of the mock Control target.  The 40-col build has NO display-profile
+     chooser (40x25 colour is its only mode): its landing screen shows the
+     connection settings and 'Press any key to connect.', key 5 opens the
+     settings form, any other key connects in 40 columns and the palette is
+     never touched.  The 80-col build offers '2=80x25 green / 3=80x25 amber /
+     4=80x25 white', ignores key 1, and profile 3 must reprogram colour 7 to
+     FF B0 00 through SET_PALETTE_COLOR and selecting a non-amber profile
+     again must restore the saved RGB.  Each profile then starts a connection
+     attempt against a closed port, which must fail cleanly to the result
+     screen ("Could not open the TCP connection." / "Press any key for
+     menu.").
 
   1b. VIC-II picture (no server needed): the emulator renders the 320x200
      picture the VIC-II would show (`frame FILE`) and it must equal the
@@ -126,6 +129,12 @@ BUILD = ROOT / "build"
 EMU = BUILD / "emu6502"
 PRG40 = BUILD / "c64ssh40.prg"       # 40x25 full-colour client
 PRG80 = BUILD / "c64ssh80.prg"       # 80x25 monochrome client
+
+# Boot landing-screen markers.  The 40-col build has no display-profile
+# chooser (40x25 colour is its only mode): it shows the connection settings
+# and "Press any key to connect.".  The 80-col build shows the profile chooser.
+LAND40 = "Press any key to connect"
+CHOOSER80 = "Select display profile"
 SRC = ROOT / "src"
 CRYPTO = ROOT / "vendor" / "crypto"
 PY = sys.executable
@@ -902,15 +911,15 @@ def test_hw_checks() -> None:
 
         emu = EmuRun(prg, lbl, no_reu=True, no_turbo=True)
         t0 = time.time()
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         # The hint is printed after the menu text; wait for it explicitly
         # (wait_for returns as soon as the first matching line is in the grid).
         txt = emu.wait_for("C64U Turbo Registers", timeout=30)
         assert "Turbo off" in flatten(txt), f"missing turbo hint on the boot menu:\n{txt}"
         print(f"  PASS default C64U settings: turbo hint on the menu ({time.time() - t0:.1f}s)")
 
-        # Choosing a profile hits the REU gate before any crypto work.
-        emu.tap("1")
+        # Any key connects: it hits the REU gate before any crypto work.
+        emu.tap("space")
         emu.wait_for("Press any key for menu", timeout=60)
         txt = emu.screen_text()
         flat = flatten(txt)
@@ -920,7 +929,7 @@ def test_hw_checks() -> None:
         print(f"  PASS REU disabled: setup message, no KEX attempt ({time.time() - t0:.1f}s)")
 
         emu.tap("x")
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         emu.wait_for("C64U Turbo Registers", timeout=30)
         emu.quit()
         emu = None
@@ -948,9 +957,12 @@ def _profile_cfg(work: Path, dead_port: int) -> tuple[Path, Path, Path]:
 def test_profiles() -> None:
     """The two client builds carry only their own display profile:
 
-    * c64ssh40 (40x25 full colour): boots in 40 columns, menu offers
-      '1=40x25 colour' (no 80-column keys), key 2 is ignored, key 1 connects
-      in 40 columns to the dead port, the palette is never touched;
+    * c64ssh40 (40x25 full colour): boots in 40 columns with NO
+      display-profile chooser (no 'Select display profile', no '1=40x25', no
+      'Choice:'), landing screen shows the connection settings and 'Press any
+      key to connect.'; key 5 opens the settings form without connecting,
+      any other key connects in 40 columns to the dead port, the palette is
+      never touched;
     * c64ssh80 (80x25 monochrome): boots in 80 columns with '2=80x25 green /
       3=80x25 amber / 4=80x25 white' (no key 1), key 3 turns C64 colour 7
       into FF B0 00 via SET_PALETTE_COLOR, leaving amber restores it."""
@@ -963,41 +975,50 @@ def test_profiles() -> None:
 
         emu = EmuRun(prg, lbl)
         t0 = time.time()
-        txt = emu.wait_for("Select display profile", timeout=60)
+        txt = emu.wait_for(LAND40, timeout=60)
         assert "C64SSH 0.2" in txt
-        # The hint would be printed right after "Choice: "; give the client a
-        # moment to finish printing the menu before checking it is absent.
+        # The turbo hint would be printed after the landing text; give the
+        # client a moment to finish printing before checking it is absent.
         time.sleep(0.1)
         assert "Turbo off" not in flatten(emu.screen_text()), \
             f"turbo hint shown although $D031 is writable:\n{emu.screen_text()}"
         assert emu.byte("t_cols") == 40, "40-col build must boot in 40 columns"
         menu = emu.screen_text()
-        assert "1=40x25 colour" in menu, menu
+        assert "Select display profile" not in menu, menu
+        assert "1=40x25" not in menu, menu
         assert "2=80x25" not in menu and "3=80x25" not in menu, menu
+        assert "Choice:" not in menu, menu
         assert "5 = Connection settings" in menu, menu
+        assert "Host:     127.0.0.1" in menu, menu
+        assert f"Port:     {dead_port}" in menu, menu
         pal = emu.palette()
         assert palette_entry(pal, PALETTE_INDEX_YELLOW) == PALETTE_YELLOW_DEFAULT, \
             f"unexpected default palette: {pal.hex()}"
-        print(f"  PASS 40-col build: menu 1=40x25 colour only, 40 columns, "
-              f"stock palette ({time.time() - t0:.1f}s)")
+        print(f"  PASS 40-col build: no profile chooser, settings + connect prompt, "
+              f"40 columns, stock palette ({time.time() - t0:.1f}s)")
 
-        # key 2 (80-column green in the old single build) does nothing here
-        emu.tap("2")
-        time.sleep(0.5)
-        assert emu.byte("t_cols") == 40
-        assert "Select display profile" in emu.screen_text(), \
-            "key 2 must be ignored by the 40-col build"
-        print("  PASS 40-col build: 80-column key 2 ignored")
+        # key 5 opens the settings form and does not connect or change columns
+        emu.tap("5")
+        emu.wait_for("RUN/STOP back", timeout=20)
+        assert emu.byte("t_cols") == 40, "settings screen is still 40 columns"
+        assert palette_entry(emu.palette(), PALETTE_INDEX_YELLOW) == \
+            PALETTE_YELLOW_DEFAULT, "opening settings must not touch the palette"
+        emu.tap("runstop")
+        emu.wait_for(LAND40, timeout=20)
+        print("  PASS 40-col build: key 5 opens settings, RUN/STOP returns without connecting")
 
-        emu.tap("1")
+        # any other key connects at once, in 40 columns, to the dead port
+        emu.tap("space")
         emu.wait_for("Could not open the TCP connection", timeout=120)
         emu.wait_for("Press any key for menu", timeout=30)
-        assert emu.byte("t_cols") == 40, "profile 1 is 40 columns"
+        assert emu.byte("t_cols") == 40, "40-col build connects in 40 columns"
         assert palette_entry(emu.palette(), PALETTE_INDEX_YELLOW) == \
             PALETTE_YELLOW_DEFAULT, "40-col build must not reprogram the palette"
         emu.tap("x")
-        emu.wait_for("Select display profile", timeout=60)
-        print(f"  PASS 40-col build: profile 1 connects in 40 columns ({time.time() - t0:.1f}s)")
+        emu.wait_for(LAND40, timeout=60)
+        assert "Select display profile" not in emu.screen_text()
+        print(f"  PASS 40-col build: any key connects in 40 columns, result returns to "
+              f"the landing screen ({time.time() - t0:.1f}s)")
         emu.quit()
         emu = None
 
@@ -1006,7 +1027,7 @@ def test_profiles() -> None:
         prg, lbl = build_client(cfg, work / "build80", "80")
         emu = EmuRun(prg, lbl)
         t1 = time.time()
-        txt = emu.wait_for("Select display profile", timeout=60)
+        txt = emu.wait_for(CHOOSER80, timeout=60)
         assert "C64SSH 0.2" in txt
         assert emu.byte("t_cols") == 80, "80-col build must boot in 80 columns"
         menu = emu.screen_text()
@@ -1145,7 +1166,7 @@ def _ui_set_login(emu: EmuRun, user: str, password: str) -> None:
     assert emu.dump(emu.labels["lg_pass"], len(password) + 1) == \
         password.encode() + b"\x00"
     emu.tap("return")
-    emu.wait_for("Select display profile", timeout=20)
+    emu.wait_for(LAND40, timeout=20)
 
 
 def _password_row_mask(emu: EmuRun) -> str | None:
@@ -1373,8 +1394,9 @@ def test_vic_display() -> None:
     $D016=$08, $D018=$18, VIC bank 0, bitmap stored character-major (8
     contiguous bytes per cell).
 
-    40-col colour build: menu (only '1=40x25 colour'), bitmap layout pinned
-    byte for byte, result screen readable on the VIC.
+    40-col colour build: landing screen (no profile chooser: settings +
+    'Press any key to connect.'), bitmap layout pinned byte for byte,
+    result screen readable on the VIC.
     80-col monochrome build: green menu, then profiles 2/3/4 (green/amber/
     white) with the screen matrix set to the theme, amber palette FF B0 00
     and colour-7 pixels; every screen decodes to the readable text."""
@@ -1386,7 +1408,7 @@ def test_vic_display() -> None:
         prg, lbl = build_client(cfg, work / "build40", "40")
 
         emu = EmuRun(prg, lbl)
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         emu.wait_for("5 = Connection settings", timeout=30)
         # VIC mode registers: hires bitmap, display on, 25 rows; 40 columns,
         # hires; screen $0400, bitmap $2000; VIC bank 0 (CIA2 DD00 bits 0-1)
@@ -1397,11 +1419,13 @@ def test_vic_display() -> None:
         frame = _vic_settle(emu)
         txt = "\n".join(_vic_text(emu, frame))
         assert "C64SSH 0.2" in txt, f"menu title not readable on the VIC picture:\n{txt}"
-        assert "Select display profile" in txt, f"menu not readable on the VIC picture:\n{txt}"
-        assert "1=40x25 colour" in txt, \
-            f"40-col profile line missing on the VIC picture:\n{txt}"
-        assert "2=80x25" not in txt, \
-            f"80-col profile line on the 40-col build's VIC picture:\n{txt}"
+        assert LAND40 in txt, f"connect prompt missing on the VIC picture:\n{txt}"
+        assert "Select display profile" not in txt, \
+            f"profile chooser on the 40-col build's VIC picture:\n{txt}"
+        assert "1=40x25" not in txt and "2=80x25" not in txt, \
+            f"profile line on the 40-col build's VIC picture:\n{txt}"
+        assert "Choice:" not in txt, \
+            f"chooser prompt on the 40-col build's VIC picture:\n{txt}"
         assert "5 = Connection settings" in txt, \
             f"settings line missing on the VIC picture:\n{txt}"
         assert "Host:     127.0.0.1" in txt, \
@@ -1435,9 +1459,9 @@ def test_vic_display() -> None:
             "a character; got " + got[:32].hex() + " want " + bytes(want)[:32].hex())
         print("  PASS bitmap layout: cell = 8 contiguous bytes (character-major)")
 
-        # Key 1 connects in 40 columns to the dead port; the result screen is
-        # readable on the VIC picture and returns to the menu.
-        emu.tap("1")
+        # Any key connects in 40 columns to the dead port; the result screen is
+        # readable on the VIC picture and returns to the landing screen.
+        emu.tap("space")
         emu.wait_for("Could not open the TCP connection", timeout=180)
         emu.wait_for("Press any key for menu", timeout=30)
         assert emu.byte("t_cols") == 40, "40-col build stays in 40 columns"
@@ -1448,9 +1472,9 @@ def test_vic_display() -> None:
         assert "Press any key for menu" in txt, txt
         print("  PASS 40-col result screen: VIC picture matches the terminal")
         emu.tap("x")
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         frame = _vic_settle(emu)
-        assert "Select display profile" in "\n".join(_vic_text(emu, frame))
+        assert LAND40 in "\n".join(_vic_text(emu, frame))
         emu.quit()
         emu = None
 
@@ -1458,7 +1482,7 @@ def test_vic_display() -> None:
         cfg, _, _ = _profile_cfg(work / "b", dead_port)
         prg, lbl = build_client(cfg, work / "build80", "80")
         emu = EmuRun(prg, lbl)
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(CHOOSER80, timeout=60)
         emu.wait_for("5 = Connection settings", timeout=30)
         assert emu.byte("t_cols") == 80, "80-col build boots in 80 columns"
         frame = _vic_settle(emu)
@@ -1535,7 +1559,7 @@ def test_cpu_port_banking() -> None:
         prg, lbl = build_client(cfg, work / "build")
 
         emu = EmuRun(prg, lbl)
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         emu.wait_for("5 = Connection settings", timeout=30)
         port = emu.dump(0x0001, 1)[0]
         assert port == 0x35, (
@@ -1543,7 +1567,7 @@ def test_cpu_port_banking() -> None:
             "HIRAM=0, CHAREN=1): $34 makes $D000-$DFFF plain RAM on a real "
             "C64/C64U, so the VIC, CIA1, REU and UCI are unreachable")
         frame = _vic_settle(emu)
-        assert "Select display profile" in "\n".join(_vic_text(emu, frame))
+        assert LAND40 in "\n".join(_vic_text(emu, frame))
         print("  PASS boot stub leaves $01 = $35: VIC picture and keys are live")
 
         # Hide the I/O area like an $01 = $34 stub would, and park "no key
@@ -1558,7 +1582,7 @@ def test_cpu_port_banking() -> None:
         emu.send("poke d011 0b")        # text mode, display off -> RAM only
         time.sleep(0.2)
         frame = _vic_settle(emu)
-        assert "Select display profile" in "\n".join(_vic_text(emu, frame)), \
+        assert LAND40 in "\n".join(_vic_text(emu, frame)), \
             "with $01 = $34 a write to $D011 still reached the VIC"
         print("  PASS $01 = $34 hides I/O: VIC writes dropped, CIA1 keys ignored")
 
@@ -1598,7 +1622,7 @@ def test_login_ui() -> None:
         prg, lbl = build_client(cfg, work / "build")
 
         emu = EmuRun(prg, lbl)
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         emu.wait_for("5 = Connection settings", timeout=30)
         raw = emu.screen_text()
         assert "Host:     127.0.0.1" in raw, raw
@@ -1682,9 +1706,9 @@ def test_login_ui() -> None:
         time.sleep(0.05)
         print("  PASS cursor up selects the previous field")
 
-        # --- RETURN saves and returns to the menu -------------------------
+        # --- RETURN saves and returns to the landing screen ---------------
         emu.tap("return")
-        emu.wait_for("Select display profile", timeout=20)
+        emu.wait_for(LAND40, timeout=20)
         time.sleep(0.1)
         raw = emu.screen_text()
         assert "User:     cfgusx" in raw, raw
@@ -1700,8 +1724,8 @@ def test_login_ui() -> None:
                     f"down to field {f}")
         _ui_tap(emu, "del", lambda: plen() == 6, "DEL in Password")
         _ui_wait(emu, lambda: _password_row_mask(emu) == "******", "6-star mask")
-        emu.tap("runstop")                  # lone ESC: back to the menu
-        emu.wait_for("Select display profile", timeout=20)
+        emu.tap("runstop")                  # lone ESC: back to the landing screen
+        emu.wait_for(LAND40, timeout=20)
         time.sleep(0.1)
         assert emu.byte("lg_method") == 1, "RUN/STOP must keep the auth method"
         assert emu.dump(emu.labels["lg_pass"], 8) == b"s3cret\x00\x00"
@@ -1830,7 +1854,7 @@ def test_server_ui() -> None:
         prg, lbl = build_client(cfg, work / "build")
 
         emu = EmuRun(prg, lbl)
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         emu.wait_for("5 = Connection settings", timeout=30)
         raw = emu.screen_text()
         assert "Host:     127.0.0.1" in raw, raw
@@ -1858,7 +1882,7 @@ def test_server_ui() -> None:
         emu.tap("return")
         emu.wait_for("! Port 1-65535", timeout=20)
         assert emu.byte("lg_field") == 1, "form must stay on the Port field"
-        assert "Select display profile" not in emu.screen_text(), \
+        assert LAND40 not in emu.screen_text(), \
             "invalid port must not close the form"
         assert emu.dump(emu.labels["srv_port_num"], 2) == \
             dead_port.to_bytes(2, "little"), \
@@ -1880,7 +1904,7 @@ def test_server_ui() -> None:
         emu.tap("return")
         emu.wait_for("! Bad IP", timeout=20)
         assert emu.byte("lg_field") == 0, "form must stay on the Host field"
-        assert "Select display profile" not in emu.screen_text(), \
+        assert LAND40 not in emu.screen_text(), \
             "bad host must not close the form"
         assert emu.dump(emu.labels["srv_host"], 8) == b"10.0.0.\x00"
         print("  PASS Host '10.0.0.' rejected: '! Bad IP', form stays open")
@@ -1896,7 +1920,7 @@ def test_server_ui() -> None:
         # --- set the real target (probe.host:probe.port) and save ----------
         _ui_set_field(emu, "srv_host", 16, probe.host)
         emu.tap("return")
-        emu.wait_for("Select display profile", timeout=20)
+        emu.wait_for(LAND40, timeout=20)
         time.sleep(0.1)
         raw = emu.screen_text()
         assert f"Host:     {probe.host}" in raw, raw
@@ -1911,7 +1935,7 @@ def test_server_ui() -> None:
               f"menu + srv_host/srv_port/srv_port_num updated")
 
         # --- the next connection attempt uses the edited target -----------
-        emu.tap("1")                       # 40-col profile connects at once
+        emu.tap("space")                   # any key connects at once (40-col)
         emu.wait_for(f"Server: {probe.host}:{probe.port}", timeout=60)
         print(f"  PASS connection header shows Server: {probe.host}:{probe.port}")
         emu.wait_for("Closed during handshake", timeout=120)
@@ -1923,12 +1947,12 @@ def test_server_ui() -> None:
               f"{probe.port}); client sent its SSH banner")
 
         emu.tap("x")
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         time.sleep(0.1)
         raw = emu.screen_text()
         assert f"Host:     {probe.host}" in raw, raw
         assert f"Port:     {probe.port}" in raw, raw
-        print("  PASS edited host/port persist on the menu after a session")
+        print("  PASS edited host/port persist on the landing screen after a session")
 
         emu.quit()
         emu = None
@@ -1969,7 +1993,7 @@ def test_password_auth() -> None:
         prg, lbl = build_client(cfg, work / "build")
 
         emu = EmuRun(prg, lbl)
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         _ui_open_login(emu)
         _ui_set_login(emu, "alice", "s3cret!")
         time.sleep(0.1)
@@ -1977,7 +2001,7 @@ def test_password_auth() -> None:
         assert "User: alice" in flat and "Auth: password" in flat, emu.screen_text()
 
         t0 = time.time()
-        emu.tap("1")                       # 40-col profile connects at once
+        emu.tap("space")                   # any key connects at once (40-col)
         emu.wait_for("Trust this host key?", timeout=240)
         assert emu.dump(emu.labels["pubkey_blob_len"], 2) == b"\x00\x00", \
             "password mode must not derive C64SSH's public key"
@@ -2014,7 +2038,7 @@ def test_password_auth() -> None:
         emu.wait_for("Disconnected", timeout=60)
         assert "Press any key for menu" in flatten(emu.screen_text())
         emu.tap("x")
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         time.sleep(0.1)
         assert "User: alice" in flatten(emu.screen_text()), emu.screen_text()
         emu.quit()
@@ -2043,10 +2067,10 @@ def test_password_auth() -> None:
         prg, lbl = build_client(cfg, work / "build")
 
         emu = EmuRun(prg, lbl)
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         _ui_open_login(emu)
         _ui_set_login(emu, "alice", "s3cret!")
-        emu.tap("1")
+        emu.tap("space")
         emu.wait_for("Trust this host key?", timeout=240)
         emu.tap("y")
         emu.wait_for("Authentication failed.", timeout=240)
@@ -2056,7 +2080,7 @@ def test_password_auth() -> None:
         assert emu.byte("err_code") == 0   # result code is shown, not latched
         assert mock.auth_requests and mock.auth_requests[0]["method"] == b"password"
         emu.tap("x")
-        emu.wait_for("Select display profile", timeout=60)
+        emu.wait_for(LAND40, timeout=60)
         emu.quit()
         emu = None
         mock.stop()
@@ -2105,8 +2129,8 @@ def cache_attempt(prg: Path, lbl: Path, work: Path, name: str,
     emu = EmuRun(prg, lbl, reu_load=reu_load,
                  reu_save=(REU_BANK2, REU_BANK2_SIZE, saved_path))
     try:
-        emu.wait_for("Select display profile", timeout=60)
-        emu.tap("1")
+        emu.wait_for(LAND40, timeout=60)
+        emu.tap("space")
         # Wait for a cache decision (or an old/broken client reaching the
         # result screen) before show_result clears the progress display.
         emu.wait_until(
@@ -2200,18 +2224,18 @@ def test_e2e() -> None:
         emu = EmuRun(prg, lbl)
         t0 = time.time()
 
-        # 1. boot menu, 40-column colour build
-        txt = emu.wait_for("Select display profile", timeout=60)
+        # 1. boot landing screen, 40-col colour build (no profile chooser)
+        txt = emu.wait_for(LAND40, timeout=60)
         assert "C64SSH 0.2" in txt
-        assert "1=40x25 colour" in txt
+        assert "Select display profile" not in txt and "1=40x25" not in txt
         assert emu.byte("t_cols") == 40
-        print(f"  PASS boot menu ({time.time() - t0:.1f}s)")
+        print(f"  PASS boot landing screen: no profile chooser ({time.time() - t0:.1f}s)")
 
-        # 2. choose profile 1 = 40x25 colour; the client connects immediately
-        emu.tap("1")
+        # 2. any key connects at once, in 40 columns
+        emu.tap("space")
         emu.wait_until(lambda: emu.byte("t_cols") == 40,
                        "40-column profile", timeout=30)
-        print(f"  PASS profile 1 -> 40 columns ({time.time() - t0:.1f}s)")
+        print(f"  PASS any key connects in 40 columns ({time.time() - t0:.1f}s)")
 
         # 3. connect: KEX + TOFU prompt
         txt = emu.wait_for("Trust this host key?", timeout=300)
@@ -2250,11 +2274,12 @@ def test_e2e() -> None:
         assert "Press any key for menu" in flatten(txt)
         print(f"  PASS disconnect -> result screen ({time.time() - t0:.1f}s)")
 
-        # 7. the result screen returns to the menu
+        # 7. the result screen returns to the landing screen
         emu.tap("x")
-        txt = emu.wait_for("Select display profile", timeout=60)
+        txt = emu.wait_for(LAND40, timeout=60)
         assert "C64SSH 0.2" in txt
-        print(f"  PASS result -> menu ({time.time() - t0:.1f}s)")
+        assert "Select display profile" not in txt
+        print(f"  PASS result -> landing screen ({time.time() - t0:.1f}s)")
 
         # 8. sshd log should show a successful publickey login
         log = server.wait_log("Accepted publickey", timeout=10)

@@ -13,15 +13,16 @@ REST API (firmware 1.2.1: `machine:readmem`, `machine:input`,
      an ssh_config.inc pointing at it;
   2. POSTs c64ssh40.prg to `runners:run_prg` (the device resets, DMA-loads
      and runs it - no menu, no SD card file needed);
-  3. reads the 40-column boot menu back out of the C64's memory ($E000
+  3. reads the 40-column landing screen back out of the C64's memory ($E000
      terminal grid) and checks the VIC-II state: D011=$3B (hires bitmap),
      D016 40 columns / hires, D018 matrix $0400 bitmap $2000, DD00 VIC bank
      0, matrix $F0, and **all 1000 hires bitmap cells against font8,
      character-major** (bitmap + row*320 + col*8 + py) - the layout bug that
-     only showed on real hardware; the menu offers only '1=40x25 colour';
-  4. taps 1, accepts the TOFU host-key prompt with y, waits for the
-     interactive shell, types `echo hello123` and requires a screen line that
-     is exactly `hello123`;
+     only showed on real hardware; the 40-col build has no display-profile
+     chooser (settings block + 'Press any key to connect.');
+  4. taps space (any key connects), accepts the TOFU host-key prompt with y,
+     waits for the interactive shell, types `echo hello123` and requires a
+     screen line that is exactly `hello123`;
   5. runs c64ssh80.prg: boot menu at 80 columns (matrix $D0 green, menu keys
      2 green / 3 amber / 4 white), taps 3 (amber), matrix $70, the same
      TOFU + public-key auth + `echo hello123`;
@@ -359,26 +360,31 @@ def main() -> int:
         labels = dict(tc.parse_labels(lbl40))
         t0 = time.time()
         dev.run_prg(prg40.read_bytes())
-        wait_for(dev, labels, "Select display profile", timeout=180)
+        wait_for(dev, labels, tc.LAND40, timeout=180)
         cols, rows = screen(dev, labels)
         assert cols == 40, f"40-col boot menu is {cols} columns, want 40"
         assert any("C64SSH 0.2" in r for r in rows), "\n".join(rows)
-        assert any("1=40x25 colour" in r for r in rows), "\n".join(rows)
+        # 40-col build: no display-profile chooser, just settings + connect
+        assert any(tc.LAND40 in r for r in rows), "\n".join(rows)
+        assert not any("Select display profile" in r for r in rows), "\n".join(rows)
+        assert not any("1=40x25" in r for r in rows), "\n".join(rows)
         assert not any("2=80x25" in r for r in rows), "\n".join(rows)
+        assert not any("Choice:" in r for r in rows), "\n".join(rows)
         # runtime-editable server address block: shows the compiled defaults
         assert any("5 = Connection settings" in r for r in rows), "\n".join(rows)
         assert any(f"Host:     {lan_ip}" in r for r in rows), "\n".join(rows)
         assert any(f"Port:     {server.port}" in r for r in rows), "\n".join(rows)
-        print(f"  PASS 40-col boot menu on the real C64U: 1=40x25 colour only, "
-              f"Host {lan_ip} / Port {server.port} ({time.time() - t0:.1f}s)")
+        print(f"  PASS 40-col landing screen on the real C64U: no profile chooser, "
+              f"settings + connect prompt, Host {lan_ip} / Port {server.port} "
+              f"({time.time() - t0:.1f}s)")
 
         check_vic_and_bitmap(dev, labels)
 
-        # key 1 = 40-col colour -> the client connects at once
-        dev.tap("1")
+        # any key connects at once, in 40x25 colour
+        dev.tap("space")
         wait_for(dev, labels, "Trust this host key?", timeout=300)
         cols, _ = screen(dev, labels)
-        assert cols == 40, f"40-col profile is {cols} columns, want 40"
+        assert cols == 40, f"40-col connection is {cols} columns, want 40"
         assert "SHA256:" in tc.flatten(screen_text(dev, labels))
         print(f"  PASS 40-col colour + KEX (stock KEXINIT) + TOFU prompt "
               f"({time.time() - t0:.1f}s)")

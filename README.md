@@ -47,7 +47,9 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
     format/library-version metadata and a SHA-256 integrity check. A valid
     table survives a warm PRG reload and skips the ~32 s rebuild; zeroed,
     stale, garbage, or corrupted contents fall back to rebuilding.
-  - Features: **40×25 full-colour** (`c64ssh40`, menu `1`) and **80×25
+  - Features: **40×25 full-colour** (`c64ssh40` — no display-profile chooser:
+    its landing screen shows the Connection settings and `Press any key to
+    connect.`, `5` opens the settings, any other key connects) and **80×25
     monochrome** green / amber CRT / white (`c64ssh80`, menu `2`/`3`/`4`),
     amber palette override via UCI Control (`FF B0 00`, restored on leaving
     amber, 80-col build only), `curve25519-sha256` KEX (server KEXINIT is
@@ -174,11 +176,12 @@ off by default; see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)):
 
 Run `build/c64ssh40.prg` (40×25 colour) or `build/c64ssh80.prg` (80×25
 monochrome) from the file browser, optionally configure the server
-and login with `5` (Connection settings), pick the profile (`1` in the
-40-col build; `2` green / `3` amber / `4` white in the 80-col build),
-accept the TOFU fingerprint
+and login with `5` (Connection settings); the 40-col build has no
+profile chooser — any other key connects at once in 40×25 colour — while
+the 80-col build asks for a profile (`2` green / `3` amber / `4` white).
+Then accept the TOFU fingerprint
 with `Y`, and use the shell; `C=` + `RUN/STOP` disconnects and any key returns
-to the menu. The client checks these settings
+to the landing screen. The client checks these settings
 itself: a missing turbo mode adds a hint to the boot menu, and a disabled REU
 stops the connection with the exact menu steps instead of failing inside KEX.
 See [docs/CLIENT.md](docs/CLIENT.md) for the architecture, memory map, keyboard
@@ -229,12 +232,15 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   (`$D031` reads `$FF`) and `--no-reu` (`$DF00`–`$DF0A` open bus), checks the
   turbo hint on the boot menu and the REU-disabled setup message after a
   profile is chosen (the client must not attempt KEX without a REU).
-  **Profiles layer** (no server): boots each build to its menu — the 40-col
-  build offers only `1=40x25 colour`, ignores key `2`, connects in 40 columns
-  and never touches the palette; the 80-col build offers `2/3/4`, ignores
-  key `1`, boots in 80 columns green — and checks `t_cols`, the mock
-  Control-target palette (colour 7 → `FF B0 00` on profile 3, restored when
-  leaving amber), plus the failed-connection result screen. **Connection settings layer** (no server): menu
+  **Profiles layer** (no server): boots each build to its landing screen —
+  the 40-col build has **no display-profile chooser** (no `Select display
+  profile`, no `1=40x25 colour`, no `Choice:`; it shows the settings block and
+  `Press any key to connect.`), key `5` opens the settings form without
+  connecting, any other key connects in 40 columns and the palette is never
+  touched; the 80-col build offers `2/3/4`, ignores key `1`, boots in 80
+  columns green — and checks `t_cols`, the mock Control-target palette
+  (colour 7 → `FF B0 00` on profile 3, restored when leaving amber), plus the
+  failed-connection result screen. **Connection settings layer** (no server): menu
   `5` opens the form; DEL + typing edit the user name, SPACE toggles Auth to
   `password`, the typed password shows only as `*******`, cursor up/down moves
   between fields, RETURN saves to the menu, RUN/STOP keeps the edits.
@@ -247,9 +253,9 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   **VIC display layer** (no server): `build/emu6502` models the VIC-II at
   picture level (`$D011`/`$D016`/`$D018`/`$DD00` and a `frame FILE` command
   that renders the 320×200 hires bitmap the chip would fetch), and the test
-  asserts that picture — every pixel of the 40-col build's menu and result
-  screen and of the 80-col build's green/amber/white screens — equals the
-  terminal model and decodes back to
+  asserts that picture — every pixel of the 40-col build's landing screen and
+  result screen and of the 80-col build's green/amber/white screens — equals
+  the terminal model and decodes back to
   the readable screen text.  This is what catches bitmap-layout bugs: a VIC-II
   hires cell is 8 contiguous bytes, `bitmap + row*320 + col*8 + py` (the chip
   reuses its character fetch), not 40 bytes per pixel row - that scrambles

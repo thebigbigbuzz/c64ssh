@@ -6,10 +6,10 @@ only the renderer, font and terminal grid it needs and the freed memory is
 available to the rest of the client (the single-binary build left 3 bytes
 free in BANK and none in HIGH):
 
-| PRG | Display | Font | Grid | Menu profile keys |
+| PRG | Display | Font | Grid | Landing screen |
 |---|---|---|---|---|
-| `build/c64ssh40.prg` | 40×25 **full colour** (16 fg × 16 bg per cell) | 8×8 | 1000 cells × (chars, attr, colour) | `1` (and `5` settings) |
-| `build/c64ssh80.prg` | 80×25 **monochrome** green / amber CRT / white | 4×8 | 2000 cells × (chars, attr) | `2` green, `3` amber, `4` white (and `5` settings) |
+| `build/c64ssh40.prg` | 40×25 **full colour** (16 fg × 16 bg per cell) | 8×8 | 1000 cells × (chars, attr, colour) | **no profile chooser**: settings block + `Press any key to connect.` (`5` settings, any other key connects) |
+| `build/c64ssh80.prg` | 80×25 **monochrome** green / amber CRT / white | 4×8 | 2000 cells × (chars, attr) | profile chooser `2` green, `3` amber, `4` white (+ `5` settings) |
 
 Both builds share the protocol code and features: `curve25519-sha256` key
 exchange, `ecdsa-sha2-nistp256` host-key verification (trust-on-first-use),
@@ -169,17 +169,24 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    80-col build only: probe UCI Control palette support and save colour 7 —
    `kbd_init`, `login_init`
    (copy `SSH_USER` to the editable `auth_user`, parse the default
-   `SSH_PORT_STR` into `srv_port_num`, default method public key), menu.
-2. **Menu** (`Select display profile`): the 40-col build offers `1` = 40×25
-   colour only; the 80-col build offers `2` = 80×25 green, `3` = 80×25 amber,
-   `4` = 80×25 white. Both offer `5` = **Connection settings**
-   (the block under the profiles shows the current `Host:`, `Port:`, `User:`,
-   `Auth:` and `Password:`), plus the turbo hint when applicable. Selecting a
-   profile sets the renderer profile (in the 80-col build: applies / releases
-   the amber palette; the 40-col build never touches the palette) and starts
-   the connection immediately to the current `srv_host` /
-   `srv_port_num` (the `Server: host:port` header is printed first). Keys
-   that belong to the other build are ignored.
+   `SSH_PORT_STR` into `srv_port_num`, default method public key), landing
+   screen.
+2. **Landing screen**: both builds show the title, the `5 = Connection
+   settings` block (current `Host:`, `Port:`, `User:`, `Auth:`,
+   `Password:`) and the turbo hint when applicable.
+   * **40-col build**: 40×25 colour is its only display mode, so there is
+     **no display-profile chooser** — nothing to pick. The screen ends with
+     `Press any key to connect.`: `5` opens the settings form, any other
+     key connects at once in 40×25 colour (a cursor/function-key escape
+     sequence is swallowed, not treated as a key press). The palette is
+     never touched.
+   * **80-col build**: the profile chooser `2` = 80×25 green, `3` = 80×25
+     amber, `4` = 80×25 white (`Choice:`). Picking one sets the renderer
+     profile (applies / releases the amber palette) and connects at once;
+     other keys are ignored.
+
+   Connecting prints the `Server: host:port` header first. After a result
+   screen any key returns to the landing screen.
 
    **Connection settings screen (`5`)**: a five-field form — `Host:` (server
    IPv4 address, up to 15 chars, digits and `.`), `Port:` (digits only, up
@@ -285,7 +292,7 @@ Each build carries only its own profile(s):
 
 | Build | Key | Profile | Grid | Glyph | Colour |
 |---|---|---|---|---|---|
-| `c64ssh40` | `1` | Full colour | 40×25 | 8×8 | 16 foreground × 16 background per cell |
+| `c64ssh40` | any key | Full colour | 40×25 | 8×8 | 16 foreground × 16 background per cell |
 | `c64ssh80` | `2` | Monochrome green | 80×25 | 4×8 | one screen-wide theme `$D0` |
 | `c64ssh80` | `3` | Monochrome amber | 80×25 | 4×8 | theme `$70` + UCI palette colour 7 → `FF B0 00` |
 | `c64ssh80` | `4` | Monochrome white | 80×25 | 4×8 | one screen-wide theme `$F0` |
@@ -432,10 +439,10 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   layer** (no server): the emulator's
   picture-level VIC-II model (`$D011`/`$D016`/`$D018`/`$DD00`; `frame FILE`
   renders the 320×200 hires bitmap a real chip would fetch) must produce the
-  terminal screen pixel for pixel for the 40-column colour build's menu and
-  result screen and the 80-col build's green/amber/white profiles, and the
-  picture must decode back to the readable text (catches bitmap layout / VIC
-  mode errors).
+  terminal screen pixel for pixel for the 40-column colour build's landing
+  screen (no profile chooser) and result screen and the 80-col build's
+  green/amber/white profiles, and the picture must decode back to the
+  readable text (catches bitmap layout / VIC mode errors).
   **Hardware checks layer** (no server): boots the
   client with `--no-turbo --no-reu` (a default C64U: `$D031` reads `$FF`,
   `$DF00`–`$DF0A` read `$FF` and ignore writes), checks the turbo hint on the
@@ -466,12 +473,14 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   channel data is echoed back, and that a rejected password ends on the
   `Authentication failed.` result screen.
   **Profiles layer** (no server): boots each build with the mock UCI device.
-  `c64ssh40`: boots in 40 columns, menu offers only `1=40x25 colour`, key `2`
-  is ignored, key `1` connects in 40 columns and the palette is never touched.
-  `c64ssh80`: boots in 80 columns green, menu offers `2`/`3`/`4`, key `1` is
-  ignored, key `3` sets colour 7 to `FF B0 00` via `SET_PALETTE_COLOR` and
-  leaving amber restores the stock RGB. A failed connection shows the result
-  screen.
+  `c64ssh40`: boots in 40 columns with **no display-profile chooser** (no
+  `Select display profile`, `1=40x25` or `Choice:` on screen; it shows the
+  settings block and `Press any key to connect.`); key `5` opens the settings
+  form without connecting, any other key connects in 40 columns and the
+  palette is never touched. `c64ssh80`: boots in 80 columns green, menu
+  offers `2`/`3`/`4`, key `1` is ignored, key `3` sets colour 7 to
+  `FF B0 00` via `SET_PALETTE_COLOR` and leaving amber restores the stock
+  RGB. A failed connection shows the result screen.
   **REU cache layer** (no server): `--reu-load` / `--reu-save` preserve the
   real bank-2 bytes between client runs. Cold zeroed REU, a valid warm cache,
   stale library metadata, deterministic garbage, and table corruption with a

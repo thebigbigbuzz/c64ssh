@@ -231,8 +231,15 @@ menu_loop:
     cmp #'5'
     beq @login
 .ifdef BUILD40
-    cmp #'1'              ; BUILD40: 1 = 40x25 colour
-    bne @key
+    ; 40-column build: 40x25 colour is the only display mode, so the landing
+    ; screen has no profile chooser - any other key connects straight away.
+    cmp #$1B              ; ESC (RUN/STOP, cursor/function keys): swallow the
+    bne @connect          ; rest of the escape sequence, keep waiting
+@drain:
+    jsr kbd_get
+    bcs @drain
+    jmp @key
+@connect:
     lda #0
 .else
     cmp #'2'              ; BUILD80: 2/3/4 = 80x25 green/amber/white
@@ -1549,19 +1556,23 @@ ssh_key_d:    SSH_EMIT_KEY_D
 
 s_menu:
     .byte $0D, $0A
-    .byte "  C64SSH 0.2 - C64 Ultimate SSH", $0D, $0A, $0D, $0A
-.ifdef BUILD40
-    .byte "  Select display profile:", $0D, $0A, $0D, $0A
-    .byte "   1=40x25 colour", $0D, $0A
-.else
+    .byte "  C64SSH 0.2 - C64 Ultimate SSH", $0D, $0A
+.ifndef BUILD40
+    .byte $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
     .byte "   2=80x25 green   3=80x25 amber", $0D, $0A
     .byte "   4=80x25 white", $0D, $0A
 .endif
     .byte 0
 ; login_print_menu (login.s) prints the "5 = Connection settings" block here.
+.ifdef BUILD40
+; 40-column build: no display-profile chooser (40x25 colour is the only mode)
+s_menu_choice:
+    .byte $0D, $0A, $0D, $0A, "  Press any key to connect.", $0D, $0A, 0
+.else
 s_menu_choice:
     .byte $0D, $0A, "  Choice: ", 0
+.endif
 s_hdr:
     .byte $0D, $0A, "Server: ", 0
 s_connecting:

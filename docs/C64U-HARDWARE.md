@@ -243,13 +243,14 @@ Real-hardware verification done this way (`make test-hw`, both client builds,
 against a **stock-config** OpenSSH 10.5 sshd on the LAN — ed25519 + ecdsa +
 rsa host keys, no algorithm pinning):
 
-- **c64ssh40.prg** (40×25 colour): boot menu at 40 columns showing only
-  `1=40x25 colour` plus `5 = Connection settings` and the compiled Host/Port
+- **c64ssh40.prg** (40×25 colour): landing screen at 40 columns with **no
+  profile chooser** — title, `5 = Connection settings` with the compiled
+  Host/Port, `Press any key to connect.`
   (VIC `D011=$3B`, `D018=$19` read back = `$18 | 1`, `DD00=$97` → bank 0,
   `D031=$8F` turbo accepted, matrix `$F0` + `0x0F` cursor, all 1000 bitmap
-  cells == `font8` character-major); `1` → KEX + TOFU prompt ≈ 30 s after
-  boot; `y` → public-key auth → interactive shell at ≈ 32 s; `echo hello123`
-  output at ≈ 38 s; sshd log `Accepted publickey`.
+  cells == `font8` character-major); any key (space) → KEX + TOFU prompt
+  ≈ 30 s after boot; `y` → public-key auth → interactive shell at ≈ 32 s;
+  `echo hello123` output at ≈ 38 s; sshd log `Accepted publickey`.
 - **c64ssh80.prg** (80×25 monochrome): boot menu at 80 columns (matrix `$D0`
   green, keys `2=80x25 green / 3=80x25 amber / 4=80x25 white`); `3` → matrix
   `$70` amber, KEX + TOFU prompt ≈ 30 s; public-key auth + shell ≈ 33 s;
@@ -270,9 +271,10 @@ with `K_S‖Q_C‖Q_S‖K`) and bounds a server KEXINIT only by `RX_MAX_PLEN`
 
 **Two-build split:** to recover memory the client is built as
 `build/c64ssh40.prg` (40×25 colour: `font8` 1 KB, 3 × 1000-byte grids,
-no amber module, menu key `1`) and `build/c64ssh80.prg` (80×25 monochrome:
-`font4` 512 B, 2 × 2000-byte grids, amber CRT, menu keys `2/3/4`), from the
-same sources with `-D BUILD40` / `-D BUILD80`. See the memory table in
+no amber module, no display-profile chooser — any key connects) and
+`build/c64ssh80.prg` (80×25 monochrome: `font4` 512 B, 2 × 2000-byte grids,
+amber CRT, menu keys `2/3/4`), from the same sources with `-D BUILD40` /
+`-D BUILD80`. See the memory table in
 [CLIENT.md](CLIENT.md#2-memory-map-srcc64sshcfg).
 
 ## 9. Sources

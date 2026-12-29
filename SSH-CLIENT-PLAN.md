@@ -28,8 +28,9 @@
 > colour and 80-column monochrome renderers, keyboard scanner, amber CRT palette
 > and config generator are implemented in assembly and complete. The client is
 > split into two PRGs to free memory — `build/c64ssh40.prg` (40×25 colour,
-> menu key `1`) and `build/c64ssh80.prg` (80×25 monochrome green/amber/white,
-> menu keys `2`/`3`/`4`) — 51,201 bytes each, built from the same sources with
+> no display-profile chooser: settings block + `Press any key to connect.`)
+> and `build/c64ssh80.prg` (80×25 monochrome green/amber/white, menu keys
+> `2`/`3`/`4`) — 51,201 bytes each, built from the same sources with
 > `-D BUILD40` / `-D BUILD80`. `tests/test_client.py` runs each build in
 > `build/emu6502` against a real OpenSSH `sshd` — boot menu, profiles (incl.
 > the amber palette reprogram/restore through the mock UCI Control target),
