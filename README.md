@@ -86,7 +86,11 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   be `$35` (see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)) and the REU
   address/length registers advance after a transfer, so a second command must
   rewrite them (the client's REU probe did not, and the emulator did not model
-  the advance).
+  the advance). The menu `5` *Connection settings* screen was also driven on the
+  device (`machine:input`: `cursor_up_down`, `inst_del`, digits, `return`):
+  invalid Host `10.0.0.` → `! Bad IP`, invalid Port `99999` →
+  `! Port 1-65535` (form stays open, old port kept), valid Host/Port saved to
+  `srv_host`/`srv_port_num` and shown on the menu.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a
