@@ -27,6 +27,7 @@
 .import net_poll, net_write, net_pos, net_len, resp_buf, net_wptr, net_wlen
 .import rx_pkt, tx_pkt, tx_seq, rx_seq, tx_enc, rx_enc
 .import rx_have, rx_need, rx_msg, rx_payoff, rx_paylen, rx_total, tr_err
+.import auth_done
 .import keys
 .import cipher_encrypt_packet, cipher_decrypt_len, cipher_decrypt_packet
 .import c_srcp, c_len16, c_keybase, c_seqp, cipher_len_be
@@ -53,6 +54,11 @@ NET_ERR    = 3
 TX_MAX_PAYLOAD = 340      ; fits tx_pkt (384 B) with header, pad and tag
 RX_MAX_PLEN    = 1452     ; 4 len + 1452 + 16 tag = 1472 = rx_pkt (fits a
                           ; stock OpenSSH 10.x server KEXINIT, ~1.0-1.3 KB)
+RX_MAX_PLEN_BIG = 3040    ; post-auth limit: rx_pkt (1472) grows physically
+                          ; into the dead BSS_UNION (1602) -> 3074 bytes max,
+                          ; 4 + 3040 + 16 = 3060 <= 3074.  Needed for the
+                          ; hostkeys-00@openssh.com GLOBAL_REQUEST OpenSSH 10.6
+                          ; sends right after USERAUTH_SUCCESS (~2 KB).
 
 .segment "APP"
 ts_ptr:  .res 2
@@ -259,7 +265,20 @@ transport_recv:
     bcs @not_tiny
     jmp @bad
 @not_tiny:
-    ; maximum packet_length is RX_MAX_PLEN (1452)
+    ; maximum packet_length is RX_MAX_PLEN (1452) before authentication and
+    ; RX_MAX_PLEN_BIG (3040) afterwards (rx_pkt may then use BSS_UNION)
+    ldy auth_done
+    beq @lim_small
+    lda cz_b
+    cmp #>RX_MAX_PLEN_BIG
+    bcc @len_ok
+    bne @len_bad
+    lda cz_a
+    cmp #<RX_MAX_PLEN_BIG
+    bcc @len_ok
+    bne @len_bad
+    jmp @len_ok
+@lim_small:
     lda cz_b
     cmp #>RX_MAX_PLEN
     bcc @len_ok
@@ -424,6 +443,7 @@ transport_recv:
 ; ---------------------------------------------------------------------------
 transport_reset:
     lda #0
+    sta auth_done             ; back to the 1452-byte receive window
     sta tx_enc
     sta rx_enc
     sta rx_need

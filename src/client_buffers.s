@@ -39,10 +39,19 @@ term_color      = term_attr + 1000      ; unused in the 80-column build
 ; rx_pkt is sized for a stock OpenSSH 10.x server KEXINIT (about 1.3 KB):
 ; the exchange hash absorbs the server KEXINIT straight from this buffer
 ; (src/ssh_kex.s), so no separate I_S buffer exists.
+;
+; rx_pkt must be the LAST item in the BSS segment: BSS_UNION (the crypto
+; union, client_data.s) follows it in memory.  Before authentication the
+; receive window is RX_MAX_PLEN (1452) so rx_pkt stays inside its 1472
+; bytes.  Once authentication has succeeded the union (KEX/auth scratch) is
+; dead, and transport_recv lets rx_pkt grow physically into it up to
+; RX_MAX_PLEN_BIG (3040), which fits a post-auth hostkeys-00@openssh.com
+; GLOBAL_REQUEST from OpenSSH 10.6 (~2 KB: rsa + ecdsa + ed25519 + ML-DSA).
+; The linker assert in client_data.s pins rx_pkt+1472 == union_base.
 .export rx_pkt, tx_pkt, resp_buf
-rx_pkt:         .res 1472
 tx_pkt:         .res 384
 resp_buf:       .res 520
+rx_pkt:         .res 1472
 
 bss_end:
 

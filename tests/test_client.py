@@ -604,8 +604,17 @@ class MockSshd:
     X25519_SECRET = bytes(range(0x40, 0x60))
 
     def __init__(self, user: str = "alice", password: str = "s3cret!",
-                 accept: bool = True, connections: int = 1) -> None:
+                 accept: bool = True, connections: int = 1,
+                 post_auth_hostkeys: bool = True,
+                 bind: str = "127.0.0.1") -> None:
         self.port = free_port()
+        self.bind = bind           # LAN address for the hardware test
+        # OpenSSH >= 10.6 sshd notifies the client of all host keys right
+        # after USERAUTH_SUCCESS (hostkeys-00@openssh.com GLOBAL_REQUEST).
+        # With the hybrid ML-DSA-44 key the packet is ~2 KB on the wire,
+        # past the pre-auth RX_MAX_PLEN (1452) but inside the post-auth
+        # window (RX_MAX_PLEN_BIG).
+        self.post_auth_hostkeys = post_auth_hostkeys
         self.user = user.encode()
         self.password = password.encode()
         self.accept = accept
@@ -637,7 +646,7 @@ class MockSshd:
     def _run(self) -> None:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", self.port))
+        srv.bind((self.bind, self.port))
         srv.listen(1)
         srv.settimeout(300)
         self._sock = srv
@@ -813,6 +822,8 @@ class MockSshd:
             send_enc(bytes([51]) + tcrypto.ssh_str(b"publickey,password") + b"\x00")
             return
         send_enc(bytes([52]))                    # USERAUTH_SUCCESS
+        if self.post_auth_hostkeys:
+            send_enc(self.hostkeys_payload())
 
         # --- session channel ---------------------------------------------
         pkt = recv_enc()
@@ -850,6 +861,22 @@ class MockSshd:
             # C= + RUN/STOP makes the client close the socket without a
             # DISCONNECT message; that is a clean end of the session.
             pass
+
+    def hostkeys_payload(self) -> bytes:
+        """SSH2_MSG_GLOBAL_REQUEST "hostkeys-00@openssh.com" (want_reply=0)
+        carrying rsa (407 B) + ecdsa (104 B) + ed25519 (51 B) + a fake
+        ssh-mldsa44-ed25519 blob (1400 B), i.e. ~2 KB like an OpenSSH 10.6
+        server that has the new post-quantum host key enabled."""
+        def blob(keytype: bytes, size: int) -> bytes:
+            return tcrypto.ssh_str(keytype + b" " + bytes([0x5A]) * (size - len(keytype) - 1))
+        keys = [blob(b"ssh-rsa", 407),
+                blob(b"ecdsa-sha2-nistp256", 104),
+                blob(b"ssh-ed25519", 51),
+                blob(b"ssh-mldsa44-ed25519", 1400)]
+        payload = (bytes([80]) + tcrypto.ssh_str(b"hostkeys-00@openssh.com")
+                   + b"\x00" + b"".join(tcrypto.ssh_str(k) for k in keys))
+        assert len(payload) > 1900, len(payload)
+        return payload
 
 
 # ---------------------------------------------------------------------------
@@ -1685,7 +1712,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.2 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.3 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -2040,6 +2067,11 @@ def test_password_auth() -> None:
       must send SSH_MSG_USERAUTH_REQUEST with method "password", the
       RFC 4252 boolean FALSE and the password, and then open the session
       channel, where channel data is echoed by the server;
+    * the mock sends the OpenSSH 10.6 post-auth hostkeys-00 GLOBAL_REQUEST
+      (~2 KB with the ML-DSA-44 host key) right after USERAUTH_SUCCESS;
+      the client must parse and ignore it and still open the channel
+      (regression: it used to trip RX_MAX_PLEN 1452 -> result 9
+      "Protocol error / link lost.");
     * a rejected password must end on the "Authentication failed." result
       screen (result code 6).
     """
@@ -2089,6 +2121,10 @@ def test_password_auth() -> None:
         assert req["change"] == 0, req
         assert req["password"] == b"s3cret!", req
         print("  PASS server received USERAUTH_REQUEST user=alice method=password")
+        hk = mock.hostkeys_payload()
+        plen = 1 + len(hk) + (-(1 + len(hk)) % 8) + 4
+        assert plen > 1452, plen     # outside the pre-auth receive window
+        print(f"  PASS post-auth hostkeys-00 GLOBAL_REQUEST ({plen} B packet) ignored")
 
         emu.type_checked("hi\n")
         emu.wait_for("C64SSH_PW_OK", timeout=120)

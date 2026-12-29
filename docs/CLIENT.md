@@ -97,9 +97,9 @@ End of each area and bytes left free (from `build/c64ssh40.map` /
 
 | Area | Range | 40-col build ends / free | 80-col build ends / free |
 |---|---|---|---|
-| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FAF` / 80 B | `$1FD3` / 44 B |
+| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FB4` / 75 B | `$1FD8` / 39 B |
 | HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9B95` / 106 B (`font8` 1 KB linked; `font4` absent) | `$9995` / 618 B (`font4` 512 B linked; `font8` absent) |
-| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CC28` / 983 B | `$CEF8` / 263 B |
+| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CC43` / 956 B | `$CF13` / 236 B |
 | BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / 1208 B | `$FF29` / 208 B |
 
 BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
@@ -110,11 +110,23 @@ BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
   The **80-col build** has `term_chars` 2000 B and `term_attr` 2000 B (no
   per-cell colour: the whole matrix is one theme byte; `term_color` is an
   unused alias at `term_attr + 1000`).
-- `rx_pkt` 1472 B (`RX_MAX_PLEN` 1452 payload bytes — enough for a stock
+- `rx_pkt` 1472 B (`RX_MAX_PLEN` 1452 packet_length — enough for a stock
   OpenSSH 10.x KEXINIT, measured 1035 payload bytes), `tx_pkt` 384 B,
   `resp_buf` 520 B. Before networking, cache validation reuses 256 B of
   `rx_pkt` as a REU FETCH staging page and 48 B of `resp_buf` for the cache
   header; no additional BSS is required.
+  `rx_pkt` is the **last** item of the BSS segment and sits immediately
+  before `BSS_UNION` (pinned by `.assert union_base = rx_pkt + 1472,
+  lderror` in `client_data.s`). Before authentication the receive window is
+  `RX_MAX_PLEN` (1452) so `rx_pkt` stays inside its own 1472 bytes; once
+  `auth_done` is set (right after `auth_phase` succeeds) the KEX/auth union
+  is dead and `transport_recv` accepts `packet_length` up to
+  `RX_MAX_PLEN_BIG` (3040), letting `rx_pkt` grow physically into the union
+  (1472 + 1602 = 3074 bytes available; 4 + 3040 + 16 = 3060 used). That is
+  what holds the ~2 KB `hostkeys-00@openssh.com` GLOBAL_REQUEST an OpenSSH
+  10.6 server sends immediately after `USERAUTH_SUCCESS` (see "OpenSSH 10.6
+  hostkeys-00 finding" below). `transport_reset` clears `auth_done` again so
+  the next connection starts with the small window.
 - `BSS_UNION` (starts at `$F500` in the 40 build, `$F8E8` in the 80 build):
   KEX/auth scratch — `ic_buf` 384, `vs_buf` 128, `ks_buf` 128, `sig_buf` 128,
   `qc_buf`/`qs_buf` 32, `k_secret` 32, `k_mpint` 40, `h_buf` 32, lengths,
@@ -229,14 +241,14 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    now, *before* the TCP socket exists (the base-point multiply takes ~7 s at
    64 MHz; doing it before connecting keeps it out of the server's
    `LoginGraceTime` window — see "Short LoginGraceTime servers" below) →
-   `transport_reset` (ciphers off, `tx_seq`/`rx_seq`/`rx_have`/`rx_need`/
-   `rx_total`/`tr_err` zeroed, so a second connection in the same PRG run
-   starts in plaintext again) → open TCP socket (both `net_open` and
+   `transport_reset` (ciphers off, `auth_done`/`tx_seq`/`rx_seq`/
+   `rx_have`/`rx_need`/`rx_total`/`tr_err` zeroed, so a second connection in
+   the same PRG run starts in plaintext again with the 1452-byte window) → open TCP socket (both `net_open` and
    `net_close` reset `net_pos`/`net_len` to 0 so the UCI receive buffer is
    empty at the start of every connection: bytes left unread by an aborted
    attempt — TOFU reject, auth failure, disconnect, timeout — can never be
    replayed as the next connection's server banner or packets) → **version
-   exchange** (`SSH-2.0-C64U_SSH_0.4.2`) → **`kex_phase`**: send KEXINIT
+   exchange** (`SSH-2.0-C64U_SSH_0.4.3`) → **`kex_phase`**: send KEXINIT
    (`curve25519-sha256,curve25519-sha256@libssh.org,ext-info-c,kex-strict-c-v00@openssh.com`;
    host key `ecdsa-sha2-nistp256`; cipher `chacha20-poly1305@openssh.com`;
    MAC `hmac-sha2-256`; compression `none`), receive server KEXINIT, send
@@ -273,7 +285,9 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    ECDSA P-256 (low-S) using the key in `ssh_config.inc`. Waits for
    `SSH_MSG_USERAUTH_SUCCESS`; `USERAUTH_FAILURE` (and a
    `PASSWD_CHANGEREQ`/code 60 answer in password mode) returns result code 6
-   (`Authentication failed.`). `USERAUTH_BANNER` is ignored.
+   (`Authentication failed.`). `USERAUTH_BANNER` is ignored. On success
+   `run_connection` sets `auth_done = 1`, unlocking the larger post-auth
+   receive window (`RX_MAX_PLEN_BIG`) before `channel_phase`.
 5. **`channel_phase`**: `CHANNEL_OPEN` session, `pty-req` (xterm, columns =
    current profile width, 25 rows, 320×200 px), `shell`; any
    `CHANNEL_WINDOW_ADJUST` / `CHANNEL_DATA` that arrives between the replies is
@@ -372,6 +386,21 @@ Three changes fixed the "hanging on authentication" report:
   the real window arrives in a separate `CHANNEL_WINDOW_ADJUST`; EXT_INFO,
   GLOBAL_REQUEST `hostkeys-00@openssh.com` and DEBUG messages are ignored;
   zsh's `\r`-prefixed prompt redraws and the server's `\r\r\n` are parsed.
+- **OpenSSH 10.6 hostkeys-00 finding (fixed in 0.4.3)**: OpenSSH 10.6 enables
+  the hybrid post-quantum host key `ssh-mldsa44-ed25519` by default, and
+  sshd's `notify_hostkeys()` sends `SSH2_MSG_GLOBAL_REQUEST
+  "hostkeys-00@openssh.com"` (want_reply 0) with **all** host keys right
+  after `USERAUTH_SUCCESS` (skipped only for `SSH_BUG_HOSTKEYS` compat
+  clients). With rsa (407 B) + ecdsa (104 B) + ed25519 (51 B) + ML-DSA-44
+  (~1.4 KB) the payload is ~1974 B → `packet_length` ~1984 → ~2004 B on the
+  wire, which tripped the old fixed `RX_MAX_PLEN` 1452 check (`RX_BADPKT` →
+  result 9 `Protocol error / link lost.`) even though the password was
+  correct. The client now raises the receive window after authentication
+  (`RX_MAX_PLEN_BIG` 3040, `rx_pkt` growing into the dead `BSS_UNION`) and
+  `channel_phase`'s `@wait_open` loop ignores the GLOBAL_REQUEST as before.
+  `MockSshd` sends a 2 KB hostkeys-00 request after `USERAUTH_SUCCESS` so the
+  stdlib password-auth layer reproduces the old failure (verified: with the
+  1452 limit restored the session ends in `Protocol error / link lost.`).
 
 ## 4. Display profiles and the amber CRT option
 
@@ -582,7 +611,11 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   that the server receives exactly one `USERAUTH_REQUEST` with method
   `password`, user `alice`, boolean FALSE and password `s3cret!`, that typed
   channel data is echoed back, and that a rejected password ends on the
-  `Authentication failed.` result screen.
+  `Authentication failed.` result screen. `MockSshd` also sends the OpenSSH
+  10.6 post-auth `hostkeys-00@openssh.com` GLOBAL_REQUEST (~2 KB with a fake
+  ML-DSA-44 key, 2028 B packet) right after `USERAUTH_SUCCESS`; the client
+  must ignore it and still open the channel (0.4.3 regression: it used to
+  fail with `Protocol error / link lost.`).
   **Reconnect-after-abort layer** (no sshd needed, stdlib `MockSshd` accepting
   two connections): attempt 1 reaches the TOFU prompt and is rejected (`n` →
   `Host key not trusted.`), which leaves part of the server's KEXINIT unread

@@ -46,7 +46,7 @@
 .import auth_user, auth_priv, pubkey_blob, pubkey_blob_len
 .import hostkey_hash, hostkey_b64
 .import rng_dst, rng_len, rng_seed
-.import srv_chan, rem_win, rem_maxpkt, loc_win, sess_end, err_code
+.import srv_chan, rem_win, rem_maxpkt, loc_win, sess_end, err_code, auth_done
 .import kbd_qlen, kbd_q
 .import bss_start, sock_handle
 .import mul_tables_init, ec_precompute_256
@@ -395,6 +395,10 @@ run_connection:
     jsr render_dirty
     jsr auth_phase
     bcs @ret
+    ; authentication done: BSS_UNION is dead, let transport_recv accept
+    ; large post-auth packets (hostkeys-00 GLOBAL_REQUEST from OpenSSH 10.6)
+    lda #1
+    sta auth_done
     PUTS s_chan
     jsr render_dirty
     jsr channel_phase
@@ -578,7 +582,7 @@ recv_fail:
 ; ---------------------------------------------------------------------------
 ; version exchange (RFC 4253 section 4.2)
 ; ---------------------------------------------------------------------------
-var_line: .byte "SSH-2.0-C64U_SSH_0.4.2", $0D, $0A
+var_line: .byte "SSH-2.0-C64U_SSH_0.4.3", $0D, $0A
 var_line_e:
 
 ; net_getc: read one raw byte from the socket; C=1 on EOF/error
@@ -1550,7 +1554,7 @@ ssh_key_d:    SSH_EMIT_KEY_D
 ; (The 40-column build boots straight into the login form in login.s.)
 s_menu:
     .byte $0D, $0A
-    .byte "  C64SSH 0.4.2 - C64 Ultimate SSH", $0D, $0A
+    .byte "  C64SSH 0.4.3 - C64 Ultimate SSH", $0D, $0A
     .byte $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
     .byte "   2=80x25 green   3=80x25 amber", $0D, $0A

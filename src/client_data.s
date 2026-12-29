@@ -79,6 +79,12 @@
 
 .segment "APP"
 
+; rx_pkt (client_buffers.s) is the last BSS item and must sit immediately
+; before BSS_UNION: after authentication the union is dead and transport_recv
+; lets rx_pkt grow into it for large post-auth packets (RX_MAX_PLEN_BIG).
+.import rx_pkt
+.assert union_base = rx_pkt + 1472, lderror, "rx_pkt must be contiguous with BSS_UNION"
+
 ; --- persistent across phases -----------------------------------------------
 ; (no alignment padding: APP starts right after RODATA and the 6502 does not
 ; need aligned operands; removing the .align 32 frees 25 bytes in BANK)

@@ -257,7 +257,9 @@ rsa host keys, no algorithm pinning):
   40 columns with **no profile chooser** and no settings menu — title, `Host:` /
   `Port:` / `User:` / `Password:` (no `Auth:` row, Host active, `lg_method =
   1` password-only), `RETURN connect`
-  (VIC `D011=$3B`, `D018=$19` read back = `$18 | 1`, `DD00=$97` → bank 0,
+  (VIC `D011=$3B` — bit 7 reads back as the live raster line's bit 8, so
+  the test masks it (`$3B` and `$BB` are the same mode) — `D018=$19` read
+  back = `$18 | 1`, `DD00=$97` → bank 0,
   `D031=$8F` turbo accepted, matrix `$F0` with `0x0F` for the reverse-video
   Host field and the cursor cell, all 1000 bitmap cells == `font8`
   character-major); `RETURN` → KEX + TOFU prompt
@@ -303,6 +305,32 @@ log (no `Timeout before authentication`); `server.local:22` — prompt at
 skipped the prompt (`(known host)`). If a server's grace time is still too
 short for the first connect, set `LoginGraceTime 120` in `sshd_config` and
 reload sshd.
+
+**OpenSSH 10.6 post-auth hostkeys-00 finding (fixed in 0.4.3):** the user's
+"attempt failed" after typing the password on the device was *not* an auth
+failure. `server.local` runs OpenSSH 10.6, which enables the hybrid
+post-quantum host key `ssh-mldsa44-ed25519` by default. Right after
+`USERAUTH_SUCCESS` sshd's `notify_hostkeys()` sends `SSH2_MSG_GLOBAL_REQUEST
+"hostkeys-00@openssh.com"` (want_reply 0) carrying **all** host keys — rsa
+(407 B) + ecdsa (104 B) + ed25519 (51 B) + ML-DSA-44 (~1.4 KB) → payload
+~1974 B, `packet_length` ~1984, ~2004 B on the wire. The transport's fixed
+`RX_MAX_PLEN` (1452) rejected that packet (`RX_BADPKT` → result 9 `Protocol
+error / link lost.`) even though the password had already been accepted
+(device RAM right after the failure: `rx_seq = tx_seq = 3`, `chan_open =
+0`, no MAC/KEX error; a bogus-user probe to the same server stopped at
+`rx_seq = 3` on the auth reply itself). Local tests never saw it because
+the local OpenSSH 10.5 sshds have no ML-DSA host key (~603 B hostkeys
+packet) and real-sshd layers only used public-key auth. Fix: `rx_pkt` is
+now the last BSS item immediately before `BSS_UNION` (linker assert), and
+after `auth_phase` sets `auth_done` `transport_recv` accepts
+`packet_length` up to `RX_MAX_PLEN_BIG` (3040), so `rx_pkt` grows into the
+KEX/auth union, which is dead post-auth (1472 + 1602 = 3074 B available).
+`transport_reset` clears `auth_done` so a new connection starts with the
+small window again. `MockSshd` now sends a 2 KB hostkeys-00 request after
+`USERAUTH_SUCCESS` (emulator password layer; verified that restoring the
+1452 limit reproduces `Protocol error / link lost.`), and
+`tests/test_hw_c64u.py` adds a real-hardware **password** stage against a
+LAN `MockSshd` that sends the same packet.
 
 **Two-build split:** to recover memory the client is built as
 `build/c64ssh40.prg` (40×25 colour: `font8` 1 KB, 3 × 1000-byte grids,

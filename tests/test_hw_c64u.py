@@ -16,7 +16,8 @@ REST API (firmware 1.2.1: `machine:readmem`, `machine:input`,
   3. reads the 40-column boot screen back out of the C64's memory ($E000
      terminal grid): it is the password-only login form (Host / Port / User /
      Password, Host active, no Auth row, no '5 = Connection settings'), and
-     checks the VIC-II state: D011=$3B (hires bitmap), D016 40 columns /
+     checks the VIC-II state: D011=$3B (hires bitmap; bit 7 is the live
+     raster line's bit 8 on readback and is masked), D016 40 columns /
      hires, D018 matrix $0400 bitmap $2000, DD00 VIC bank 0, matrix $F0 with
      $0F for the reverse-video (active Host) cells and the cursor cell, and
      **all 1000 hires bitmap cells against font8, character-major** (bitmap
@@ -31,12 +32,22 @@ REST API (firmware 1.2.1: `machine:readmem`, `machine:input`,
      keys 2 green / 3 amber / 4 white, no settings block), taps 3 (amber) ->
      login form, matrix $70, lg_method = 0 in RAM, RETURN -> the same TOFU +
      public-key auth + `echo hello123`;
-  6. checks the sshd log for `Accepted publickey`.
+  6. checks the sshd log for `Accepted publickey`;
+  7. password login on real hardware (the user-facing flow): starts the
+     stdlib `MockSshd` on the LAN address (user `alice`, password `s3cret`,
+     and the OpenSSH 10.6 post-auth `hostkeys-00@openssh.com` GLOBAL_REQUEST
+     with a ~2 KB ML-DSA-44 key right after USERAUTH_SUCCESS), runs a 40-col
+     build configured for `lan_ip:mock.port`, moves the login form to the
+     Password field, types the password, RETURN, accepts the TOFU prompt
+     with `y` and requires the `mock$` prompt and the echoed command; the
+     mock must receive a `password` auth request carrying the typed password
+     (its `sessions_ok` counter only increments when the session ends).
 
-  (The real-sshd sshd only accepts the generated public key, so the hardware
-  test uses the same RAM-only lg_method = 0 switch as tests/test_client.py's
-  real-sshd layers.  The user-facing password login is verified by
-  tests/test_client.py's MockSshd layers.)
+  (The real-sshd part only accepts the generated public key, so it uses the
+  same RAM-only lg_method = 0 switch as tests/test_client.py's real-sshd
+  layers.  The user-facing password login is verified by
+  tests/test_client.py's MockSshd layers in the emulator, and on the real
+  C64U against the LAN MockSshd in step 7.)
 
 If no device or no sshd is found the script reports SKIP.  On this Mac
 Python's own TCP sockets are blocked by the local network privacy permission
@@ -233,7 +244,10 @@ def check_vic_and_bitmap(dev: C64U, labels: dict[str, int]) -> None:
     d016 = dev.readmem(0xD016, 1)[0]
     d018 = dev.readmem(0xD018, 1)[0]
     dd00 = dev.readmem(0xDD00, 1)[0]
-    assert d011 == 0x3B, f"D011=${d011:02X}, want $3B (hires bitmap, display on)"
+    # $D011 bit 7 reads back as the live raster line's bit 8 (set during
+    # raster 256-311), so mask it: $3B and $BB are the same mode.
+    assert d011 & 0x7F == 0x3B, \
+        f"D011=${d011:02X} (masked ${d011 & 0x7F:02X}), want $3B (hires bitmap, display on)"
     assert d016 & 0x18 == 0x08, f"D016=${d016:02X}, want 40 columns, hires"
     assert d018 & 0xFE == 0x18, f"D018=${d018:02X}, want matrix $0400 / bitmap $2000"
     assert dd00 & 3 == 3, f"DD00=${dd00:02X}: VIC not in bank 0"
@@ -472,7 +486,8 @@ def main() -> int:
         d016 = dev.readmem(0xD016, 1)[0]
         d018 = dev.readmem(0xD018, 1)[0]
         dd00 = dev.readmem(0xDD00, 1)[0]
-        assert d011 == 0x3B, f"D011=${d011:02X}, want $3B"
+        assert d011 & 0x7F == 0x3B, \
+            f"D011=${d011:02X} (masked ${d011 & 0x7F:02X}), want $3B"
         assert d016 & 0x18 == 0x08, f"D016=${d016:02X}, want hires 40-cell"
         assert d018 & 0xFE == 0x18, f"D018=${d018:02X}"
         assert dd00 & 3 == 3, f"DD00=${dd00:02X}: VIC not in bank 0"
@@ -512,7 +527,91 @@ def main() -> int:
         shell_echo(dev, labels, t1, 80)
         wait_log_count(server80, "Accepted publickey", 0)
         print("  PASS 80-col build: sshd log Accepted publickey")
-        print("  PASS real C64 Ultimate end-to-end SSH (both builds)")
+
+        # ---------------- password login (the user-facing flow) --------
+        # MockSshd sends the OpenSSH 10.6 hostkeys-00 GLOBAL_REQUEST (~2 KB)
+        # right after USERAUTH_SUCCESS; the old client failed here with
+        # 'Protocol error / link lost.' (v0.4.3 regression, fixed).
+        pw = "s3cret"
+        mock = tc.MockSshd(user="alice", password=pw, bind=lan_ip)
+        try:
+            workpw = work / "pw"
+            workpw.mkdir()
+            subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "sshconfig.py"),
+                 "--host", lan_ip, "--port", str(mock.port),
+                 "--user", "alice", "--new-key",
+                 "--output", str(workpw / "ssh_config.inc")],
+                capture_output=True, text=True, check=True)
+            prgpw, lblpw = tc.build_client(workpw, workpw / "build", "40")
+            labels = dict(tc.parse_labels(lblpw))
+            t2 = time.time()
+            dev.run_prg(prgpw.read_bytes())
+            wait_for(dev, labels, tc.LOGIN_FORM, timeout=180)
+            cols, rows = screen(dev, labels)
+            assert cols == 40, f"password run boot screen is {cols} columns"
+            assert any(f"Host:     {lan_ip}" in r for r in rows), "\n".join(rows)
+            assert any(f"Port:     {mock.port}" in r for r in rows), "\n".join(rows)
+            assert any("User:     alice" in r for r in rows), "\n".join(rows)
+            assert any("Password: (none)" in r for r in rows), "\n".join(rows)
+            print(f"  PASS password-run login form on the real C64U "
+                  f"({lan_ip}:{mock.port}, user alice) ({time.time() - t2:.1f}s)")
+
+            # move to the Password field (Host -> Port -> User -> Password)
+            for _ in range(3):
+                dev.tap("cursor_up_down")
+                time.sleep(0.4)
+            assert dev.readmem(labels["lg_field"], 1) == b"\x03", \
+                "could not move the login form to the Password field"
+            # type the password (masked on screen; verify in RAM, retype if a
+            # key was dropped)
+            typed = False
+            for pause in (0.25, 0.4, 0.6):
+                for _ in range(len(dev.readmem(labels["lg_pass"], 16).split(b"\x00")[0])):
+                    dev.tap("inst_del")
+                    time.sleep(0.25)
+                for k in keys_for(pw):
+                    dev.tap(k)
+                    time.sleep(pause)
+                got = dev.readmem(labels["lg_pass"], 16).split(b"\x00")[0]
+                if got == pw.encode():
+                    typed = True
+                    break
+            assert typed, ("password field holds %r, want %r"
+                           % (dev.readmem(labels["lg_pass"], 16).split(b"\x00")[0],
+                              pw.encode()))
+            _, rows = screen(dev, labels)
+            assert any("Password: ******" in r for r in rows), "\n".join(rows)
+            assert not any(pw in r for r in rows), "\n".join(rows)
+            print("  PASS password typed on the real C64U (masked as ******)")
+
+            dev.tap("return")
+            wait_for(dev, labels, "Trust this host key?", timeout=300)
+            print(f"  PASS password-run KEX + TOFU prompt ({time.time() - t2:.1f}s)")
+            dev.tap("y")
+            wait_for(dev, labels, "mock$", timeout=300)
+            # (the mock's sessions_ok increments only when the session ends)
+            assert mock.error is None, f"mock server error: {mock.error!r}"
+            assert mock.auth_requests and \
+                mock.auth_requests[0]["method"] == b"password", \
+                mock.auth_requests
+            assert mock.auth_requests[0]["user"] == b"alice", mock.auth_requests
+            assert mock.auth_requests[0]["password"] == pw.encode()
+            print(f"  PASS password auth on the real C64U: 2028 B post-auth "
+                  f"hostkeys-00 ignored, shell prompt reached "
+                  f"({time.time() - t2:.1f}s)")
+
+            for k in keys_for("hi\n"):
+                dev.tap(k)
+                time.sleep(0.35)
+            wait_for(dev, labels, "C64SSH_PW_OK", timeout=120)
+            assert b"hi\r" in mock.shell_rx, mock.shell_rx
+            print(f"  PASS password-authenticated channel data on the real "
+                  f"C64U ({time.time() - t2:.1f}s)")
+            assert mock.error is None, f"mock server error: {mock.error!r}"
+        finally:
+            mock.stop()
+        print("  PASS real C64 Ultimate end-to-end SSH (both builds + password)")
         return 0
     finally:
         server.stop()

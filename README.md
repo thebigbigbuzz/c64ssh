@@ -142,6 +142,16 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   for the dummy test password, no timeout), a second connect skipped the
   prompt and reached auth again, and after accepting a new local server both
   it and `server.local:22` were remembered (` (known host)`, no prompt).
+  A fifth finding — **"attempt failed" after the password was accepted** —
+  was an OpenSSH 10.6 packet-size issue: 10.6 enables the hybrid ML-DSA-44
+  host key by default and sshd sends a `hostkeys-00@openssh.com`
+  GLOBAL_REQUEST with *all* host keys (~2 KB on the wire) right after
+  `USERAUTH_SUCCESS`; the fixed 1452-byte receive limit rejected it
+  (`Protocol error / link lost.`) even though authentication had succeeded.
+  A post-auth receive window (`RX_MAX_PLEN_BIG` 3040, `rx_pkt` growing into
+  the now-dead crypto union) fixes it, and the hardware test now also drives
+  the **password** login on the real C64U against a LAN mock sshd that sends
+  that 2 KB packet.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a
@@ -318,7 +328,11 @@ it is missing) and the crypto/KEX/auth harness under `build/emu6502`:
   `SSH_MSG_USERAUTH_REQUEST` (method `password`, boolean FALSE, user/password
   from the login form), that password mode skips the public-key derivation,
   that channel data is echoed, and that a rejected password shows
-  `Authentication failed.`. **Reconnect-after-abort layer**: attempt 1 is
+  `Authentication failed.`. The mock also sends the OpenSSH 10.6 post-auth
+  `hostkeys-00@openssh.com` GLOBAL_REQUEST (~2 KB with a fake ML-DSA-44
+  key) right after `USERAUTH_SUCCESS`; the client must ignore it and still
+  open the channel (0.4.3 regression: it used to end in `Protocol error /
+  link lost.`). **Reconnect-after-abort layer**: attempt 1 is
   rejected at the TOFU prompt (leaving unread bytes in the UCI receive
   buffer); the client must clear `net_pos`/`net_len` and attempt 2 from the
   same login form (no PRG reload) must complete a fresh handshake, TOFU and
