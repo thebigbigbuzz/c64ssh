@@ -342,6 +342,7 @@ def main() -> int:
     if not PRG.exists():
         sys.stderr.write("build/m0_uci.prg missing; run 'make' first\n")
         return 2
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
     print("test_m0_uci:")
     test_present()
     test_short_then_closed()

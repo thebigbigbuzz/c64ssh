@@ -29,6 +29,7 @@ Usage:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import hmac
 import os
@@ -43,7 +44,7 @@ LABELS = ROOT / "build" / "crypto_test.lbl"
 EMU = ROOT / "build" / "emu6502"
 VEC = ROOT / "build" / "vectors"
 
-V_C = b"SSH-2.0-C64U_SSH_0.4.11"
+V_C = b"SSH-2.0-C64U_SSH_0.4.12"
 V_S = b"SSH-2.0-OpenSSH_9.6p1"
 CIPHER = b"chacha20-poly1305@openssh.com"
 HOSTKEY = b"ecdsa-sha2-nistp256"
@@ -653,7 +654,7 @@ def main() -> int:
             return 2
     labels = parse_labels()
     inj, exp = build_vectors()
-    dump_spec: dict[str, int] = eval(exp.pop("__dump__").decode())
+    dump_spec: dict[str, int] = ast.literal_eval(exp.pop("__dump__").decode())
     VEC.mkdir(parents=True, exist_ok=True)
 
     args = [str(EMU), "--max", "6000000000"]

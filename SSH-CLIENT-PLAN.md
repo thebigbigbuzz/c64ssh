@@ -127,6 +127,19 @@
 > history rewritten to drop LAN addresses / account name / host-key
 > fingerprint, history pushed, immutable-release tag names `v0.4.5` …
 > `v0.4.10` replaced by the fresh tag `v0.4.11`.
+>
+> **Debug-harness bugfix scan (v0.4.12):** `t_dch` blanked at the cursor
+> instead of the line end (`t_iter` was 0 after the copy loop) — fixed to
+> blank at `t_dst`; `net_write` validates `sent <= chunk` before subtracting
+> and commits `net_wlen` only after the borrow check (without touching the
+> caller's `cz_b`); the RNG fallback disables SID voice 3 afterwards;
+> `SB_RODATA` moves to the LOW tail in the 80-column build; the session
+> screen (clear/bar/`sb_start`) is set up before `channel_phase` so channel
+> data arriving with the pty-req/shell replies is not wiped by the clear
+> (the first prompt could vanish on real hardware).  Harness:
+> `test_terminal_editing` (DCH/ICH/ECH), stable-prompt wait + wrapped-row
+> echo verification + tap retries in `test_hw_c64u`, `ast.literal_eval` in
+> `test_crypto`, missing kd6502 fixture fails instead of skipping.
 
 > Real C64 Ultimate hardware validation of the display, login form, VIC bitmap,
 > REU cache reset behaviour, KEX/TOFU/auth/shell, password login, session

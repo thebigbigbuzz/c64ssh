@@ -1945,7 +1945,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.11 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.12 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -1958,7 +1958,7 @@ def test_login_ui() -> None:
         r_help = next(i for i, ln in enumerate(rows) if "UP/DN field" in ln)
         r_conn = next(i for i, ln in enumerate(rows) if "RETURN connect" in ln)
         r_host = next(i for i, ln in enumerate(rows) if ln.lstrip().startswith("Host:"))
-        r_title = next(i for i, ln in enumerate(rows) if "C64SSH 0.4.11" in ln)
+        r_title = next(i for i, ln in enumerate(rows) if "C64SSH 0.4.12" in ln)
         assert r_title < r_help < r_conn < r_host, \
             f"commands must be at the top of the login form:\n{raw}"
         for gone in ("Auth:", "5 = Connection settings", "Select display profile",
@@ -2091,14 +2091,17 @@ class _TcpProbe:
     def _lan_ip() -> str | None:
         """This machine's LAN IPv4 (no packet is sent; UDP connect only
         selects a route)."""
+        s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             s.connect(("192.0.2.1", 1))
             ip = s.getsockname()[0]
-            s.close()
             return ip if ip and not ip.startswith("127.") else None
         except OSError:
             return None
+        finally:
+            if s is not None:
+                s.close()
 
     def __init__(self) -> None:
         # Prefer an address that differs from the compiled default
@@ -2624,7 +2627,70 @@ def test_sgr_colors() -> None:
 
 
 # ---------------------------------------------------------------------------
-# layer 3c: UTF-8 prompt glyphs -> '>'
+# layer 3c: terminal editing sequences (DCH / ICH / ECH)
+# ---------------------------------------------------------------------------
+# t_dch (CSI P) added the copy loop's already-decremented counter (0) to the
+# cursor index, so the n blanked cells landed at the cursor and wiped the
+# just-shifted text: "ABCDEFGH" + ESC[2P rendered "  EFGH" instead of
+# "CDEFGH".  These rows pin DCH (mid-line, clamped to end of line, default/0
+# count, cursor stays put), ICH (CSI @) and ECH (CSI X).
+EDIT_ROWS = [
+    # (payload for the line, expected text once it is rendered)
+    (b"\r\nABCDEFGH\x1b[2;1H\x1b[2P", "CDEFGH"),
+    (b"\r\nX1234567\x1b[3;2H\x1b[2@", "X  1234567"),
+    (b"\r\nABCDEFGH\x1b[4;3H\x1b[3X", "AB   FGH"),
+    (b"\r\nABCDEFGH\x1b[5;1H\x1b[99P", ""),
+    (b"\r\nWXYZ\x1b[6;1H\x1b[P", "XYZ"),
+    (b"\r\nABCDEFGH\x1b[7;1H\x1b[0P", "BCDEFGH"),
+    (b"\r\n0123456789\x1b[8;3H\x1b[2P", "01456789"),
+    (b"\r\nABCDE\x1b[9;4H\x1b[9X", "ABC"),
+    # DCH leaves the cursor in place: the following Z lands at column 0
+    (b"\r\nPQRST\x1b[10;1H\x1b[2PZ", "ZST"),
+]
+
+
+def test_terminal_editing() -> None:
+    """DCH/ICH/ECH editing sequences on the 40-column build (the parser is
+    shared by both builds)."""
+    payload = b"".join(row[0] for row in EDIT_ROWS) + b"\r\nEDITSOK\r\n"
+    work = Path(tempfile.mkdtemp(prefix="c64edit_"))
+    mock = MockSshd(user="alice", password="s3cret!", shell_output=payload)
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+        emu = EmuRun(prg, lbl)
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_set_login(emu, "alice", "s3cret!")
+        emu.wait_for("Trust this host key?", timeout=240)
+        emu.tap("y")
+        emu.wait_for("EDITSOK", timeout=240)
+        _, rows = emu.screen()
+        for i, (_, want) in enumerate(EDIT_ROWS):
+            row = rows[2 + i]   # grid row 0 = session bar, row 1 = 'mock$ '
+            assert row == want, (f"edit row {i} (grid row {2 + i}): got "
+                                 f"{row!r}, want {want!r}\n" + "\n".join(rows))
+        print("  PASS terminal editing: DCH (mid-line, clamp, default, 0) "
+              "keeps cursor, ICH, ECH")
+        emu.quit()
+        emu = None
+        mock.stop()
+        assert mock.error is None, f"mock server error: {mock.error!r}"
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# layer 3d: UTF-8 prompt glyphs -> '>'
 # ---------------------------------------------------------------------------
 UTF8_GT_GLYPHS = [
     b"\xe2\x9d\xaf",   # U+276F ❯
@@ -3701,9 +3767,10 @@ def test_e2e() -> None:
         def session_ready() -> bool:
             s = emu.screen_text()
             f = flatten(s)
-            return (bool(s.strip())
+            rows = s.split("\n")
+            return (any(r.strip() for r in rows[1:])   # row 0 = session bar
                     and "Trust this host key" not in f
-                    and "Opening session channel" not in f
+                    and "Opening channel" not in f
                     and "Authenticating" not in f)
 
         emu.wait_until(session_ready, "interactive shell prompt", timeout=300)
@@ -3800,9 +3867,10 @@ def test_e2e_stock() -> None:
         def session_ready() -> bool:
             s = emu.screen_text()
             f = flatten(s)
-            return (bool(s.strip())
+            rows = s.split("\n")
+            return (any(r.strip() for r in rows[1:])   # row 0 = session bar
                     and "Trust this host key" not in f
-                    and "Opening session channel" not in f
+                    and "Opening channel" not in f
                     and "Authenticating" not in f)
 
         emu.wait_until(session_ready, "interactive shell prompt", timeout=300)
@@ -3894,6 +3962,12 @@ def main() -> int:
             test_sgr_colors()
         except AssertionError as e:
             print(f"  FAIL SGR colour layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_terminal_editing()
+        except AssertionError as e:
+            print(f"  FAIL terminal editing layer: {e}")
             ok = False
     if ok:
         try:

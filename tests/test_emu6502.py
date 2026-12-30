@@ -56,8 +56,8 @@ def ensure_fixture() -> bool:
             with urllib.request.urlopen(FIXTURE_URL, timeout=30) as r:
                 data = r.read()
             FIXTURE.write_bytes(data)
-        except Exception as e:  # offline: skip rather than fail
-            print(f"  SKIP emu6502 functional test (fixture missing, download failed: {e})")
+        except Exception as e:  # the fixture is committed; missing it is a failure
+            print(f"  FAIL emu6502 functional test (fixture missing, download failed: {e})")
             return False
     return True
 
@@ -74,7 +74,7 @@ def main() -> int:
         print("build/emu6502 missing; run `make emu` first", file=sys.stderr)
         return 2
     if not ensure_fixture():
-        return 0
+        return 2
     ok = True
 
     digest = hashlib.sha256(FIXTURE.read_bytes()).hexdigest()

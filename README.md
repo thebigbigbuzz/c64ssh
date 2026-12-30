@@ -259,6 +259,23 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   `workstation.local`, `user`); GitHub's immutable-release tag names
   `v0.4.5` … `v0.4.10` are permanently reserved once deleted, so the
   confirmed-working build is republished under the fresh tag `v0.4.11`.
+  v0.4.12 is a **debug-harness bugfix release**: CSI `P` (DCH) blanked the
+  cells at the cursor instead of the line end (the copy loop had already
+  decremented its counter to 0, so `ABCDEFGH` + `ESC[2P` rendered `  EFGH`
+  instead of `CDEFGH`); `net_write` now rejects a UCI write count larger
+  than the chunk it asked for and no longer commits a wrapped `net_wlen`
+  on a short write (nor clobbers the caller's `cz_b`); the entropy fallback
+  switches SID voice 3 back off after sampling.  The session screen (clear
+  + command bar + `sb_start`) is now set up before `channel_phase`: shell
+  output arriving with the pty-req/shell replies is no longer wiped by the
+  clear that used to run after it (the first prompt vanished on real
+  hardware).  The 80-column build moves the 28-byte scrollback strings to
+  the LOW tail to make room for the larger `net_write` in BANK.  New
+  `test_terminal_editing` layer covers DCH/ICH/ECH; the hardware harness
+  waits for a stable post-auth prompt, verifies the local command echo
+  across wrapped 40-column rows and retries dropped taps.  `test_crypto`
+  uses `ast.literal_eval`; `test_emu6502` fails (exit 2) instead of skipping
+  when the committed fixture is missing.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a

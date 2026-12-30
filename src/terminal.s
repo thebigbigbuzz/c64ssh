@@ -916,13 +916,11 @@ t_dch:
     dec t_iter
     jmp @loop
 @tail:
-    ; blank n cells at (cursor + count)
-    lda t_idx
-    clc
-    adc t_iter
+    ; blank the n cells at the line end, i.e. at t_dst (the copy loop has
+    ; advanced it past the kept cells = cursor + count); t_iter is 0 here.
+    lda t_dst
     sta t_idx
-    lda t_idx+1
-    adc t_iter+1
+    lda t_dst+1
     sta t_idx+1
     lda cz_a
     sta cz_c

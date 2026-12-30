@@ -485,10 +485,12 @@ net_write:
     cmp #WRITE_CHUNK
     bcs @full
     sta uci_tmpa
+    sta uci_tmpc
     jmp @have
 @full:
     lda #WRITE_CHUNK
     sta uci_tmpa
+    sta uci_tmpc
 @have:
     lda #UCI_TARGET_NETWORK
     jsr uci_begin
@@ -535,15 +537,28 @@ net_write:
     lda net_rtmp
     ora net_rtmp+1
     beq @err
-    ; subtract sent from net_wlen, add to net_wptr
+    ; sent must fit in the chunk we asked UCI to write.  uci_tmpc holds the
+    ; chunk length: uci_status_is_ok above clobbers uci_tmpa.
+    lda net_rtmp+1
+    bne @err
+    lda net_rtmp
+    cmp uci_tmpc
+    bcc @sent_ok
+    bne @err                ; sent > chunk (protocol error)
+@sent_ok:
+    ; subtract sent from net_wlen, add to net_wptr.  The result stays in X/A
+    ; until the borrow is known so an error cannot commit a wrapped net_wlen.
+    ; cz_b belongs to the caller (send_keys keeps its byte count there and
+    ; net_write runs inside tx_finish), so no cz_* scratch here.
     lda net_wlen
     sec
     sbc net_rtmp
-    sta net_wlen
+    tax
     lda net_wlen+1
     sbc net_rtmp+1
-    sta net_wlen+1
     bcc @err                ; sent > remaining (protocol error)
+    stx net_wlen
+    sta net_wlen+1
     lda net_wptr
     clc
     adc net_rtmp
@@ -749,6 +764,11 @@ rng_fill:
     iny
     cpy #32
     bne @ent
+    ; switch voice 3 back off so the fallback leaves the SID silent
+    lda #0
+    sta SID_CTRL3
+    sta SID_FREQ3_LO
+    sta SID_FREQ3_HI
     ; mix in a few more volatile bytes
     lda CIA_TOD_SEC
     eor rng_seed+0

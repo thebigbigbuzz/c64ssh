@@ -523,7 +523,7 @@ lg_ret:
 .segment "CLIENT_HIGHC"
 lg_esc:
     jsr kbd_get
-    bcc @done2            ; lone ESC = RUN/STOP: back to the menu, edits kept
+    bcc @done2            ; lone ESC = RUN/STOP: validate/connect (like RETURN)
     cmp #'['
     bne @drain
     jsr kbd_get
@@ -580,7 +580,7 @@ sf_blo:     .byte <srv_host, <srv_port, <auth_user, <lg_pass
 sf_bhi:     .byte >srv_host, >srv_port, >auth_user, >lg_pass
 sf_max:     .byte HOST_MAX, PORT_MAX, USER_MAX, PASS_MAX+$80
 
-s_lg_title: .byte $0D, $0A, "  C64SSH 0.4.11 - C64 Ultimate SSH", 0
+s_lg_title: .byte $0D, $0A, "  C64SSH 0.4.12 - C64 Ultimate SSH", 0
 s_lg_help:  .byte $0D, $0A, $0D, $0A
             .byte " UP/DN field  DEL erase", $0D, $0A
             .byte " RETURN connect", $0D, $0A, 0

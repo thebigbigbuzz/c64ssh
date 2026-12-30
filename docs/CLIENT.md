@@ -647,6 +647,23 @@ Three changes fixed the "hanging on authentication" report:
   tag names `v0.4.5` … `v0.4.10` once their releases are deleted, so those
   six release pages were removed together with the old tags and the
   confirmed-working v0.4.10 build is republished as **v0.4.11**.
+- **Debug-harness bugfix scan (0.4.12)**: CSI `P` (DCH) blanked the cells
+  at the cursor instead of the line end (the copy loop had decremented
+  `t_iter` to 0; it now blanks at `t_dst`), so `ABCDEFGH` + `ESC[2P` gives
+  `CDEFGH`; `net_write` rejects a UCI `sent` larger than the chunk it asked
+  for (`uci_tmpc`) and commits `net_wlen` only after the borrow check,
+  keeping the caller's `cz_b` intact (`send_keys` uses it for `rem_win`);
+  the entropy fallback switches SID voice 3 off after sampling;
+  the session screen (clear + command bar + `sb_start`) is set up before
+  `channel_phase`, so shell output that arrives with the pty-req/shell
+  replies (fed by `wait_chan_reply`) is no longer wiped by a clear after
+  the handshake — the first prompt could disappear on real hardware;
+  `SB_RODATA` moves to the LOW tail in the 80-column build (BANK is full);
+  `emu6502` analyzer fixes (dead store, early-return leak, double getenv).
+  Harness: `test_terminal_editing` (DCH/ICH/ECH), a stable post-auth prompt
+  wait + wrapped-row echo verification + dropped-tap retries in
+  `test_hw_c64u`, `ast.literal_eval`, missing kd6502 fixture exits 2
+  instead of skipping.
 
 ## 4. Display profiles and the amber CRT option
 

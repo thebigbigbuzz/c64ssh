@@ -357,6 +357,7 @@ def main() -> int:
     if not PRG.exists():
         sys.stderr.write("build/m0_video.prg missing; run 'make' first\n")
         return 2
+    PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
 
     exp = expected_cards()
     total = 0

@@ -131,9 +131,18 @@ sb_last:  .res 1               ; last ring bank; < 7 (0 at boot) = off
     .segment "SB_CODE"
 .endmacro
 .endif
+; 80-col: SB_RODATA (28 B of scrollback strings) fills LOW's 28-byte tail
+; exactly ($1FE4-$1FFF), freeing 28 bytes in the full BANK area (net_write's
+; sent validation); the 40-col build has BANK room and keeps it there.
+.ifdef BUILD80
+.macro SBR
+    .segment "SB_LOW"
+.endmacro
+.else
 .macro SBR
     .segment "SB_RODATA"
 .endmacro
+.endif
 
 ; ---------------------------------------------------------------------------
 ; sb_dma: one REU transfer of TCOLS bytes.  in: Y = STASH_CMD / FETCH_CMD,

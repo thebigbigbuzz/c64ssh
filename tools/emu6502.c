@@ -1106,7 +1106,7 @@ static int vic_frame(const char *path) {
             uint8_t cram = mem[0xD800 + (cell & 0x3FF)] & 0x0F;
             for (int py = 0; py < 8; py++) {
                 uint8_t bits = 0;
-                uint8_t fg = 0, cellbg = bg[0];
+                uint8_t fg = 0, cellbg = 0;
                 if (bmm) {
                     /* hires/multicolour bitmap: the VIC reuses its character
                      * fetch, so a cell is 8 consecutive bytes, one per pixel
@@ -1543,7 +1543,10 @@ int main(int argc, char **argv) {
     uint8_t *buf = load_file(prog, &n);
     if (!buf) return 2;
     if (load_addr < 0) {
-        if (n < 2) return 2;
+        if (n < 2) {
+            free(buf);
+            return 2;
+        }
         load_addr = buf[0] | (buf[1] << 8);
         memcpy(mem + load_addr, buf + 2, (size_t)n - 2);
     } else {
@@ -1593,19 +1596,21 @@ int main(int argc, char **argv) {
     vic_dd00 = 0x03;
     cpu_port = 0x37; /* KERNAL boot state: LORAM=1, HIRAM=1, CHAREN=1 */
     uci_debug = getenv("EMU_UCI_DEBUG") != NULL;
-    uci_trace_resp = getenv("EMU_TRACE_RESP") ? atoi(getenv("EMU_TRACE_RESP")) : 0;
-    if (getenv("EMU_RAND_HEX")) {
-        const char *h = getenv("EMU_RAND_HEX");
-        size_t hl = strlen(h);
+    const char *tr = getenv("EMU_TRACE_RESP");
+    uci_trace_resp = tr ? atoi(tr) : 0;
+    const char *rh = getenv("EMU_RAND_HEX");
+    if (rh) {
+        size_t hl = strlen(rh);
         rand_hex_len = 0;
         for (size_t i = 0; i + 1 < hl && rand_hex_len < (int)sizeof(rand_hex); i += 2) {
             unsigned b = 0;
-            if (sscanf(h + i, "%2x", &b) == 1) rand_hex[rand_hex_len++] = (uint8_t)b;
+            if (sscanf(rh + i, "%2x", &b) == 1) rand_hex[rand_hex_len++] = (uint8_t)b;
         }
     }
-    if (getenv("EMU_WATCH")) {
+    const char *wh = getenv("EMU_WATCH");
+    if (wh) {
         unsigned wa = 0, wl = 0;
-        if (sscanf(getenv("EMU_WATCH"), "%x:%x", &wa, &wl) >= 1) {
+        if (sscanf(wh, "%x:%x", &wa, &wl) >= 1) {
             watch_addr = (uint16_t)wa;
             watch_len = wl ? (uint16_t)wl : 1;
         }

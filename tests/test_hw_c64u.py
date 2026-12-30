@@ -179,35 +179,76 @@ def keys_for(text: str) -> list[str]:
     return out
 
 
+def type_command(dev: C64U, labels: dict[str, int], cmd: str,
+                 pause: float = 0.35, attempts: int = 4) -> None:
+    """Type cmd at the shell prompt, confirm the client's local echo, then
+    press RETURN.
+
+    A short REST `tap` can land inside the client's UCI READ_SOCKET window on
+    real hardware and be dropped (a lost 's' turned `seq 1 60` into
+    `eq 1 60`, which zsh rejected).  The echoed line is checked before RETURN;
+    a mangled line is erased with inst_del (DEL) and retyped."""
+    for _ in range(attempts):
+        for k in keys_for(cmd):
+            dev.tap(k)
+            time.sleep(pause)
+        deadline = time.time() + 4.0
+        echoed = False
+        while time.time() < deadline:
+            # The 40-column prompt is 30 chars, so a 13-char command wraps
+            # onto the next grid row; join the non-empty body rows and check
+            # the tail instead of a single row.
+            _, rows = screen(dev, labels)
+            joined = "".join(r for r in rows[1:] if r.strip()).rstrip()
+            if joined.endswith(cmd):
+                echoed = True
+                break
+            time.sleep(0.2)
+        if echoed:
+            dev.tap("return")
+            time.sleep(pause)
+            return
+        # erase the mangled partial input before retrying
+        for _ in range(len(cmd) + 2):
+            dev.tap("inst_del")
+            time.sleep(0.12)
+    raise AssertionError(
+        f"could not type {cmd!r} at the shell prompt:\n"
+        + screen_text(dev, labels))
+
+
 def discover(timeout: float = 2.5) -> str | None:
     """UDP ident on port 64: broadcast plus unicast to every ARP host."""
     token = f"c64ssh{os.getpid() % 100000:05d}"
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-    sock.bind(("", 0))
-    ip, mask = c64u_find.local_ipv4()
-    net = c64u_find.ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
-    for target in (str(net.broadcast_address), "255.255.255.255"):
-        try:
-            sock.sendto(c64u_find.ident_request(token), (target, 64))
-        except OSError:
-            pass
-    for h in c64u_find.arp_hosts():
-        try:
-            sock.sendto(c64u_find.ident_request(token), (h, 64))
-        except OSError:
-            pass
-    replies = c64u_find.ident_collect(sock, token, timeout)
-    for h in c64u_find.arp_hosts():              # unicast retry
-        try:
-            sock.sendto(c64u_find.ident_request(token), (h, 64))
-        except OSError:
-            pass
-    replies += c64u_find.ident_collect(sock, token, 1.0)
-    for r in replies:
-        if "Ultimate" in r.get("product", "") or "64" in r.get("product", ""):
-            return r["_addr"]
-    return replies[0]["_addr"] if replies else None
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.bind(("", 0))
+        ip, mask = c64u_find.local_ipv4()
+        net = c64u_find.ipaddress.IPv4Network(f"{ip}/{mask}", strict=False)
+        for target in (str(net.broadcast_address), "255.255.255.255"):
+            try:
+                sock.sendto(c64u_find.ident_request(token), (target, 64))
+            except OSError:
+                pass
+        for h in c64u_find.arp_hosts():
+            try:
+                sock.sendto(c64u_find.ident_request(token), (h, 64))
+            except OSError:
+                pass
+        replies = c64u_find.ident_collect(sock, token, timeout)
+        for h in c64u_find.arp_hosts():              # unicast retry
+            try:
+                sock.sendto(c64u_find.ident_request(token), (h, 64))
+            except OSError:
+                pass
+        replies += c64u_find.ident_collect(sock, token, 1.0)
+        for r in replies:
+            if "Ultimate" in r.get("product", "") or "64" in r.get("product", ""):
+                return r["_addr"]
+        return replies[0]["_addr"] if replies else None
+    finally:
+        sock.close()
 
 
 # ---------------------------------------------------------------------------
@@ -413,9 +454,7 @@ def check_scrollback(dev: C64U, labels: dict[str, int], cols: int,
     assert rows[0] == session_bar, f"session bar missing: {rows[0]!r}"
     live_col = dev.readmem(labels["t_col"], 1)[0]
 
-    for k in keys_for("seq 1 60\n"):
-        dev.tap(k)
-        time.sleep(0.35)
+    type_command(dev, labels, "seq 1 60")
     wait_sb(dev, labels, "seq 1 60 output + ring capture",
             lambda: (_sb_reg16(dev, labels, "sb_cnt") >= 37
                      and screen(dev, labels)[1][23] == "60" and
@@ -503,12 +542,19 @@ def shell_echo(dev: C64U, labels: dict[str, int],
     dev.tap("y")
     deadline = time.time() + 300
     while time.time() < deadline:
-        txt = screen_text(dev, labels)
-        flat = tc.flatten(txt)
-        if (txt.strip() and "Trust this host key" not in flat
-                and "Opening session channel" not in flat
+        # screen() reads the grid over several REST calls while the client is
+        # clearing/redrawing it, so a single snapshot can catch a half-cleared
+        # screen.  Require the post-auth screen to be stable before typing.
+        s1 = screen_text(dev, labels)
+        flat = tc.flatten(s1)
+        body = [r for r in s1.split("\n")[1:] if r.strip()]   # row 0 = bar
+        if (body and "Trust this host key" not in flat
+                and "Opening channel" not in flat
                 and "Authenticating" not in flat):
-            break
+            time.sleep(0.6)
+            s2 = screen_text(dev, labels)
+            if tc.flatten(s2) == flat and "Trust this host key" not in s2:
+                break
         time.sleep(0.5)
     else:
         raise AssertionError(f"no interactive shell prompt:\n{screen_text(dev, labels)}")
@@ -521,9 +567,7 @@ def shell_echo(dev: C64U, labels: dict[str, int],
     # into something else (e.g. 'echo helo123'), so retry the whole command
     # a few times before declaring failure.
     for attempt in range(3):
-        for k in keys_for("echo hello123\n"):
-            dev.tap(k)
-            time.sleep(0.35)
+        type_command(dev, labels, "echo hello123")
         deadline = time.time() + 60
         while time.time() < deadline:
             _, rows = screen(dev, labels)
@@ -790,9 +834,25 @@ def main() -> int:
                   f"hostkeys-00 ignored, >256 B shell output, DCS swallowed, "
                   f"DA1 answered ({time.time() - t2:.1f}s)")
 
-            for k in keys_for("hi\n"):
-                dev.tap(k)
-                time.sleep(0.35)
+            # MockSshd does not echo typed characters (each CHANNEL_DATA
+            # packet gets a C64SSH_PW_OK block), so verify each tap on the
+            # server side and retry a dropped one.
+            for ch in "hi":
+                for _ in range(10):
+                    before = len(mock.shell_rx)
+                    dev.tap(ch)
+                    deadline = time.time() + 1.5
+                    while time.time() < deadline:
+                        if len(mock.shell_rx) > before:
+                            break
+                        time.sleep(0.05)
+                    else:
+                        continue
+                    break
+                else:
+                    raise AssertionError(f"tap {ch!r} never reached the mock")
+            dev.tap("return")
+            time.sleep(0.35)
             wait_for(dev, labels, "C64SSH_PW_OK", timeout=120)
             assert b"hi\r" in mock.shell_rx, mock.shell_rx
             print(f"  PASS password-authenticated channel data on the real "

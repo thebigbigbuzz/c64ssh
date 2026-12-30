@@ -428,14 +428,16 @@ run_connection:
     ; large post-auth packets (hostkeys-00 GLOBAL_REQUEST from OpenSSH 10.6)
     lda #1
     sta auth_done
-    PUTS s_chan
-    jsr render_dirty
-    jsr channel_phase
-    bcs @ret
-    ; interactive session: command bar in grid row 0, terminal in rows 1..24
+    ; interactive session: command bar in grid row 0, terminal in rows 1..24.
+    ; Set the session screen up BEFORE channel_phase: wait_chan_reply feeds
+    ; channel data that arrives with the pty-req/shell replies to the terminal
+    ; (OpenSSH can send the shell's first output before/with the reply), and
+    ; a term_clear_home after channel_phase erased that first prompt.
     jsr term_clear_home
     jsr term_session_bar
     jsr sb_start               ; detect the REU size, reset the scrollback ring
+    jsr channel_phase
+    bcs @ret
     jsr session_loop
     jmp @ret
 @key_err:
@@ -688,7 +690,7 @@ recv_fail:
 ; ---------------------------------------------------------------------------
 ; version exchange (RFC 4253 section 4.2)
 ; ---------------------------------------------------------------------------
-var_line: .byte "SSH-2.0-C64U_SSH_0.4.11", $0D, $0A
+var_line: .byte "SSH-2.0-C64U_SSH_0.4.12", $0D, $0A
 var_line_e:
 
 ; net_getc: read one raw byte from the socket; C=1 on EOF/error
@@ -1663,7 +1665,7 @@ ssh_key_d:    SSH_EMIT_KEY_D
 ; (The 40-column build boots straight into the login form in login.s.)
 s_menu:
     .byte $0D, $0A
-    .byte "  C64SSH 0.4.11 - C64 Ultimate SSH", $0D, $0A
+    .byte "  C64SSH 0.4.12 - C64 Ultimate SSH", $0D, $0A
     .byte $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
     .byte "   2=80x25 green   3=80x25 amber", $0D, $0A
@@ -1688,8 +1690,6 @@ s_kex:
     .byte "Key exchange...", $0D, $0A, 0
 s_auth:
     .byte "Authenticating...", $0D, $0A, 0
-s_chan:
-    .byte "Opening channel...", $0D, $0A, 0
 s_tofu1:
     .byte $0D, $0A, "Host key:", $0D, $0A, "SHA256:", 0
 
