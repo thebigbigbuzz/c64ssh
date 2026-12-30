@@ -140,6 +140,26 @@
 > `test_terminal_editing` (DCH/ICH/ECH), stable-prompt wait + wrapped-row
 > echo verification + tap retries in `test_hw_c64u`, `ast.literal_eval` in
 > `test_crypto`, missing kd6502 fixture fails instead of skipping.
+>
+> **IL/DL, CSI parameter overflow, KEX guess (v0.4.13):** CSI `Ps L` (insert
+> lines) and `Ps M` (delete lines) are implemented (`t_il`/`t_dl`, shared
+> `t_lines_prep`) over the terminal area (grid rows `t_bar..24`, command bar
+> untouched), Ps clamped to the rows below the cursor, blank lines in the
+> current SGR, cursor to column 0.  Scrolling and line edits share
+> `t_mulcols` (row -> cells), `t_arr_up`/`t_arr_down` (per-array move by
+> `t_shift` cells) and `t_move_up_one`/`t_copy_back`; the grid width is a
+> build-time constant (`TERMCOLS`).  A 9th (or later) CSI parameter is
+> swallowed (overflow bit 7 of `t_vt_priv`) instead of merging into `p7`.
+> `first_kex_packet_follows` (RFC 4253 §7.1) is honoured: the server's
+> guessed kex / host-key algorithms (first token of each name-list,
+> `kex_nl_first`) are compared with the negotiated ones (`kex_flags` bits
+> 1/2); a wrong guess with the flag set (bit 3) makes `kex_phase` receive and
+> drop the next packet; a correct guess is used as the reply.  Harness:
+> `test_terminal_lines` (both builds), a 9-parameter row in `test_sgr_colors`,
+> `test_kex_guess` (`MockSshd`: `kex_algs`, `hostkey_algs`,
+> `first_kex_packet_follows`, `guess_payload`).  Memory: `kex_nl_first` in
+> the 38-byte HIGH hole at `$4DDA` (`KEX_HIGH`), `w_mpint_le32` in the
+> 33-byte hole at `$84DF` (`WIRE_HIGH`).
 
 > Real C64 Ultimate hardware validation of the display, login form, VIC bitmap,
 > REU cache reset behaviour, KEX/TOFU/auth/shell, password login, session
@@ -580,7 +600,7 @@ Implement a VT100/VT220/xterm subset sufficient for shell work, `vim`, `less`, `
 - CSI:
   - cursor movement: CUU/CUD/CUF/CUB, CUP/HVP, CHA/VPA, CNL/CPL, HPA;
   - erase: ED (0/1/2), EL (0/1/2), ECH;
-  - insert/delete: ICH, DCH, IL, DL;
+  - insert/delete: ICH, DCH, IL, DL;   (IL/DL: implemented in v0.4.13)
   - scrolling: SU, SD, DECSTBM scroll regions;
   - SGR: 0, 1, 2, 4, 7, 22, 24, 27, 30–37, 39, 40–47, 49, 90–97, 100–107, 38;5, 48;5, 38;2, 48;2;
   - mode set/reset: cursor visibility `?25`, alternate screen `?1049`/`?47`, autowrap `?7`, origin mode `?6`;

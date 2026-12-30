@@ -164,6 +164,9 @@ w_mpint_be32:
     jmp w_str
 
 ; --- w_mpint_le32: SSH mpint from 32-byte little-endian unsigned at srcp -----
+; Lives in its own segment (WIRE_HIGH): the client parks it in the 33-byte
+; alignment hole at $84DF in HIGH so BANK keeps room for the KEX code.
+.segment "WIRE_HIGH"
 w_mpint_le32:
     ldy #31
     ldx #0
@@ -178,6 +181,7 @@ w_mpint_le32:
     lda #>mp_be
     sta srcp+1
     jmp w_mpint_be32
+.segment "CODE"
 
 ; --- cstr_len: len16 = length of NUL-terminated string at srcp (max 255) -----
 cstr_len:

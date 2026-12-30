@@ -77,6 +77,19 @@ Layers (some have sub-layers; see the section comments):
      that rejects the password must leave the client on the "Authentication
      failed." result screen.
 
+  3h. IL/DL line editing (mock SSH server): CSI Ps L (insert lines) and
+     CSI Ps M (delete lines) on both builds: 1 and 2 lines inserted above /
+     deleted at the cursor row inside the terminal area (the session command
+     bar is never touched), Ps clamped to the rows left below the cursor,
+     new lines blank, cursor moved to column 0.
+
+  3i. KEX guess (mock SSH server): first_kex_packet_follows (RFC 4253 7.1).
+     A wrong kex guess or a wrong host-key guess (the server's first entry in
+     each name-list) sends a junk type-31 packet before the real reply: the
+     client must discard it and still reach TOFU with kex_err = 0; with a
+     correct guess the next packet is the real KEX_ECDH_REPLY and must be
+     used.
+
   3g. REU scrollback (mock SSH server): every session line that scrolls
      off grid row 1 is captured into the REU ring (banks 4..sb_last, sized
      by the REU size probe; 4/8/16/32/64/128 banks -> sb_last 3/7/15/31/
@@ -692,7 +705,22 @@ class MockSshd:
                  stall_after_newkeys: bool = False,
                  banner_delay: float = 0.0,
                  send_chunk: int = 0,
-                 sig_shape: str | None = None) -> None:
+                 sig_shape: str | None = None,
+                 kex_algs: bytes | None = None,
+                 hostkey_algs: bytes | None = None,
+                 first_kex_packet_follows: bool = False,
+                 guess_payload: bytes | None = None) -> None:
+        # RFC 4253 7.1 guess handling: kex_algs / hostkey_algs override the
+        # server name-lists (their FIRST entry is the server's guess).
+        # first_kex_packet_follows sets the KEXINIT boolean, and
+        # guess_payload (if given) is sent as the next packet right after
+        # KEXINIT, before the client's KEX_ECDH_INIT is even read.
+        self.kex_algs = kex_algs or (
+            b"curve25519-sha256,curve25519-sha256@libssh.org,"
+            b"kex-strict-s-v00@openssh.com")
+        self.hostkey_algs = hostkey_algs or b"ecdsa-sha2-nistp256"
+        self.first_kex_packet_follows = first_kex_packet_follows
+        self.guess_payload = guess_payload
         self.port = free_port()
         # Fragment every send into send_chunk-byte TCP writes (0 = whole
         # buffers).  Forces the client's receive path to reassemble the
@@ -847,10 +875,8 @@ class MockSshd:
 
         # --- KEXINIT (plaintext, seq 0) ----------------------------------
         i_s = (bytes([20]) + bytes(range(16))
-               + tcrypto.ssh_str(
-                   b"curve25519-sha256,curve25519-sha256@libssh.org,"
-                   b"kex-strict-s-v00@openssh.com")
-               + tcrypto.ssh_str(b"ecdsa-sha2-nistp256")
+               + tcrypto.ssh_str(self.kex_algs)
+               + tcrypto.ssh_str(self.hostkey_algs)
                + tcrypto.ssh_str(b"chacha20-poly1305@openssh.com")
                + tcrypto.ssh_str(b"chacha20-poly1305@openssh.com")
                + tcrypto.ssh_str(b"hmac-sha2-256")
@@ -859,8 +885,12 @@ class MockSshd:
                + tcrypto.ssh_str(b"none")
                + tcrypto.ssh_str(b"")
                + tcrypto.ssh_str(b"")
-               + b"\x00" + b"\x00" * 4)
+               + bytes([1 if self.first_kex_packet_follows else 0])
+               + b"\x00" * 4)
         send_plain(i_s)
+        if self.first_kex_packet_follows and self.guess_payload is not None:
+            # the server's guessed (wrong) KEX packet, sent without waiting
+            send_plain(self.guess_payload)
         i_c = recv_plain()                       # client KEXINIT, seq 0
         assert i_c[0] == 20, f"expected KEXINIT, got {i_c[0]}"
 
@@ -1945,7 +1975,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.12 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.13 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -1958,7 +1988,7 @@ def test_login_ui() -> None:
         r_help = next(i for i, ln in enumerate(rows) if "UP/DN field" in ln)
         r_conn = next(i for i, ln in enumerate(rows) if "RETURN connect" in ln)
         r_host = next(i for i, ln in enumerate(rows) if ln.lstrip().startswith("Host:"))
-        r_title = next(i for i, ln in enumerate(rows) if "C64SSH 0.4.12" in ln)
+        r_title = next(i for i, ln in enumerate(rows) if "C64SSH 0.4.13" in ln)
         assert r_title < r_help < r_conn < r_host, \
             f"commands must be at the top of the login form:\n{raw}"
         for gone in ("Auth:", "5 = Connection settings", "Select display profile",
@@ -2507,6 +2537,14 @@ SGR_ROWS = [
      b"\x1b[33mr\x1b[0m\x1b[1;90m--\x1b[0m\x1b[33mr\x1b[0m\x1b[1;90m--\x1b[0m\r\n",
      ".rw-r--r--", [6, 7, 2, 12, 7, 12, 12, 7, 12, 12],
      [2, 2, 2, 2, 0, 2, 2, 0, 2, 2]),
+    # 9th + CSI parameter is swallowed, not merged into p7.  'A': p7 stays
+    # 3 (ignored) and the 9th parameter (bold) is dropped -> black, no bold
+    # (before the fix p7 = 3*10+1 = 31 -> red).  'B': p7 = 1 (bold) and the
+    # 9th parameter (reverse) is dropped -> bold, not reverse (before the
+    # fix p7 = 1*10+7 = 17 -> ignored, not even bold).
+    (b"\x1b[30;30;30;30;30;30;30;3;1mA\x1b[0m"
+     b"\x1b[30;30;30;30;30;30;30;1;7mB\x1b[0m\r\n",
+     "AB", [0, 0], [0, 2]),
 ]
 SGR_BG_ROWS = {2: [2, 5, 14, 7, 0, 6], 5: [6, 2, 2, 2]}
 
@@ -2687,6 +2725,158 @@ def test_terminal_editing() -> None:
             emu.close()
         mock.stop()
         shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# layer 3d: IL (CSI L) / DL (CSI M) line editing, both builds
+# ---------------------------------------------------------------------------
+LINE_ROWS = {
+    2: "AAA", 3: "X", 4: "BBB", 5: "CCC",
+    7: "E1", 8: "E3", 9: "",
+    12: "F1", 13: "F4", 14: "", 15: "",
+    18: "D1", 19: "", 20: "", 21: "D2", 22: "", 23: "", 24: "",
+}
+# grid row 0 = session bar, row 1 = mock$ prompt, rows 2..24 below
+LINE_PAYLOAD = (
+    # IL 1 at grid row 3: BBB/CCC move down, row 3 goes blank; the cursor
+    # lands in column 0, so 'X' is written at the start of the new line
+    b"\x1b[2;1HAAA\x1b[3;1HBBB\x1b[4;1HCCC"
+    b"\x1b[3;2H\x1b[LX"
+    # DL 1 at grid row 8 (cursor was in column 3): E3 moves up, row 9 blank
+    b"\x1b[7;1HE1\x1b[8;1HE2\x1b[9;1HE3"
+    b"\x1b[8;4H\x1b[M"
+    # DL 2 at grid row 13: F3/F4 move up two rows, rows 14/15 blank
+    b"\x1b[12;1HF1\x1b[13;1HF2\x1b[14;1HF3\x1b[15;1HF4"
+    b"\x1b[13;1H\x1b[2M"
+    # IL 2 at grid row 19: D2..D4 move down two rows, rows 19/20 blank
+    b"\x1b[18;1HD1\x1b[19;1HD2\x1b[20;1HD3\x1b[21;1HD4"
+    b"\x1b[19;1H\x1b[2L"
+    # IL 99 at grid row 22: clamped to the 3 rows left (22..24), all blank
+    b"\x1b[22;1H\x1b[99L"
+    b"\x1b[10;1HLINESDONE\r\n"
+)
+
+
+def test_terminal_lines() -> None:
+    """IL (CSI Ps L) and DL (CSI Ps M) on both builds.
+
+    Insert/delete 1 and 2 lines at the cursor row inside the terminal area
+    (the session command bar in grid row 0 is never touched), clamp a huge
+    Ps to the rows left below the cursor, and move the cursor to column 0.
+    """
+    for variant in ("40", "80"):
+        work = Path(tempfile.mkdtemp(prefix=f"c64lines{variant}_"))
+        mock = MockSshd(user="alice", password="s3cret!",
+                        shell_output=LINE_PAYLOAD)
+        emu: EmuRun | None = None
+        try:
+            cfg = work / "cfg"
+            cfg.mkdir()
+            subprocess.run(
+                [PY, str(ROOT / "tools" / "sshconfig.py"), "--host",
+                 "127.0.0.1", "--port", str(mock.port), "--user", "cfguser",
+                 "--new-key", "--output", str(cfg / "ssh_config.inc")],
+                capture_output=True, text=True, check=True)
+            if variant == "40":
+                prg, lbl = build_client(cfg, work / "build40")
+            else:
+                prg, lbl = build_client(cfg, work / "build80", "80")
+            emu = EmuRun(prg, lbl)
+            if variant == "80":
+                emu.wait_for(CHOOSER80, timeout=60)
+                emu.tap("2")                      # 80x25 green
+            emu.wait_for(LOGIN_FORM, timeout=60)
+            _ui_set_login(emu, "alice", "s3cret!")
+            emu.wait_for("Trust this host key?", timeout=240)
+            emu.tap("y")
+            emu.wait_for("LINESDONE", timeout=240)
+            _, rows = emu.screen()
+            assert rows[0].startswith(SESSION_BAR if variant == "40"
+                                      else SESSION_BAR80), \
+                f"{variant}-col: command bar lost: {rows[0]!r}"
+            for r, want in sorted(LINE_ROWS.items()):
+                assert rows[r] == want, (f"{variant}-col IL/DL: grid row {r}: "
+                                         f"got {rows[r]!r}, want {want!r}\n"
+                                         + "\n".join(rows))
+            print(f"  PASS {variant}-col IL/DL: insert/delete 1 and 2 lines, "
+                  "clamped at the bottom, cursor column -> 0")
+            emu.quit()
+            emu = None
+            mock.stop()
+            assert mock.error is None, f"mock server error: {mock.error!r}"
+        finally:
+            if emu is not None:
+                emu.close()
+            mock.stop()
+            shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# layer 3e: first_kex_packet_follows guess handling (RFC 4253 7.1)
+# ---------------------------------------------------------------------------
+# A wrong-guess packet shaped like the real reply (type 31, SSH_MSG_KEXDH_REPLY
+# shares the number with SSH_MSG_KEX_ECDH_REPLY): if it is not skipped the
+# client parses it as the ECDH reply and fails with a KEX error.
+WRONG_GUESS = b"\x1f" + b"\x00" * 8
+
+
+def test_kex_guess() -> None:
+    """first_kex_packet_follows: skip a wrong guess, keep a correct one.
+
+    RFC 4253 7.1: when the server sets first_kex_packet_follows and its guess
+    (its first kex algorithm + first host-key algorithm) is not what was
+    negotiated, the next packet must be silently ignored; when the guess is
+    correct that next packet IS the real KEX reply and must be used.
+    """
+    cases = [
+        # (label, kex_algs, hostkey_algs, follows, guess payload)
+        ("kex guess wrong",
+         b"ecdh-sha2-nistp256,curve25519-sha256,"
+         b"kex-strict-s-v00@openssh.com",
+         b"ecdsa-sha2-nistp256", True, WRONG_GUESS),
+        ("host-key guess wrong",
+         b"curve25519-sha256,kex-strict-s-v00@openssh.com",
+         b"ssh-ed25519,ecdsa-sha2-nistp256", True, WRONG_GUESS),
+        ("follows with a correct guess keeps the real reply",
+         b"curve25519-sha256,curve25519-sha256@libssh.org,"
+         b"kex-strict-s-v00@openssh.com",
+         b"ecdsa-sha2-nistp256", True, None),
+    ]
+    for label, kex_algs, hostkey_algs, follows, guess in cases:
+        work = Path(tempfile.mkdtemp(prefix="c64kg_"))
+        mock = MockSshd(user="alice", password="s3cret!",
+                        shell_output=b"GUESSDONE\r\n",
+                        kex_algs=kex_algs, hostkey_algs=hostkey_algs,
+                        first_kex_packet_follows=follows,
+                        guess_payload=guess)
+        emu: EmuRun | None = None
+        try:
+            cfg = work / "cfg"
+            cfg.mkdir()
+            subprocess.run(
+                [PY, str(ROOT / "tools" / "sshconfig.py"), "--host",
+                 "127.0.0.1", "--port", str(mock.port), "--user", "cfguser",
+                 "--new-key", "--output", str(cfg / "ssh_config.inc")],
+                capture_output=True, text=True, check=True)
+            prg, lbl = build_client(cfg, work / "build")
+            emu = EmuRun(prg, lbl)
+            emu.wait_for(LOGIN_FORM, timeout=60)
+            _ui_set_login(emu, "alice", "s3cret!")
+            emu.wait_for("Trust this host key?", timeout=240)
+            ke = emu.byte("kex_err")
+            assert ke == 0, f"{label}: kex_err={ke} [{emu.state()}]"
+            emu.tap("y")
+            emu.wait_for("GUESSDONE", timeout=240)
+            print(f"  PASS first_kex_packet_follows: {label}")
+            emu.quit()
+            emu = None
+            mock.stop()
+            assert mock.error is None, f"mock server error: {mock.error!r}"
+        finally:
+            if emu is not None:
+                emu.close()
+            mock.stop()
+            shutil.rmtree(work, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
@@ -3968,6 +4158,18 @@ def main() -> int:
             test_terminal_editing()
         except AssertionError as e:
             print(f"  FAIL terminal editing layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_terminal_lines()
+        except AssertionError as e:
+            print(f"  FAIL IL/DL line editing layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_kex_guess()
+        except AssertionError as e:
+            print(f"  FAIL KEX guess layer: {e}")
             ok = False
     if ok:
         try:

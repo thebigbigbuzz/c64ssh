@@ -664,6 +664,27 @@ Three changes fixed the "hanging on authentication" report:
   wait + wrapped-row echo verification + dropped-tap retries in
   `test_hw_c64u`, `ast.literal_eval`, missing kd6502 fixture exits 2
   instead of skipping.
+- **IL/DL, CSI overflow and KEX guess (0.4.13)**:
+  - CSI `Ps L` (IL, insert lines) and CSI `Ps M` (DL, delete lines) are
+    implemented (`t_il` / `t_dl`): Ps (default 1) lines are inserted above
+    or deleted at the cursor row in `term_chars`/`term_attr` (and
+    `term_color` in the 40-col build), clamped to the rows left below the
+    cursor; the terminal area is grid rows `t_bar..24`, so the session
+    command bar is never touched; new lines are blank in the current SGR;
+    the cursor moves to column 0.  Scrolling and line edits share
+    `t_mulcols` (row -> cells), `t_arr_up`/`t_arr_down` (per-array row
+    move by `t_shift` cells), `t_move_up_one`/`t_copy_back`; the width is a
+    build-time constant (`TERMCOLS`).
+  - The CSI parser keeps the first 8 parameters (`t_vt_p0..p7`) exactly;
+    a 9th or later parameter is now swallowed (overflow bit 7 of
+    `t_vt_priv`) instead of having its digits appended to `p7`.
+  - `first_kex_packet_follows` (RFC 4253 §7.1) is honoured:
+    `ssh_kex_parse_kexinit` records whether the server's first kex
+    algorithm and first host-key algorithm (`kex_nl_first`) are the
+    negotiated ones (`kex_flags` bits 1/2); with the boolean TRUE and a
+    wrong guess it sets bit 3 and `kex_phase` receives and discards the
+    next packet before waiting for `KEX_ECDH_REPLY`.  A correct guess
+    (bit 3 clear) is used as the reply.  Tested by `test_kex_guess`.
 
 ## 4. Display profiles and the amber CRT option
 
@@ -832,7 +853,7 @@ cleared (or overwriting REU bank 3), after which the prompt returns.
   in tests with a RAM write). Cipher: `chacha20-poly1305@openssh.com` only.
   KEX: `curve25519-sha256` (and its `@libssh.org` alias).
 - Interactive shell only: no exec, no sftp/scp, no port forwarding, no agent,
-  no keyboard-interactive auth. No insert/delete-line (IL/DL).
+  no keyboard-interactive auth. (IL/DL line editing landed in 0.4.13.)
 - Scrollback: a REU ring of whole lines that scrolled off the top of the
   24-row session area (up to 60 ring banks = 3.75 MB: 32,760 lines of
   40×25 colour / 24,540 lines of 80×25 mono on a 64-bank REU; disabled

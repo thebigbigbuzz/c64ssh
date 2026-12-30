@@ -690,7 +690,7 @@ recv_fail:
 ; ---------------------------------------------------------------------------
 ; version exchange (RFC 4253 section 4.2)
 ; ---------------------------------------------------------------------------
-var_line: .byte "SSH-2.0-C64U_SSH_0.4.12", $0D, $0A
+var_line: .byte "SSH-2.0-C64U_SSH_0.4.13", $0D, $0A
 var_line_e:
 
 ; net_getc: read one raw byte from the socket; C=1 on EOF/error
@@ -838,11 +838,22 @@ kex_phase:
 @got_ki:
     jsr set_inptr
     jsr ssh_kex_parse_kexinit
-    bcs @alg_err
+    bcc :+
+    jmp @alg_err
+:
     jsr ssh_kex_ecdh_init
-    bcs @alg_err
+    bcc :+
+    jmp @alg_err
+:
     jsr send_tx
-    bcs @net_err
+    bcc :+
+    jmp @net_err
+:
+    lda kex_flags
+    and #8                 ; first_kex_packet_follows with a wrong guess?
+    beq @wait_rep
+    jsr recv_msg           ; RFC 4253 7.1: ignore the server's guessed packet
+    bne @recv_err
 @wait_rep:
     jsr recv_msg
     bne @recv_err
@@ -1665,7 +1676,7 @@ ssh_key_d:    SSH_EMIT_KEY_D
 ; (The 40-column build boots straight into the login form in login.s.)
 s_menu:
     .byte $0D, $0A
-    .byte "  C64SSH 0.4.12 - C64 Ultimate SSH", $0D, $0A
+    .byte "  C64SSH 0.4.13 - C64 Ultimate SSH", $0D, $0A
     .byte $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
     .byte "   2=80x25 green   3=80x25 amber", $0D, $0A

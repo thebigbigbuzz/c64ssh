@@ -131,6 +131,41 @@ kex_nl_token:
     sta strl+1
     jmp r_namelist_has
 
+; kex_nl_first lives in its own segment (KEX_HIGH) so the client can park
+; it in the 38-byte alignment hole at $4DE0 in HIGH: BANK (CODE) is full.
+.segment "KEX_HIGH"
+; kex_nl_first: is the FIRST token of the name-list saved in nl_p/nl_l
+; equal to the NUL-terminated string at (srcp)?  Z=1 = yes.
+; Used for RFC 4253 7.1 guess checking: the server's guess is its first
+; kex algorithm and its first host-key algorithm.  srcp must point at the
+; algorithm name just matched by kex_nl_token (r_namelist_has preserves
+; srcp).  Only name-lists shorter than 256 bytes are checked (every real
+; kex/host-key name-list and every name we offer is); a longer list is
+; reported as "not the first token", which at worst makes the client
+; treat the guess as wrong and skip one packet.
+kex_nl_first:
+    lda nl_l+1
+    bne @no
+    ldy #0
+@loop:
+    lda (nl_p),y
+    cmp #','
+    beq @end
+    cmp (srcp),y
+    bne @no
+    iny
+    cpy nl_l
+    bcc @loop
+@end:
+    lda (srcp),y           ; the name must end exactly here too
+    bne @no
+    lda #0                 ; Z=1: first token matches
+    rts
+@no:
+    lda #1                 ; Z=0: no match
+    rts
+.segment "CODE"
+
 ; kex_save_nl: save current strp/strl slice into nl_p/nl_l
 kex_save_nl:
     lda strp
@@ -325,6 +360,10 @@ ssh_kex_build_kexinit:
 ; in: inptr/inlen = server KEXINIT payload.  Saves I_S, negotiates algorithms.
 ; out: C=0 ok (kex_err=KEX_OK), C=1 failure (kex_err set)
 ;      kex_flags bit0 = strict kex acknowledged by server
+;      kex_flags bit1 = server's first kex algorithm is the negotiated one
+;      kex_flags bit2 = server's first host-key algorithm is the negotiated one
+;      kex_flags bit3 = first_kex_packet_follows with a wrong guess: the next
+;                       packet the server sends must be ignored (RFC 4253 7.1)
 ; ---------------------------------------------------------------------------
 ssh_kex_parse_kexinit:
     lda #0
@@ -424,6 +463,15 @@ ssh_kex_parse_kexinit:
     jmp @alg_bad
 :
 @kex_found:
+    ; RFC 4253 7.1: the server's guess (its first kex algorithm) is correct
+    ; only if it is the algorithm we just negotiated (srcp still points at
+    ; the matched name).  kex_flags bit1 = kex guess matches.
+    jsr kex_nl_first
+    bne :+
+    lda kex_flags
+    ora #2
+    sta kex_flags
+:
     ; strict kex marker (optional but recorded)
     lda #<str_strict_kex_s
     sta srcp
@@ -431,7 +479,8 @@ ssh_kex_parse_kexinit:
     sta srcp+1
     jsr kex_nl_token
     bne @no_strict
-    lda #1
+    lda kex_flags          ; keep bit1 (kex guess) set above
+    ora #1
     sta kex_flags
 @no_strict:
 
@@ -448,6 +497,14 @@ ssh_kex_parse_kexinit:
     jsr kex_nl_token
     beq :+
     jmp @alg_bad
+:
+    ; kex_flags bit2 = the server's first host-key algorithm is the
+    ; negotiated one (ecdsa-sha2-nistp256); srcp still points at the name
+    jsr kex_nl_first
+    bne :+
+    lda kex_flags
+    ora #4
+    sta kex_flags
 :
 
     ; --- 3. encryption c2s: chacha20-poly1305@openssh.com ---
@@ -535,6 +592,23 @@ ssh_kex_parse_kexinit:
     bcc :+
     jmp @bad
 :
+    ; RFC 4253 7.1: when first_kex_packet_follows is TRUE and the server's
+    ; guessed kex or host-key algorithm is not the negotiated one, the
+    ; packet the server sends next is a wrong guess and must be silently
+    ; ignored.  Record that in kex_flags bit3 (kex_phase drops one packet).
+    ; (A server that negotiates OpenSSH's strict KEX never sets this: that
+    ; extension forbids guessed packets; the skip path is for plain
+    ; RFC 4253 servers and for a server that guessed a different method.)
+    cmp #0                 ; (r_u8 leaves Z from inc rp, not from A)
+    beq @no_follows        ; FALSE: nothing follows
+    lda kex_flags
+    and #6                 ; bit1 (kex) and bit2 (host key) both set?
+    cmp #6
+    beq @no_follows        ; guess correct: the next packet is the real one
+    lda kex_flags
+    ora #8
+    sta kex_flags
+@no_follows:
     lda #4
     sta len16
     lda #0

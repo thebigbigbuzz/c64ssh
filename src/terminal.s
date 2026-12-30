@@ -14,11 +14,13 @@
 ; and truecolor (38;2;R;G;B, 48;2;R;G;B, quantised to the 6x6x6 cube /
 ; 24-step grey ramp first) to the nearest C64 colour.  Up to 8 CSI
 ; parameters are kept (t_vt_p0..t_vt_p7) so a full 38;2;R;G;B sequence
-; fits even after leading attributes; extended-colour sub-parameters are
-; consumed, never mis-read as SGR codes.
+; fits even after leading attributes; a 9th or later parameter is
+; swallowed (t_vt_priv bit 7), never merged into p7; extended-colour
+; sub-parameters are consumed, never mis-read as SGR codes.
 ;
 ; VT100 subset: CR LF BS TAB BEL FF SO SI, ESC ( B / ESC ( 0 (DEC
-; graphics), ESC 7/8/8/ D/E/M/c, CSI A B C D E F G d H f J K m P @ X s u.
+; graphics), ESC 7/8/8/ D/E/M/c, CSI A B C D E F G d H f J K L M m P @ X s u
+; (L/M = insert/delete lines at the cursor row, terminal area only).
 ; UTF-8 input is decoded for Latin-1 / common punctuation (2-byte) and
 ; for 3-byte E2 xx yy sequences (U+2000..U+2FFF) the right-pointing prompt
 ; arrows (❯ › → ➜ ▶ …) print '>' via s_utf8_gt_tab in BANK, everything
@@ -64,6 +66,16 @@ t_iter:     .res 2
 t_cnt:      .res 2
 t_lstart:   .res 2
 t_rgb_tmp:  .res 1        ; scratch for rgb_to_c64
+t_shift:    .res 2        ; row shift in cells for t_move_up_one/t_copy_back
+
+; Width of the grid is a build-time constant: term_init is always called
+; with 40 (BUILD40) or 80 (BUILD80), so every width test below is resolved
+; by the assembler instead of a runtime compare on t_cols.
+.ifdef BUILD40
+TERMCOLS = 40
+.else
+TERMCOLS = 80
+.endif
 
 .segment "TERM_CODE"
 
@@ -73,102 +85,69 @@ t_rgb_tmp:  .res 1        ; scratch for rgb_to_c64
 
 ; t_total: cz_d:cz_c = 25 * t_cols (1000 or 2000)
 t_total:
+.ifdef BUILD40
     lda #<1000
     sta cz_c
     lda #>1000
     sta cz_d
-    lda t_cols
-    cmp #80
-    bne @r
+.else
     lda #<2000
     sta cz_c
     lda #>2000
     sta cz_d
-@r: rts
+.endif
+    rts
+
+; t_mulcols: A = row count (0..24) -> cz_d:cz_c = A * TERMCOLS
+; A*40 = (A*5)<<3 and A*80 = (A*5)<<4; A*5 <= 120 so one byte holds it.
+t_mulcols:
+    sta t_tmp
+    asl a
+    asl a
+    clc
+    adc t_tmp                ; 5*A
+    tax
+.ifdef BUILD40
+    lsr a
+    lsr a
+    lsr a
+    lsr a
+    lsr a                    ; hi = (5*A)>>5
+    sta cz_d
+    txa
+    asl a
+    asl a
+    asl a                    ; lo = (5*A)<<3
+    sta cz_c
+.else
+    lsr a
+    lsr a
+    lsr a
+    lsr a                    ; hi = (5*A)>>4
+    sta cz_d
+    txa
+    asl a
+    asl a
+    asl a
+    asl a                    ; lo = (5*A)<<4
+    sta cz_c
+.endif
+    rts
 
 ; t_index: t_row/t_col -> t_idx ((t_row + t_bar) * t_cols + col)
 ; t_bar (0 or 1) is the reserved top row holding the session command bar;
 ; the terminal itself always addresses rows 0..24-t_bar.
+; Clobbers A, X, t_tmp, cz_c, cz_d.
 t_index:
     lda t_row
     clc
     adc t_bar                ; grid row = terminal row + reserved bar
-    sta t_tmp
-    lda t_cols
-    cmp #80
-    beq @w80
-    ; 40 cols: row*32 + row*8
-    lda t_tmp
-    lsr a
-    lsr a
-    lsr a
-    sta t_idx+1              ; row>>3
-    lda t_tmp
-    asl a
-    asl a
-    asl a
-    asl a
-    asl a
-    sta t_idx                ; (row<<5) & $FF
-    lda t_tmp
-    asl a
-    asl a
-    asl a
-    clc
-    adc t_idx
-    sta t_idx
-    lda t_idx+1
-    adc #0
-    sta t_idx+1
-    lda t_tmp
-    lsr a
-    lsr a
-    lsr a
-    lsr a
-    lsr a
-    clc
-    adc t_idx+1
-    sta t_idx+1
-    jmp @addcol
-@w80:
-    ; 80 cols: row*64 + row*16
-    lda t_tmp
-    lsr a
-    lsr a
-    sta t_idx+1              ; row>>2
-    lda t_tmp
-    asl a
-    asl a
-    asl a
-    asl a
-    asl a
-    asl a
-    sta t_idx                ; (row<<6) & $FF
-    lda t_tmp
-    asl a
-    asl a
-    asl a
-    asl a
-    clc
-    adc t_idx
-    sta t_idx
-    lda t_idx+1
-    adc #0
-    sta t_idx+1
-    lda t_tmp
-    lsr a
-    lsr a
-    lsr a
-    lsr a
-    clc
-    adc t_idx+1
-    sta t_idx+1
-@addcol:
-    lda t_idx
+    jsr t_mulcols            ; cz_d:cz_c = gridrow * TERMCOLS
+    lda cz_c
     clc
     adc t_col
     sta t_idx
-    lda t_idx+1
+    lda cz_d
     adc #0
     sta t_idx+1
     rts
@@ -258,9 +237,7 @@ t_fill_run:
     jsr t_ptr_idx
     lda t_attr
     jsr t_fill_array
-    lda t_cols
-    cmp #40
-    bne @done
+.ifdef BUILD40
     lda #<term_color
     ldx #>term_color
     jsr t_ptr_idx
@@ -271,7 +248,7 @@ t_fill_run:
     asl a
     ora t_bg
     jsr t_fill_array
-@done:
+.endif
     rts
 
 ; t_store_cell: store glyph A at t_idx with current attr/colour, mark row dirty
@@ -292,9 +269,7 @@ t_store_cell:
     jsr t_add_idx
     lda t_attr
     sta (cz_p0),y
-    lda t_cols
-    cmp #40
-    bne @no_col
+.ifdef BUILD40
     lda #<term_color
     sta cz_p0
     lda #>term_color
@@ -308,7 +283,7 @@ t_store_cell:
     ora t_bg
     ldy #0
     sta (cz_p0),y
-@no_col:
+.endif
     jmp t_mark_cur
 
 ; t_mark_cur: mark the current cursor row dirty (grid row = t_row + t_bar)
@@ -338,9 +313,7 @@ t_copy_cell:
     ldy #0
     lda (cz_p0),y
     sta (cz_p1),y
-    lda t_cols
-    cmp #40
-    bne @done
+.ifdef BUILD40
     lda #<term_color
     ldx #>term_color
     jsr t_ptr_src
@@ -350,7 +323,7 @@ t_copy_cell:
     ldy #0
     lda (cz_p0),y
     sta (cz_p1),y
-@done:
+.endif
     rts
 
 t_ptr_src:
@@ -400,18 +373,6 @@ t_bar_cnt:
     sta cz_d
 @r: rts
 
-; t_bar_off: cz_p0 += t_bar * t_cols (start at grid row 1, skip the bar)
-t_bar_off:
-    lda t_bar
-    beq @r
-    lda cz_p0
-    clc
-    adc t_cols
-    sta cz_p0
-    bcc @r
-    inc cz_p0+1
-@r: rts
-
 ; t_clear: erase screen, home cursor
 t_clear:
     jsr t_clear_no_home
@@ -424,14 +385,22 @@ t_clear:
 ; ---------------------------------------------------------------------------
 ; scrolling
 ; ---------------------------------------------------------------------------
-; t_move_up_one: copy cz_d:cz_c bytes from (cz_p0 + t_cols) to (cz_p0)
+; t_shift_row: t_shift = TERMCOLS (one-row move)
+t_shift_row:
+    lda #TERMCOLS
+    sta t_shift
+    lda #0
+    sta t_shift+1
+    rts
+
+; t_move_up_one: copy cz_d:cz_c bytes from (cz_p0 + t_shift) to (cz_p0)
 t_move_up_one:
     lda cz_p0
     clc
-    adc t_cols
+    adc t_shift
     sta cz_p1
     lda cz_p0+1
-    adc #0
+    adc t_shift+1
     sta cz_p1+1
     ldy #0
     ldx cz_d
@@ -457,63 +426,86 @@ t_move_up_one:
 @done:
     rts
 
+; t_area_len: cz_d:cz_c = (24 - t_bar) * TERMCOLS, the cells a one-line
+; scroll of the terminal area moves (everything below the first terminal row)
+t_area_len:
+    lda #24
+    sec
+    sbc t_bar
+    jmp t_mulcols
+
+; t_arr_up: move cz_d:cz_c bytes at offset t_idx up by t_shift in every
+; grid array (chars, attr, and colour in the 40-column build)
+t_arr_up:
+    lda #<term_chars
+    ldx #>term_chars
+    jsr t_arr_up1
+    lda #<term_attr
+    ldx #>term_attr
+    jsr t_arr_up1
+.ifdef BUILD40
+    lda #<term_color
+    ldx #>term_color
+    jsr t_arr_up1
+.endif
+    rts
+t_arr_up1:
+    jsr t_ptr_idx
+    jmp t_move_up_one
+
+; t_arr_down: move cz_d:cz_c bytes at offset t_idx down by t_shift in every
+; grid array.  t_copy_back consumes cz_d:cz_c, so the length is parked in
+; t_cnt and reloaded for each array.
+t_arr_down:
+    lda cz_c
+    sta t_cnt
+    lda cz_d
+    sta t_cnt+1
+    lda #<term_chars
+    ldx #>term_chars
+    jsr t_arr_down1
+    lda #<term_attr
+    ldx #>term_attr
+    jsr t_arr_down1
+.ifdef BUILD40
+    lda #<term_color
+    ldx #>term_color
+    jsr t_arr_down1
+.endif
+    rts
+t_arr_down1:
+    jsr t_ptr_idx            ; A/X = array base (must run before A is reused)
+    lda t_cnt
+    sta cz_c
+    lda t_cnt+1
+    sta cz_d
+    jmp t_copy_back
+
 ; t_scroll_up: scroll the terminal area (grid rows t_bar..24) up one line,
 ; clear the bottom line; grid row 0 (t_bar=1) is left untouched.
 ; scrollback.s hooks the top of this routine (jsr sb_capture) to copy grid
 ; row 1 - the line being discarded - into the REU ring before it is lost.
 t_scroll_up:
     jsr sb_capture
-    lda #<960
-    sta cz_c
-    lda #>960
-    sta cz_d
-    lda t_cols
-    cmp #40
-    beq @cnt
-    lda #<1920
-    sta cz_c
-    lda #>1920
-    sta cz_d
-@cnt:
-    jsr t_bar_cnt
-    lda #<term_chars
-    sta cz_p0
-    lda #>term_chars
-    sta cz_p0+1
-    jsr t_bar_off
-    jsr t_move_up_one
-    lda #<term_attr
-    sta cz_p0
-    lda #>term_attr
-    sta cz_p0+1
-    jsr t_bar_off
-    jsr t_move_up_one
-    lda t_cols
-    cmp #40
-    bne @blank
-    lda #<term_color
-    sta cz_p0
-    lda #>term_color
-    sta cz_p0+1
-    jsr t_bar_off
-    jsr t_move_up_one
-@blank:
-    ; clear last row
-    lda t_cols
-    cmp #40
-    beq @last40
-    lda #<1920
+    jsr t_shift_row
+    jsr t_area_len
+    lda #0                   ; t_idx = offset of the first terminal row
     sta t_idx
-    lda #>1920
     sta t_idx+1
-    jmp @fill
-@last40:
-    lda #<960
+    lda t_bar
+    beq @go
+    lda #TERMCOLS            ; t_bar=1: grid row 1, skip the command row
     sta t_idx
-    lda #>960
+@go:
+    jsr t_arr_up
+    ; clear the bottom grid row (row 24)
+    lda #24
+    jsr t_mulcols
+    lda cz_c
+    sta t_idx
+    lda cz_d
     sta t_idx+1
-@fill:
-    lda t_cols
+    lda #TERMCOLS
     sta cz_c
     lda #0
     sta cz_d
@@ -523,59 +515,115 @@ t_scroll_up:
 ; t_scroll_down: scroll the terminal area (grid rows t_bar..24) down one
 ; line, clear its top line; grid row 0 (t_bar=1) is left untouched
 t_scroll_down:
-    lda #<960
-    sta cz_c
-    lda #>960
-    sta cz_d
-    lda t_cols
-    cmp #40
-    beq @cnt
-    lda #<1920
-    sta cz_c
-    lda #>1920
-    sta cz_d
-@cnt:
-    jsr t_bar_cnt
-    lda #<term_chars
-    sta cz_p0
-    lda #>term_chars
-    sta cz_p0+1
-    jsr t_bar_off
-    jsr t_copy_back
-    lda #<term_attr
-    sta cz_p0
-    lda #>term_attr
-    sta cz_p0+1
-    jsr t_bar_off
-    jsr t_copy_back
-    lda t_cols
-    cmp #40
-    bne @blank
-    lda #<term_color
-    sta cz_p0
-    lda #>term_color
-    sta cz_p0+1
-    jsr t_bar_off
-    jsr t_copy_back
-@blank:
-    lda #0
+    jsr t_shift_row
+    jsr t_area_len
+    lda #0                   ; t_idx = offset of the first terminal row
     sta t_idx
     sta t_idx+1
     lda t_bar
-    beq @top
-    lda t_cols
-    sta t_idx                ; clear grid row 1, not the command row
-@top:
-    lda t_cols
+    beq @go
+    lda #TERMCOLS            ; t_bar=1: grid row 1, skip the command row
+    sta t_idx
+@go:
+    jsr t_arr_down
+    lda #TERMCOLS            ; t_idx still = first terminal row: clear it
     sta cz_c
     lda #0
     sta cz_d
     jsr t_fill_run
     jmp t_mark_all
 
-; t_copy_back: move cz_d:cz_c bytes from cz_p0 to cz_p0+t_cols (backwards)
+; ---------------------------------------------------------------------------
+; IL (CSI Ps L) / DL (CSI Ps M): insert / delete Ps lines at the cursor row.
+; Only the terminal area (grid rows t_bar..24) is affected; the cursor moves
+; to column 0 of its row (ECMA-48).  Rows pushed past the bottom are lost;
+; new lines are blank in the current SGR.
+; ---------------------------------------------------------------------------
+; t_lines_prep: shared setup for t_il / t_dl.  n = min(Ps, rows from the
+; cursor to the bottom of the area).
+; out: t_idx = cursor-row cell offset, t_shift = n * TERMCOLS,
+;      cz_d:cz_c = (rows left to move) * TERMCOLS, Z=1 if that is 0
+;      cz_a = clamped n, cz_f = rows from the cursor row to row 24
+t_lines_prep:
+    jsr t_count_p0           ; A = Ps (0 -> 1)
+    sta cz_a
+    lda t_row
+    clc
+    adc t_bar
+    sta cz_e                 ; grid row of the cursor
+    lda #25
+    sec
+    sbc cz_e
+    sta cz_f                 ; rows from the cursor row to row 24
+    cmp cz_a
+    bcs @clamp
+    sta cz_a                 ; n = everything from the cursor down
+@clamp:
+    lda cz_e
+    jsr t_mulcols            ; grid row * TERMCOLS
+    lda cz_c
+    sta t_idx
+    lda cz_d
+    sta t_idx+1
+    lda cz_a
+    jsr t_mulcols            ; n * TERMCOLS -> t_shift
+    lda cz_c
+    sta t_shift
+    lda cz_d
+    sta t_shift+1
+    lda cz_f
+    sec
+    sbc cz_a
+    jsr t_mulcols            ; (rows below the block) * TERMCOLS
+    lda cz_c
+    ora cz_d
+    rts
+
+; t_il: CSI Ps L - insert Ps blank lines at the cursor row (shift down)
+t_il:
+    jsr t_lines_prep
+    beq @blank
+    jsr t_arr_down
+@blank:
+    lda t_shift
+    sta cz_c
+    lda t_shift+1
+    sta cz_d
+    jsr t_fill_run
+    lda #0
+    sta t_col
+    sta t_wrap
+    jmp t_mark_all
+
+; t_dl: CSI Ps M - delete Ps lines at the cursor row (shift up, blank lines
+; appear at the bottom of the terminal area)
+t_dl:
+    jsr t_lines_prep
+    beq @blank
+    jsr t_arr_up
+@blank:
+    ; blank the last n grid rows: offset (25 - n) * TERMCOLS
+    lda #25
+    sec
+    sbc cz_a
+    jsr t_mulcols
+    lda cz_c
+    sta t_idx
+    lda cz_d
+    sta t_idx+1
+    lda t_shift
+    sta cz_c
+    lda t_shift+1
+    sta cz_d
+    jsr t_fill_run
+    lda #0
+    sta t_col
+    sta t_wrap
+    jmp t_mark_all
+
+; t_copy_back: move cz_d:cz_c bytes from cz_p0 to cz_p0+t_shift (backwards)
 t_copy_back:
-    ; src_end = base + count - 1 ; dst_end = src_end + t_cols
+    ; src_end = base + count - 1 ; dst_end = src_end + t_shift
     lda cz_p0
     clc
     adc cz_c
@@ -589,17 +637,17 @@ t_copy_back:
     dec cz_p1+1
 @n1:
     dec cz_p1
-    ; dst = src + t_cols
+    ; dst = src + t_shift
     lda cz_p1
     sta cz_p0
     lda cz_p1+1
     sta cz_p0+1
     clc
     lda cz_p0
-    adc t_cols
+    adc t_shift
     sta cz_p0
     lda cz_p0+1
-    adc #0
+    adc t_shift+1
     sta cz_p0+1
     ; loop cz_d:cz_c bytes, Y=0
 @loop:
@@ -1266,6 +1314,10 @@ tc_at:
     jmp t_ich
 tc_X:
     jmp t_ech
+tc_L:
+    jmp t_il
+tc_M:
+    jmp t_dl
 tc_save:
     lda t_row
     sta t_save_row
@@ -1320,6 +1372,10 @@ t_csi_tab:
     .word tc_at
     .byte 'X'
     .word tc_X
+    .byte 'L'
+    .word tc_L
+    .byte 'M'
+    .word tc_M
     .byte 's'
     .word tc_save
     .byte 'u'
@@ -1875,7 +1931,7 @@ term_putc:
     sta t_vt_state
     lda #0
     sta t_vt_np
-    sta t_vt_priv
+    sta t_vt_priv         ; bit0 = '?' private, bit7 = parameter overflow
     ldx #7
 @csi_clr:
     sta t_vt_p0,x
@@ -1893,7 +1949,11 @@ term_putc:
     bcc @csi_low          ; never applied)
     cmp #'9'+1
     bcs @csi_high
-    ; digit: p = p*10 + digit, saturating at 255 (truecolor R/G/B)
+    ; digit: p = p*10 + digit, saturating at 255 (truecolor R/G/B).
+    ; Once a 9th parameter has been seen (t_vt_priv bit 7) every further
+    ; digit is swallowed instead of merging into p7.
+    bit t_vt_priv
+    bmi @csi_ovf
     sec
     sbc #'0'
     sta t_tmp
@@ -1919,8 +1979,12 @@ term_putc:
     sta t_vt_p0,x
     rts
 @csi_priv:
-    lda #1
+    lda t_vt_priv
+    ora #1                ; '?' private marker (keep the overflow bit)
     sta t_vt_priv
+    rts
+@csi_ovf:
+    ; digit of a 9th or later parameter: discard
     rts
 @csi_low:
     ; other intermediates / control bytes ignored
@@ -1931,7 +1995,14 @@ term_putc:
     bcs @csi_semi_x
     inx
     stx t_vt_np
+    rts
 @csi_semi_x:
+    ; 9th and later parameters: mark overflow so their digits are dropped
+    ; (they used to be appended to p7, e.g. ESC[1;1;1;1;1;1;1;3;1m made
+    ; p7 = 31 = red instead of leaving p7 = 3 and ignoring the 9th)
+    lda t_vt_priv
+    ora #$80
+    sta t_vt_priv
     rts
 @csi_high:
     cmp #$40
@@ -1952,6 +2023,7 @@ term_putc:
     jmp @csi_scan
 @csi_found:
     lda t_vt_priv
+    and #1
     bne @csi_ign          ; ESC [ ? ... : not supported, ignore
     lda t_csi_tab+1,x
     sta cz_p0

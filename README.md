@@ -276,6 +276,31 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   across wrapped 40-column rows and retries dropped taps.  `test_crypto`
   uses `ast.literal_eval`; `test_emu6502` fails (exit 2) instead of skipping
   when the committed fixture is missing.
+  v0.4.13 completes three terminal/KEX items that were left open in 0.4.12.
+  **IL/DL**: CSI `L` (insert lines) and CSI `M` (delete lines) are now
+  implemented — Ps lines (default 1) inserted above / deleted at the cursor
+  row inside the terminal area (the session command bar is never touched),
+  Ps clamped to the rows left below the cursor, the new lines blank in the
+  current SGR, and the cursor moves to column 0 (ECMA-48).  The scroll and
+  line routines now share one row-move helper (`t_arr_up`/`t_arr_down`,
+  `t_mulcols`), and the grid width is a build-time constant, which paid for
+  the new code.  **CSI parameters**: a 9th (and later) parameter is now
+  swallowed instead of being appended to `p7` (so `ESC[30;…;30;3;1m` no
+  longer turns `p7` into 31 = red, nor `ESC[…;1;7m` into 17); up to 8
+  parameters are kept exactly.  **KEX guess**: the server's
+  `first_kex_packet_follows` boolean is honoured per RFC 4253 §7.1 — the
+  client records whether the server's guessed kex and host-key algorithms
+  (the first entry of each name-list) are the negotiated ones, and when the
+  guess is wrong (`kex_flags` bit 3) it receives and discards the next
+  packet before waiting for `KEX_ECDH_REPLY`; a correct guess is used as
+  the reply.  New tests: `test_terminal_lines` (IL/DL 1 and 2 lines, clamp
+  at the bottom, cursor column, both builds), an extra SGR row for 9-param
+  sequences, and `test_kex_guess` (wrong kex guess, wrong host-key guess,
+  correct guess with a real reply; `MockSshd` gained `kex_algs`,
+  `hostkey_algs`, `first_kex_packet_follows` and `guess_payload`).
+  Memory: `kex_nl_first` lives in the 38-byte HIGH alignment hole at
+  `$4DDA` (`KEX_HIGH`) and `w_mpint_le32` in the 33-byte hole at `$84DF`
+  (`WIRE_HIGH`).
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a
@@ -677,8 +702,8 @@ permissive font licence, and the GPL-3.0 Klaus Dormann test fixture); see
    (accepted keys skip the TOFU prompt and a changed key warns). A
    `known_hosts` import or more slots would be a natural extension.
 3. Optional protocol width: rekeying, Ed25519/RSA host and user keys,
-   `known_hosts` import, keyboard-interactive auth, or IL/DL terminal
-   support (scrollback is done, REU ring up to 3.75 MB).
+   `known_hosts` import, or keyboard-interactive auth (scrollback is done,
+   REU ring up to 3.75 MB, and IL/DL landed in v0.4.13).
 4. Run `m0_uci.prg` on hardware as well if a standalone UCI timing check is
    wanted (real DNS/TCP timing, FPGA fence timing, READ_SOCKET 40 ms empty
    read, `GET_RANDOM`, UCI DOS, REU DMA).
