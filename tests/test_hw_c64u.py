@@ -599,6 +599,15 @@ def main() -> int:
             # the DA1 query must be answered; DCS/private queries must not
             # leak to the screen.
             wait_for(dev, labels, "BIGEND", timeout=300)
+            # 0.4.9: grid row 0 is the reverse-video command bar; the shell
+            # output (BIGEND) arrived in the 24 rows below it.
+            _, rows = screen(dev, labels)
+            assert rows[0] == tc.SESSION_BAR, \
+                f"session command bar missing on row 0: {rows[0]!r}"
+            assert dev.readmem(labels["t_bar"], 1) == b"\x01", \
+                "t_bar must be 1 in the interactive session"
+            print(f"  PASS session command bar on the real C64U: row 0 "
+                  f"{tc.SESSION_BAR!r} ({time.time() - t2:.1f}s)")
             flat = tc.flatten(screen_text(dev, labels))
             for junk in ("q696e646e", "query-os-name", ">0q", "+q"):
                 assert junk not in flat, f"query leaked to screen: {junk!r}"

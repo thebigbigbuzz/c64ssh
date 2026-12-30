@@ -41,9 +41,11 @@
 .import t_vt_state, t_vt_np, t_vt_p0, t_vt_p1, t_vt_p2, t_vt_p3
 .import t_vt_p4, t_vt_p5, t_vt_p6, t_vt_p7
 .import t_vt_priv, t_wrap, t_save_row, t_save_col, t_dirty
+.import t_bar
 .importzp cz_a, cz_b, cz_c, cz_d, cz_e, cz_f, cz_p0, cz_p1, cz_p2
 
 .export term_init, term_feed_buf, term_putc, t_puts, term_clear_home
+.export term_session_bar
 .export t_pp, t_inp, t_inlen
 
 .segment "APP"
@@ -81,25 +83,31 @@ t_total:
     sta cz_d
 @r: rts
 
-; t_index: t_row/t_col -> t_idx (row * t_cols + col)
+; t_index: t_row/t_col -> t_idx ((t_row + t_bar) * t_cols + col)
+; t_bar (0 or 1) is the reserved top row holding the session command bar;
+; the terminal itself always addresses rows 0..24-t_bar.
 t_index:
+    lda t_row
+    clc
+    adc t_bar                ; grid row = terminal row + reserved bar
+    sta t_tmp
     lda t_cols
     cmp #80
     beq @w80
     ; 40 cols: row*32 + row*8
-    lda t_row
+    lda t_tmp
     lsr a
     lsr a
     lsr a
     sta t_idx+1              ; row>>3
-    lda t_row
+    lda t_tmp
     asl a
     asl a
     asl a
     asl a
     asl a
     sta t_idx                ; (row<<5) & $FF
-    lda t_row
+    lda t_tmp
     asl a
     asl a
     asl a
@@ -109,7 +117,7 @@ t_index:
     lda t_idx+1
     adc #0
     sta t_idx+1
-    lda t_row
+    lda t_tmp
     lsr a
     lsr a
     lsr a
@@ -121,11 +129,11 @@ t_index:
     jmp @addcol
 @w80:
     ; 80 cols: row*64 + row*16
-    lda t_row
+    lda t_tmp
     lsr a
     lsr a
     sta t_idx+1              ; row>>2
-    lda t_row
+    lda t_tmp
     asl a
     asl a
     asl a
@@ -133,7 +141,7 @@ t_index:
     asl a
     asl a
     sta t_idx                ; (row<<6) & $FF
-    lda t_row
+    lda t_tmp
     asl a
     asl a
     asl a
@@ -144,7 +152,7 @@ t_index:
     lda t_idx+1
     adc #0
     sta t_idx+1
-    lda t_row
+    lda t_tmp
     lsr a
     lsr a
     lsr a
@@ -298,7 +306,13 @@ t_store_cell:
     ldy #0
     sta (cz_p0),y
 @no_col:
+    jmp t_mark_cur
+
+; t_mark_cur: mark the current cursor row dirty (grid row = t_row + t_bar)
+t_mark_cur:
     lda t_row
+    clc
+    adc t_bar
     jmp t_mark_row
 
 ; t_copy_cell: copy cell at index t_src to index t_dst
@@ -354,14 +368,46 @@ t_ptr_dst:
     sta cz_p1+1
     rts
 
-; t_clear_no_home: erase all cells, mark all dirty (cursor untouched)
+; t_clear_no_home: erase the terminal area (grid rows t_bar..24), mark all
+; dirty (cursor untouched)
 t_clear_no_home:
     lda #0
     sta t_idx
     sta t_idx+1
     jsr t_total
+    jsr t_bar_cnt            ; when t_bar=1 leave the command row alone
+    lda t_bar
+    beq @go
+    lda t_cols
+    sta t_idx                ; first terminal cell = grid row 1, col 0
+@go:
     jsr t_fill_run
     jmp t_mark_all
+
+; t_bar_cnt: cz_d:cz_c -= t_bar * t_cols (one row fewer to move/clear)
+t_bar_cnt:
+    lda t_bar
+    beq @r
+    lda cz_c
+    sec
+    sbc t_cols
+    sta cz_c
+    lda cz_d
+    sbc #0
+    sta cz_d
+@r: rts
+
+; t_bar_off: cz_p0 += t_bar * t_cols (start at grid row 1, skip the bar)
+t_bar_off:
+    lda t_bar
+    beq @r
+    lda cz_p0
+    clc
+    adc t_cols
+    sta cz_p0
+    bcc @r
+    inc cz_p0+1
+@r: rts
 
 ; t_clear: erase screen, home cursor
 t_clear:
@@ -408,7 +454,8 @@ t_move_up_one:
 @done:
     rts
 
-; t_scroll_up: scroll whole screen up one line, clear bottom line
+; t_scroll_up: scroll the terminal area (grid rows t_bar..24) up one line,
+; clear the bottom line; grid row 0 (t_bar=1) is left untouched
 t_scroll_up:
     lda #<960
     sta cz_c
@@ -422,15 +469,18 @@ t_scroll_up:
     lda #>1920
     sta cz_d
 @cnt:
+    jsr t_bar_cnt
     lda #<term_chars
     sta cz_p0
     lda #>term_chars
     sta cz_p0+1
+    jsr t_bar_off
     jsr t_move_up_one
     lda #<term_attr
     sta cz_p0
     lda #>term_attr
     sta cz_p0+1
+    jsr t_bar_off
     jsr t_move_up_one
     lda t_cols
     cmp #40
@@ -439,6 +489,7 @@ t_scroll_up:
     sta cz_p0
     lda #>term_color
     sta cz_p0+1
+    jsr t_bar_off
     jsr t_move_up_one
 @blank:
     ; clear last row
@@ -463,7 +514,8 @@ t_scroll_up:
     jsr t_fill_run
     jmp t_mark_all
 
-; t_scroll_down: scroll whole screen down one line, clear top line
+; t_scroll_down: scroll the terminal area (grid rows t_bar..24) down one
+; line, clear its top line; grid row 0 (t_bar=1) is left untouched
 t_scroll_down:
     lda #<960
     sta cz_c
@@ -477,15 +529,18 @@ t_scroll_down:
     lda #>1920
     sta cz_d
 @cnt:
+    jsr t_bar_cnt
     lda #<term_chars
     sta cz_p0
     lda #>term_chars
     sta cz_p0+1
+    jsr t_bar_off
     jsr t_copy_back
     lda #<term_attr
     sta cz_p0
     lda #>term_attr
     sta cz_p0+1
+    jsr t_bar_off
     jsr t_copy_back
     lda t_cols
     cmp #40
@@ -494,11 +549,17 @@ t_scroll_down:
     sta cz_p0
     lda #>term_color
     sta cz_p0+1
+    jsr t_bar_off
     jsr t_copy_back
 @blank:
     lda #0
     sta t_idx
     sta t_idx+1
+    lda t_bar
+    beq @top
+    lda t_cols
+    sta t_idx                ; clear grid row 1, not the command row
+@top:
     lda t_cols
     sta cz_c
     lda #0
@@ -560,11 +621,13 @@ t_copy_back:
     bne @loop
     rts
 
-; t_lf: line feed with scroll at bottom
+; t_lf: line feed with scroll at the bottom of the terminal area
 t_lf:
     lda #0
     sta t_wrap
     lda t_row
+    clc
+    adc t_bar                ; grid row = terminal row + reserved bar
     cmp #24
     bcs @scroll
     inc t_row
@@ -593,14 +656,7 @@ t_move_down:
     lda t_row
     clc
     adc cz_a
-    cmp #25
-    bcc @ok
-    lda #24
-@ok:
-    sta t_row
-    lda #0
-    sta t_wrap
-    rts
+    ; falls through to t_set_row
 
 t_move_right:
     sta cz_a
@@ -638,19 +694,34 @@ t_count_p0:
     lda #1
 @x: rts
 
-; A = 1-based row parameter -> t_row clamped 0..24 (0 -> 0)
-t_abs_row:
-    beq @zero
-    sec
-    sbc #1
+; t_set_row: A = candidate terminal row -> clamped to 0..24-t_bar,
+; stored in t_row, t_wrap cleared (t_move_down falls through here)
+t_set_row:
+    sta cz_a
+    clc
+    adc t_bar
     cmp #25
     bcc @ok
     lda #24
-@ok:
+    sec
+    sbc t_bar
     sta t_row
     lda #0
     sta t_wrap
     rts
+@ok:
+    lda cz_a
+    sta t_row
+    lda #0
+    sta t_wrap
+    rts
+
+; A = 1-based row parameter -> t_row clamped 0..24-t_bar (0 -> 0)
+t_abs_row:
+    beq @zero
+    sec
+    sbc #1
+    jmp t_set_row
 @zero:
     sta t_row
     sta t_wrap
@@ -710,9 +781,26 @@ t_ed:
     lda #0
     sta t_idx
     sta t_idx+1
+    lda t_bar
+    beq @ed1go
+    lda cz_c                ; skip the reserved command row
+    sec
+    sbc t_cols
+    sta cz_c
+    lda cz_d
+    sbc #0
+    sta cz_d
+    lda t_cols
+    sta t_idx
+@ed1go:
     jsr t_fill_run
     jmp t_mark_all
 
+.ifdef BUILD80
+.segment "TERM_COLD_H"
+.else
+.segment "TERM_COLD_B"
+.endif
 t_el:
     sta cz_b
     jsr t_index
@@ -761,10 +849,15 @@ t_el:
     sta cz_d
     jsr t_fill_run
 @mark:
-    lda t_row
-    jmp t_mark_row
+    jmp t_mark_cur
+.segment "TERM_CODE"
 
 ; DCH: delete N characters at cursor (shift line left)
+.ifdef BUILD80
+.segment "TERM_COLD_H"      ; cold terminal routines live in HIGH (80) / BANK (40)
+.else
+.segment "TERM_COLD_B"
+.endif
 t_dch:
     jsr t_count_p0
     sta cz_a
@@ -838,8 +931,8 @@ t_dch:
     sta cz_d
     jsr t_fill_run
 @mark:
-    lda t_row
-    jmp t_mark_row
+    jmp t_mark_cur
+.segment "TERM_CODE"
 
 ; ICH: insert N blank characters at cursor (shift line right)
 t_ich:
@@ -913,8 +1006,7 @@ t_ich:
     lda #0
     sta cz_d
     jsr t_fill_run
-    lda t_row
-    jmp t_mark_row
+    jmp t_mark_cur
 
 ; ECH: erase N characters at cursor
 t_ech:
@@ -933,8 +1025,7 @@ t_ech:
     lda #0
     sta cz_d
     jsr t_fill_run
-    lda t_row
-    jmp t_mark_row
+    jmp t_mark_cur
 
 ; ---------------------------------------------------------------------------
 ; SGR (CSI m)
@@ -1179,11 +1270,7 @@ tc_save:
     rts
 tc_restore:
     lda t_save_row
-    cmp #25
-    bcc @r
-    lda #24
-@r:
-    sta t_row
+    jsr t_set_row           ; clamp to 0..24-t_bar, clears t_wrap
     lda t_save_col
     cmp t_cols
     bcc @c
@@ -1775,7 +1862,7 @@ term_putc:
     jsr t_scroll_down
     jmp @esc_end
 @esc_ris:
-    jsr term_clear_home
+    jsr t_soft_clear        ; RIS keeps the session command bar (t_bar)
     jmp @esc_end
 
 ; --- CSI state ---
@@ -2059,6 +2146,11 @@ t_puts:
 ; its first letter to a stray CSI 'D').
 term_clear_home:
     lda #0
+    sta t_bar              ; non-session screens use all 25 grid rows
+    ; falls through to t_soft_clear
+
+t_soft_clear:
+    lda #0
     sta t_attr
     sta t_bg
     sta t_charset
@@ -2071,6 +2163,7 @@ term_clear_home:
 term_init:
     sta t_cols
     lda #0
+    sta t_bar
     sta t_row
     sta t_col
     sta t_attr
@@ -2087,3 +2180,49 @@ term_init:
     sta t_bg
     jsr t_clear
     rts
+
+; ---------------------------------------------------------------------------
+; term_session_bar: draw the session command bar in grid row 0 (reverse
+; video, padded to the full screen width) and reserve that row: t_bar = 1,
+; so terminal rows 0..23 map to grid rows 1..24 and scrolling/erasing/CSI
+; cursor positioning never touch the bar.  The cursor homes to terminal
+; row 0 (grid row 1).  Called once when the interactive session starts;
+; term_clear_home (t_bar = 0) restores the full 25-row screen afterwards.
+; ---------------------------------------------------------------------------
+.segment "TERM_CODE"
+term_session_bar:
+    lda #0
+    sta t_row
+    sta t_col
+    sta t_wrap
+    lda #<s_sess_bar
+    sta t_pp
+    lda #>s_sess_bar
+    sta t_pp+1
+    jsr t_puts            ; ESC [ 7 m + command text
+@pad:
+    lda t_wrap            ; t_wrap is set when the last column is filled
+    bne @done
+    lda #' '
+    jsr term_putc
+    jmp @pad
+@done:
+    lda #<s_sgr0
+    sta t_pp
+    lda #>s_sgr0
+    sta t_pp+1
+    jsr t_puts
+    lda #1
+    sta t_bar             ; reserve grid row 0 for the bar
+    lda #0
+    sta t_row
+    sta t_col
+    sta t_wrap
+    rts
+
+s_sess_bar:
+    .byte $1B, "[7m"
+    .byte "C=+RUN/STOP disconnect SHIFT+HOME clear"
+    .byte 0
+s_sgr0:
+    .byte $1B, "[0m", 0

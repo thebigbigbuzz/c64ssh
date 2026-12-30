@@ -37,7 +37,7 @@
 ; ===========================================================================
 
 .import term_chars, term_attr, term_color
-.import t_cols, t_row, t_col, t_dirty, t_profile, t_theme
+.import t_cols, t_row, t_col, t_dirty, t_profile, t_theme, t_bar
 .import term_init
 .import kbd_scan
 .importzp cz_a, cz_b, cz_c, cz_d, cz_e, cz_f
@@ -67,6 +67,7 @@ r_col:   .res 1
 r_attr:  .res 1
 r_crow:  .res 1
 r_ccol:  .res 1
+r_trow:  .res 1         ; cursor grid row = t_row + t_bar
 r_buf:   .res 8
 .ifndef BUILD40
 r_nib:   .res 8
@@ -267,6 +268,9 @@ r_mark_row:
 render_dirty:
     ; cursor moved since last render? mark old and new rows
     lda t_row
+    clc
+    adc t_bar             ; grid row of the cursor (t_bar = command bar row)
+    sta r_trow
     cmp r_crow
     bne @cm
     lda t_col
@@ -278,9 +282,9 @@ render_dirty:
     bcs @noold
     jsr r_mark_row
 @noold:
-    lda t_row
+    lda r_trow
     jsr r_mark_row
-    lda t_row
+    lda r_trow
     sta r_crow
     lda t_col
     sta r_ccol
@@ -495,7 +499,7 @@ r_draw40:
     sta r_attr
     ; cursor cell -> toggle reverse
     lda r_row
-    cmp t_row
+    cmp r_trow
     bne @noc
     lda r_col
     cmp t_col
@@ -725,7 +729,7 @@ r_draw80:
     lda (cz_p2),y
     sta r_attr
     lda r_row
-    cmp t_row
+    cmp r_trow
     bne @l_no
     lda r_col
     asl a
@@ -766,7 +770,7 @@ r_draw80:
     lda (cz_p2),y
     sta r_attr
     lda r_row
-    cmp t_row
+    cmp r_trow
     bne @r_no
     lda r_col
     asl a

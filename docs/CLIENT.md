@@ -49,7 +49,7 @@ with `-D BUILD40` / `-D BUILD80` (`src/render.s`, `src/c64ssh.s`,
 | `src/reu_cache.s` | Versioned P-256 comb-table cache in REU bank 2; full-table SHA-256 validation and header store (`comb_cache_valid`, `comb_cache_store`) |
 | `src/hostkeys.s` | Known-host table in REU bank 3: 16 slots × 128 B (`KH_SLOTS`, `KH_REC` 92 bytes used per record); `kh_check` (KH_NONE / KH_MATCH / KH_CHANGED), `kh_store`, and `kh_prompt` (the TOFU prompt, `(known host)`, `WARNING: host key changed!`). `kh_prompt`/`kh_check`/`kh_dma` and strings live in `CLIENT_HIGH2` (HIGH); `kh_store` is in `CODE` (BANK) so both builds fit their HIGH areas |
 | `src/amber.s` | UCI Control target palette: `GET_PALETTE`, `SET_PALETTE_COLOR` (colour 7 → `FF B0 00`), restore / `RESET_PALETTE` (80-column build only) |
-| `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes (8 CSI parameters, `38;5;N` 256-colour and `38;2;R;G;B` truecolor via the 256-entry `t_ansi_tab` ANSI→C64 palette table in BANK when `BUILD40`), scrolling, DEC graphics, UTF-8 → Latin-1 plus the `E2 xx yy` prompt arrows → `>` (`t_utf8_3b`/`s_utf8_gt_tab`, BANK) |
+| `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes (8 CSI parameters, `38;5;N` 256-colour and `38;2;R;G;B` truecolor via the 256-entry `t_ansi_tab` ANSI→C64 palette table in BANK when `BUILD40`), scrolling, DEC graphics, UTF-8 → Latin-1 plus the `E2 xx yy` prompt arrows → `>` (`t_utf8_3b`/`s_utf8_gt_tab`, BANK). `term_session_bar` draws the reverse-video session command bar in grid row 0 and reserves it with `t_bar` = 1: the terminal then addresses rows 0..23 → grid rows `t_bar`..24 (`t_index` adds `t_bar`, scroll/clear/CSI row clamp use 24−`t_bar`); cold `t_el`/`t_dch` live in `TERM_COLD_B` (BANK, 40-col) / `TERM_COLD_H` (HIGH, 80-col) because LOW is full |
 | `src/render.s` | VIC-II hires bitmap renderer, conditional per build: `-D BUILD40` keeps only the 8×8 glyph path with per-cell fg/bg (`r_expand40`/`r_draw40`, `font8`); `-D BUILD80` keeps only the 4×8 glyph path with one theme (`r_expand4`/`r_draw80`/`r_xtab`, `font4`). Dirty-row incremental redraw; writes the bitmap character-major as the VIC fetches it (8 contiguous bytes per cell, `bitmap + row*320 + col*8 + py`; `r_cell_ptr`/`r_blit8`) |
 | `src/keyboard.s` | CIA1 matrix scanner, edge detection, 10 Hz auto-repeat, key map to ANSI/VT byte sequences, C= + RUN/STOP disconnect |
 | `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`, incl. `auth_user`, `auth_priv`, `qc_pre` 32 B for the precomputed `Q_C`) |
@@ -97,9 +97,9 @@ End of each area and bytes left free (from `build/c64ssh40.map` /
 
 | Area | Range | 40-col build ends / free | 80-col build ends / free |
 |---|---|---|---|
-| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FEE` / 17 B | `$1FD1` / 46 B |
-| HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9BED` / 18 B (`font8` 1 KB linked; `font4` absent) | `$99ED` / 530 B (`font4` 512 B linked; `font8` absent) |
-| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CEC2` / 317 B | `$CFDF` / 32 B |
+| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FDD` / 34 B | `$1FC0` / 64 B |
+| HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9BED` / 18 B (`font8` 1 KB linked; `font4` absent) | `$9AF9` / 262 B (`font4` 512 B linked; `font8` absent) |
+| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CFD6` / 41 B | `$CFE7` / 24 B |
 | BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / 1208 B | `$FF29` / 208 B |
 
 BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
@@ -289,17 +289,28 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    `run_connection` sets `auth_done = 1`, unlocking the larger post-auth
    receive window (`RX_MAX_PLEN_BIG`) before `channel_phase`.
 5. **`channel_phase`**: `CHANNEL_OPEN` session, `pty-req` (xterm, columns =
-   current profile width, 25 rows, 320×200 px), `shell`; any
+   current profile width, 24 rows — grid row 0 is the client's command bar,
+   320×200 px), `shell`; any
    `CHANNEL_WINDOW_ADJUST` / `CHANNEL_DATA` that arrives between the replies is
    dispatched instead of being dropped.
-6. **`session_loop`**: `render_dirty` → `kbd_scan` → `send_keys` (queued key
+6. **Session command bar**: before `session_loop`, `term_clear_home` then
+   `term_session_bar` draw a reverse-video bar in grid row 0
+   (`C=+RUN/STOP disconnect SHIFT+HOME clear`, padded to the screen width)
+   and set `t_bar = 1`.  The terminal's 24 rows map to grid rows 1..24:
+   `t_index` adds `t_bar`, `t_lf`/`t_move_down`/`t_abs_row`/`tc_restore`
+   clamp to row 23, `t_scroll_up`/`t_scroll_down`/`t_clear_no_home`/ED1
+   skip row 0, and a server RIS (`ESC c`) clears only the terminal area
+   (`t_soft_clear`).  `render_dirty` compares the cursor against
+   `r_trow = t_row + t_bar`.  The result screens call `term_clear_home`
+   (`t_bar = 0`), restoring the full 25-row screen.
+7. **`session_loop`**: `render_dirty` → `kbd_scan` → `send_keys` (queued key
    bytes as `CHANNEL_DATA`, bounded by the remote window) → `transport_recv` →
    `session_msg` (CHANNEL_DATA/EXTENDED_DATA → terminal, WINDOW_ADJUST, EOF,
    CLOSE, REQUESTS, GLOBAL_REQUEST, DISCONNECT, KEXINIT → rekey not
    supported). Local window accounting sends `CHANNEL_WINDOW_ADJUST` when it
    drops below 32768. The `CHANNEL_OPEN` initial window is 65536
    (`w_u32_win64k`, wire bytes `00 01 00 00`).
-7. **Disconnect**: C= + RUN/STOP sets `kbd_disc`; `session_loop` returns 0 and
+8. **Disconnect**: C= + RUN/STOP sets `kbd_disc`; `session_loop` returns 0 and
    the result screen shows `Disconnected.` (any other return maps to a message
    in `r_messages`). Any printable key returns to the login form (40-col
    build, fields kept) or the profile chooser (80-col build).
@@ -527,6 +538,19 @@ Three changes fixed the "hanging on authentication" report:
   turbo hint and the cursor now follow the Password row instead of the
   old bottom lines.  `test_login_ui` asserts the row order
   `title < UP/DN < RETURN connect < Host`.
+- **Session command bar (0.4.9)**: the connected client reserved no screen
+  row for its own commands.  `term_session_bar` (`src/terminal.s`) now
+  draws the reverse-video bar `C=+RUN/STOP disconnect SHIFT+HOME clear` in
+  grid row 0 and sets `t_bar = 1`, so the terminal uses rows 1..24 (24
+  rows, also requested in `pty-req`): `t_index` adds `t_bar`, scrolls,
+  clears, ED1 and the line-feed/cursor clamps honour 24−`t_bar`,
+  `render_dirty` offsets the cursor (`r_trow`), and server RIS clears only
+  the terminal area.  `t_render_top`/`t_render_bot` (unused) became
+  `t_bar`.  To make room, `t_el`/`t_dch` moved from LOW to `TERM_COLD_B`
+  (BANK) / `TERM_COLD_H` (HIGH) — the 40-col LOW had 17 B free.  Tests:
+  `test_session_bar` (30-line scroll, `ESC[2J`, CSI row 25 clamp,
+  disconnect restores the 25-row result screen); the SGR/UTF-8 layers
+  assert row 0 is the bar and their probes moved to rows 2+.
 
 ## 4. Display profiles and the amber CRT option
 
@@ -573,6 +597,10 @@ Pending bytes are queued in a 32-entry FIFO (`kbd_q`).
 
 The login form lists its key commands at the top of the screen (under the
 title, above the fields): `UP/DN field  DEL erase` and `RETURN connect`.
+The interactive session does the same in grid row 0 with a reverse-video
+bar: `C=+RUN/STOP disconnect SHIFT+HOME clear`; the terminal then scrolls
+in the 24 rows below it (keyboard mapping unchanged: `RUN/STOP` = ESC,
+`C=` + letter = control code, `Shift+Home` = `ESC[2J`).
 
 ## 6. Configuration (`tools/sshconfig.py`)
 
@@ -780,6 +808,16 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   client's receive loop sees `02,NO DATA` before any data; the handshake
   must keep waiting and reach the TOFU prompt (not `Closed during
   handshake.`).  This pins the `rx_wait_poll` A-clobber fix.
+  **Session command bar layer** (`MockSshd(shell_output=...)`): the bar
+  `C=+RUN/STOP disconnect SHIFT+HOME clear` must be in grid row 0 (reverse
+  video, `t_bar` = 1).  Session 1 sends 30 lines: LINE01..07 scroll off,
+  LINE08 sits in grid row 1 and LINE30 in grid row 23 while row 0 keeps
+  the bar; C= + RUN/STOP returns to the 25-row result screen (`t_bar` = 0,
+  bar gone).  Session 2 sends `BEFORE`, `ESC[2J`, `ESC[H`, `BARSTILL`,
+  `ESC[25;1H`, `CLAMP`: the bar survives the clear, `BARSTILL` is in grid
+  row 1 and CSI row 25 clamps to grid row 24.  The 40-col SGR layer and
+  the 80-col monochrome SGR layer also assert row 0 is the bar (their
+  probes moved to rows 2+).
   **Reconnect-after-abort layer** (no sshd needed, stdlib `MockSshd` accepting
   two connections): attempt 1 reaches the TOFU prompt and is rejected (`n` →
   `Host key not trusted.`), which leaves part of the server's KEXINIT unread

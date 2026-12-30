@@ -202,6 +202,13 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   `RETURN connect`) from the bottom of the form to the top, directly under
   the title and above the Host/Port/User/Password fields (`lg_render`,
   `src/login.s`; `test_login_ui` checks the row order).
+  v0.4.9 does the same for the connected session: grid row 0 is a
+  reverse-video command bar (`C=+RUN/STOP disconnect SHIFT+HOME clear`)
+  and the terminal scrolls in the 24 rows below it (`t_bar` = 1,
+  `term_session_bar` in `src/terminal.s`; `pty-req` asks for 24 rows;
+  `ESC[2J`, scrolling and server RIS never touch the bar; the result screen gets all
+  25 rows back). Cold `t_el`/`t_dch` moved to `TERM_COLD_B`/`TERM_COLD_H`
+  (BANK/HIGH) to make room in LOW; `test_session_bar` pins it.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a

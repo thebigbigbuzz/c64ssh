@@ -27,6 +27,7 @@
 
 .import render_init, render_profile, render_dirty
 .import term_init, term_feed_buf, term_putc, t_puts, term_clear_home
+.import term_session_bar
 .import t_pp, t_inp, t_inlen, t_cols
 .import kbd_init, kbd_scan, kbd_get, kbd_wait_ascii, kbd_disc
 .ifndef BUILD40
@@ -427,8 +428,9 @@ run_connection:
     jsr render_dirty
     jsr channel_phase
     bcs @ret
-    ; interactive session
+    ; interactive session: command bar in grid row 0, terminal in rows 1..24
     jsr term_clear_home
+    jsr term_session_bar
     jsr session_loop
     jmp @ret
 @key_err:
@@ -681,7 +683,7 @@ recv_fail:
 ; ---------------------------------------------------------------------------
 ; version exchange (RFC 4253 section 4.2)
 ; ---------------------------------------------------------------------------
-var_line: .byte "SSH-2.0-C64U_SSH_0.4.8", $0D, $0A
+var_line: .byte "SSH-2.0-C64U_SSH_0.4.9", $0D, $0A
 var_line_e:
 
 ; net_getc: read one raw byte from the socket; C=1 on EOF/error
@@ -1214,8 +1216,8 @@ channel_phase:
     ldx t_cols
     jsr w_u32                ; columns
     lda #0
-    ldx #25
-    jsr w_u32                ; rows
+    ldx #24
+    jsr w_u32                ; rows (row 0 is the client's command bar)
     lda #1
     ldx #$40
     jsr w_u32                ; 320 px
@@ -1652,7 +1654,7 @@ ssh_key_d:    SSH_EMIT_KEY_D
 ; (The 40-column build boots straight into the login form in login.s.)
 s_menu:
     .byte $0D, $0A
-    .byte "  C64SSH 0.4.8 - C64 Ultimate SSH", $0D, $0A
+    .byte "  C64SSH 0.4.9 - C64 Ultimate SSH", $0D, $0A
     .byte $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
     .byte "   2=80x25 green   3=80x25 amber", $0D, $0A

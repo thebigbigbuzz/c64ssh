@@ -83,6 +83,14 @@ Layers (some have sub-layers; see the section comments):
      "Authenticating..." — after RX_IDLE_TENTHS (60 s) the client shows
      "Protocol error / link lost." and returns to the login form.
 
+  3f. Session command bar (mock SSH server): once the interactive channel
+     is open the client reserves grid row 0 for a reverse-video command
+     bar ("C=+RUN/STOP disconnect SHIFT+HOME clear") and the terminal uses
+     the 24 rows 1..24 (pty-req asks for 24 rows).  Scrolling 30 lines,
+     ESC[2J clear and CSI cursor positioning (row 25 clamps to grid row 24)
+     must leave the bar intact; C= + RUN/STOP returns to the full 25-row
+     result screen with the bar gone (t_bar = 0).
+
   3e. Receive waits through "02,NO DATA" (mock SSH server): a server whose
      SSH banner arrives a moment after the TCP connection is accepted makes
      the client's receive loop see NET_NODATA before any data.  The handshake
@@ -174,6 +182,9 @@ PRG80 = BUILD / "c64ssh80.prg"       # 80x25 monochrome client
 LOGIN_FORM = "RETURN connect"
 CHOOSER80 = "Select display profile"
 RESULT_KEY = "Press any key to continue"
+# Reverse-video command bar on grid row 0 of an interactive session (0.4.9):
+# the terminal itself uses rows 1..24 (t_bar = 1).
+SESSION_BAR = "C=+RUN/STOP disconnect SHIFT+HOME clear"
 SRC = ROOT / "src"
 CRYPTO = ROOT / "vendor" / "crypto"
 PY = sys.executable
@@ -1830,7 +1841,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.8 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.9 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -1843,7 +1854,7 @@ def test_login_ui() -> None:
         r_help = next(i for i, ln in enumerate(rows) if "UP/DN field" in ln)
         r_conn = next(i for i, ln in enumerate(rows) if "RETURN connect" in ln)
         r_host = next(i for i, ln in enumerate(rows) if ln.lstrip().startswith("Host:"))
-        r_title = next(i for i, ln in enumerate(rows) if "C64SSH 0.4.8" in ln)
+        r_title = next(i for i, ln in enumerate(rows) if "C64SSH 0.4.9" in ln)
         assert r_title < r_help < r_conn < r_host, \
             f"commands must be at the top of the login form:\n{raw}"
         for gone in ("Auth:", "5 = Connection settings", "Select display profile",
@@ -2398,7 +2409,9 @@ def _check_sgr_rows(emu: EmuRun) -> None:
     assert cols == 40
     color = emu.dump(emu.labels["term_color"], cols * 25)
     attr = emu.dump(emu.labels["term_attr"], cols * 25)
-    for r, (_, text, exp_fg, exp_attr) in enumerate(SGR_ROWS, start=1):
+    assert rows[0] == SESSION_BAR, f"row 0 {rows[0]!r} != session command bar"
+    assert all(a & 1 for a in attr[:cols]), "command bar must be reverse video"
+    for r, (_, text, exp_fg, exp_attr) in enumerate(SGR_ROWS, start=2):
         row = rows[r]
         assert row == text, f"row {r}: {row!r} != {text!r}\n{emu.screen_text()}"
         cs = color[r * cols: r * cols + len(text)]
@@ -2407,9 +2420,9 @@ def _check_sgr_rows(emu: EmuRun) -> None:
         bgs = [c & 15 for c in cs]
         assert fgs == exp_fg, f"row {r} fg {fgs} != {exp_fg}"
         assert list(at) == exp_attr, f"row {r} attr {list(at)} != {exp_attr}"
-        if r - 1 in SGR_BG_ROWS:
-            assert bgs == SGR_BG_ROWS[r - 1], \
-                f"row {r} bg {bgs} != {SGR_BG_ROWS[r - 1]}"
+        if r - 2 in SGR_BG_ROWS:
+            assert bgs == SGR_BG_ROWS[r - 2], \
+                f"row {r} bg {bgs} != {SGR_BG_ROWS[r - 2]}"
         else:
             assert bgs == [0] * len(text), f"row {r} bg {bgs} != 0"
 
@@ -2419,7 +2432,8 @@ def test_sgr_colors() -> None:
     that the 80-col monochrome build consumes extended colour parameters
     without leaking them to the grid."""
     # The mock sends its green prompt ("mock$ ") first; the leading CRLF
-    # puts the SGR probe rows on screen rows 1..8 (row 0 is the prompt).
+    # puts the SGR probe rows on screen rows 2..9 (row 0 is the session
+    # command bar, row 1 is the prompt).
     payload = b"\r\n" + b"".join(row[0] for row in SGR_ROWS) + b"SGRDONE\r\n"
     assert max(len(row[1]) for row in SGR_ROWS) <= 40
     work = Path(tempfile.mkdtemp(prefix="c64sgr_"))
@@ -2484,8 +2498,10 @@ def test_sgr_colors() -> None:
             assert junk not in flat, f"extended SGR leaked to the 80-col grid: {junk!r}"
         # BOLD keeps the bold attribute bit (2); RGB and BG are plain
         attr = emu.dump(emu.labels["term_attr"], 80 * 25)
-        row0 = emu.screen_text().splitlines()[0]
-        base = 0
+        rows80 = emu.screen_text().splitlines()
+        assert rows80[0] == SESSION_BAR, rows80[0]
+        row0 = rows80[1]
+        base = 80
         bold_at = row0.find("BOLD")
         assert bold_at >= 0, row0
         assert all(attr[base + bold_at + i] & 2 for i in range(4)), row0
@@ -2552,14 +2568,125 @@ def test_utf8_glyphs() -> None:
         emu.wait_for("GLYPHDONE", timeout=240)
         rows = emu.screen_text().splitlines()
         want0 = "mock$ " + ">" * len(UTF8_GT_GLYPHS) + "?Z>GLYPHDONE"
-        assert rows[0] == want0, f"row 0 {rows[0]!r} != {want0!r}"
+        assert rows[0] == SESSION_BAR, f"row 0 {rows[0]!r} != session command bar"
+        assert rows[1] == want0, f"row 1 {rows[1]!r} != {want0!r}"
         # Q + E2 (broken: '!' is not a continuation) + R -> "Q?R"
-        assert rows[1] == "Q?R", f"row 1 {rows[1]!r} != 'Q?R'"
+        assert rows[2] == "Q?R", f"row 2 {rows[2]!r} != 'Q?R'"
         print("  PASS UTF-8 prompt arrows (❯ ➜ → ▶ …) render as '>', others '?'")
         emu.quit()
         emu = None
         mock.stop()
         assert mock.error is None, f"mock server error: {mock.error!r}"
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# layer 3f: session command bar (grid row 0 reserved while connected)
+# ---------------------------------------------------------------------------
+def test_session_bar() -> None:
+    """The interactive session lists its commands at the top of the screen.
+
+    term_session_bar draws a reverse-video bar in grid row 0
+    ("C=+RUN/STOP disconnect SHIFT+HOME clear"), pads it to the full width
+    and reserves that row (t_bar = 1): the terminal's 24 rows map to grid
+    rows 1..24.  Scrolling over 30 lines, ESC[2J and CSI H row positioning
+    must leave the bar intact (CSI row 25 clamps to the last terminal row,
+    grid row 24); disconnecting returns to the full 25-row result screen
+    (t_bar = 0, bar gone).
+    """
+    # --- session 1: 30 lines scroll the 24-row terminal area -------------
+    lines = b"".join(b"LINE%02d\r\n" % i for i in range(1, 31))
+    work = Path(tempfile.mkdtemp(prefix="c64bar_"))
+    mock = MockSshd(user="alice", password="s3cret!", shell_output=lines)
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+        emu = EmuRun(prg, lbl)
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_set_login(emu, "alice", "s3cret!")
+        emu.wait_for("Trust this host key?", timeout=240)
+        emu.tap("y")
+        emu.wait_for("LINE30", timeout=240)
+        rows = emu.screen_text().split("\n")
+        assert len(rows) == 25, len(rows)
+        assert rows[0] == SESSION_BAR, f"row 0 {rows[0]!r} != command bar"
+        attr = emu.dump(emu.labels["term_attr"], 40 * 25)
+        assert all(a & 1 for a in attr[:40]), "bar row must be reverse video"
+        assert emu.byte("t_bar") == 1, "session must reserve grid row 0"
+        # prompt + 30 lines on a 24-row terminal area: LINE01..LINE07 rolled
+        # off the top (never into the bar), LINE08 is the first visible line
+        # at grid row 1 and LINE30 the last at grid row 23 (its CRLF scrolled
+        # once more, leaving grid row 24 blank)
+        assert "LINE01" not in "\n".join(rows), "\n".join(rows)
+        assert rows[1] == "LINE08", f"row 1 {rows[1]!r} != 'LINE08'"
+        assert rows[23] == "LINE30", f"row 23 {rows[23]!r} != 'LINE30'"
+        assert rows[24] == "", f"row 24 {rows[24]!r} != ''"
+        print("  PASS session command bar in row 0 survives 30 lines of scroll")
+
+        # C= + RUN/STOP -> result screen uses row 0 again (bar gone)
+        emu.disconnect_combo()
+        emu.wait_for("Disconnected", timeout=120)
+        emu.wait_for(RESULT_KEY, timeout=60)
+        rows = emu.screen_text().split("\n")
+        assert SESSION_BAR not in emu.screen_text(), "bar still on result screen"
+        assert "Disconnected." in rows[0] or "Disconnected." in rows[1], \
+            "\n".join(rows[:4])
+        assert emu.byte("t_bar") == 0, "t_bar must reset on the result screen"
+        print("  PASS disconnect: command bar removed, full 25-row result screen")
+        emu.quit()
+        emu = None
+        mock.stop()
+        assert mock.error is None, f"mock server error: {mock.error!r}"
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+    # --- session 2: ESC[2J clear screen keeps the bar; CSI row clamp ------
+    payload = (b"BEFORE\r\n"
+               b"\x1b[2J\x1b[HBARSTILL\r\n"
+               b"\x1b[25;1HCLAMP")
+    work = Path(tempfile.mkdtemp(prefix="c64bar2_"))
+    mock = MockSshd(user="alice", password="s3cret!", shell_output=payload)
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+        emu = EmuRun(prg, lbl)
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_set_login(emu, "alice", "s3cret!")
+        emu.wait_for("Trust this host key?", timeout=240)
+        emu.tap("y")
+        emu.wait_for("CLAMP", timeout=240)
+        rows = emu.screen_text().split("\n")
+        assert len(rows) == 25, len(rows)
+        assert rows[0] == SESSION_BAR, f"bar lost after ESC[2J: {rows[0]!r}"
+        assert "BEFORE" not in "\n".join(rows), "ESC[2J did not clear"
+        assert rows[1] == "BARSTILL", f"row 1 {rows[1]!r} != 'BARSTILL'"
+        assert rows[24] == "CLAMP", f"row 24 {rows[24]!r} != 'CLAMP'"
+        print("  PASS ESC[2J keeps the bar; CSI row 25 clamps to grid row 24")
+        emu.quit()
+        emu = None
+        mock.stop()
+        assert mock.error is None or isinstance(mock.error, (EOFError, OSError)), \
+            f"mock server error: {mock.error!r}"
     finally:
         if emu is not None:
             emu.close()
@@ -3242,6 +3369,12 @@ def main() -> int:
             test_utf8_glyphs()
         except AssertionError as e:
             print(f"  FAIL UTF-8 glyph layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_session_bar()
+        except AssertionError as e:
+            print(f"  FAIL session command bar layer: {e}")
             ok = False
     if ok:
         try:

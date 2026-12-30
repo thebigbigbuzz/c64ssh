@@ -63,7 +63,7 @@ bss_end:
 .export t_vt_p4, t_vt_p5, t_vt_p6, t_vt_p7
 .export t_vt_priv, t_wrap, t_save_row, t_save_col, t_dirty
 .export t_profile, t_theme
-.export t_render_top, t_render_bot
+.export t_bar
 t_cols:         .res 1
 t_row:          .res 1
 t_col:          .res 1
@@ -88,8 +88,7 @@ t_save_col:     .res 1
 t_dirty:        .res 4
 t_profile:      .res 1         ; 0=40 colour, 1=80 green, 2=80 amber, 3=80 white
 t_theme:        .res 1
-t_render_top:   .res 1         ; first dirty row
-t_render_bot:   .res 1         ; last dirty row
+t_bar:          .res 1         ; 1 = grid row 0 reserved for the session command bar
 
 ; --- keyboard state ----------------------------------------------------------
 .export kbd_cur, kbd_prev, kbd_repeat_idx, kbd_repeat_ticks, kbd_hold_idx
