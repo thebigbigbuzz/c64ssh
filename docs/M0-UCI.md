@@ -179,3 +179,18 @@ output, and the no-UCI path. It cannot validate:
   scheduler rather than the spike's blocking sequence).
 - Add UCI `GET_RANDOM` and UCI DOS persistence spikes.
 - Begin M1 memory-map/loader work (fonts near `$C000`, REU rings/overlays).
+
+## Run the UCI socket spike on a C64 Ultimate
+
+1. In the Ultimate menu enable **Command Interface** and connect the network.
+2. Copy `build/m0_uci.prg` to USB/SD and run it.
+3. It shows `UCI: present, ID=$C9`, connects to `example.com:80`, sends
+   `GET / HTTP/1.0`, reads the response in 512-byte `READ_SOCKET` requests, closes
+   the socket, and displays the status lines plus the first 18 lines of text.
+4. To change host/port/path edit [src/m0_uci_config.inc](../src/m0_uci_config.inc)
+   and run `make` again. Setting `UCI_PORT 22` against an SSH server displays its
+   `SSH-2.0-...` banner.
+5. With Command Interface disabled it shows the exact menu setup instructions.
+
+On real hardware the program writes `$0380 = $A5` immediately before halting (a
+cassette-buffer test sentinel); everything else is normal C64 memory.
