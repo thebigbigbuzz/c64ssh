@@ -13,7 +13,7 @@
 .export str_kex_algs, str_hostkey_algs, str_ciphers, str_macs, str_comp
 .export str_n256, str_p256, str_n256_half
 
-str_ver_client:          .byte "SSH-2.0-C64U_SSH_0.4.6", 0
+str_ver_client:          .byte "SSH-2.0-C64U_SSH_0.4.7", 0
 
 str_kex_curve25519:      .byte "curve25519-sha256", 0
 str_kex_curve25519_libssh: .byte "curve25519-sha256@libssh.org", 0

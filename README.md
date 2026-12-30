@@ -181,6 +181,23 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   v0.4.6 maps the fish prompt's 3-byte UTF-8 arrow (`❯` U+276F, plus `› →
   ⇒ ▶ ▸ ➔ ➜ ➡ ➤ ⟶ ⮕ »`) to `>` instead of `?` (`t_utf8_3b` /
   `s_utf8_gt_tab`, BANK; `test_utf8_glyphs`), other `E2` glyphs still `?`.
+  A real login then hung at "Authenticating…" (0.4.7): the host key was
+  accepted at the TOFU prompt after the server's `LoginGraceTime` had
+  already expired, sshd closed the connection, but the C64 Ultimate's UCI
+  socket kept reporting `02,NO DATA` instead of closed, and the handshake
+  receive path had no deadline. A 60 s wall-clock idle timer (CIA1 TOD,
+  `RX_IDLE_TENTHS = 600`, `rx_idle_reset`/`rx_idle_expired`/`rx_wait_poll`
+  in `CLIENT_HIGH`) now ends the handshake with "Protocol error / link
+  lost." instead of waiting forever; an idle interactive session is never
+  timed out (`test_recv_idle_timeout`). A follow-up bug in the same path:
+  `rx_wait_poll` returned the clobbered A from `rx_idle_expired` instead of
+  `NET_NODATA`, so a single `NO DATA` poll aborted the handshake with
+  "Closed during handshake."; it now returns `NET_NODATA` until the timer
+  expires (`test_nodata_wait`, mock server with a delayed banner), and the
+  emulator's TOD can tick on wall time (`EMU_TOD_REAL=1`) for the real-sshd
+  end-to-end layers. Press `Y` at the TOFU prompt within two minutes; the
+  accepted key is remembered in REU bank 3 and the next connect prints
+  ` (known host)` without asking again.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a

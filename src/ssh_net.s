@@ -29,6 +29,7 @@
 .import uci_resp_count, uci_tmpa, uci_tmpb, uci_tmpc, uci_tmp16, uci_tmp16b
 .import uci_tol_last, uci_tol_elapsed, resp_ptr, resp_max, resp_buf, uci_buf
 .import net_wptr, net_wlen, net_rtmp, rng_dst, rng_len, rng_ctr, rng_seed, tmp_buf
+.import rx_idle_reset                ; CLIENT_HIGH (c64ssh.s)
 
 .export uci_settle, uci_begin, uci_put, uci_wait_idle
 .export uci_push_wait, uci_check_err, uci_read_resp, uci_drain_resp
@@ -410,6 +411,7 @@ net_open:
     beq @nohandle
     lda uci_buf
     sta sock_handle
+    jsr rx_idle_reset     ; arm the handshake receive idle timer (c64ssh.s)
     lda #0
     rts
 @no_uci:

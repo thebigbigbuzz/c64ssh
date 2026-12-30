@@ -160,6 +160,11 @@ rx_total:       .res 2
 tr_err:         .res 1
 tx_limit:       .res 1
 
+; --- handshake receive idle timer (ssh_net.s rx_idle_*) ---------------------
+.export net_to_last, net_to_cnt
+net_to_last:    .res 1         ; CIA1 TOD tenths of the last observed read
+net_to_cnt:     .res 2         ; tenths waited without received data
+
 ; --- connection / session state ----------------------------------------------
 .export srv_chan, rem_win, rem_maxpkt, loc_win, chan_open
 .export auth_done, sess_end, err_code, out_p, conn_flags

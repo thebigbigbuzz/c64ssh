@@ -48,6 +48,7 @@
 .import rng_dst, rng_len, rng_seed
 .import srv_chan, rem_win, rem_maxpkt, loc_win, sess_end, err_code, auth_done
 .import kbd_qlen, kbd_q
+.import net_to_last, net_to_cnt
 .import bss_start, sock_handle
 .import mul_tables_init, ec_precompute_256
 .import comb_cache_valid, comb_cache_store
@@ -97,6 +98,9 @@ RX_BADPKT  = 5
 NET_OK     = 0
 NET_NODATA = 1            ; same as ssh_net.s NET_NODATA (imported equates
                           ; cannot be used as immediates)
+NET_EOF    = 2            ; returned by rx_wait_poll on the idle timeout
+
+.export rx_idle_reset, rx_idle_expired, rx_wait_poll   ; CLIENT_HIGH
 
 UCI_ID       = $DF1D
 UCI_ID_VALUE = $C9
@@ -460,6 +464,75 @@ crypto_init:
 @done:
     rts
 
+; ---------------------------------------------------------------------------
+; handshake receive idle timer (CLIENT_HIGH: BANK is full in the 80-col build)
+;   RX_IDLE_TENTHS: how long a handshake/auth/channel wait may go without
+;   receiving a single byte before the attempt is abandoned.  The C64
+;   Ultimate's TCP stack keeps reporting "02,NO DATA" for a connection the
+;   far end has already dropped (e.g. sshd's LoginGraceTime expiring while
+;   the user sits at the TOFU prompt), so without this the client waits
+;   forever at "Authenticating...".  600 tenths = 60 s.
+;   rx_idle_reset    arm/restart: called by net_open and at each recv_msg
+;   rx_idle_expired  C=1 once RX_IDLE_TENTHS tenths passed with no data
+;   rx_wait_poll     net_poll + the timeout, for byte-at-a-time readers
+;                    (net_getc): NET_NODATA only while the timer is running,
+;                    NET_EOF once it expires.
+; ---------------------------------------------------------------------------
+RX_IDLE_TENTHS = 600
+CIA_TOD_TENTHS = $DC08
+CIA_TOD_HOUR   = $DC0B
+rx_idle_reset:
+    lda CIA_TOD_HOUR      ; reading hours latches tenths
+    lda CIA_TOD_TENTHS
+    and #$0F
+    sta net_to_last
+    lda #0
+    sta net_to_cnt
+    sta net_to_cnt+1
+    rts
+
+rx_idle_expired:
+    lda CIA_TOD_HOUR
+    lda CIA_TOD_TENTHS
+    and #$0F
+    cmp net_to_last
+    beq @no
+    sta net_to_last
+    inc net_to_cnt
+    bne @chk
+    inc net_to_cnt+1
+@chk:
+    lda net_to_cnt+1
+    cmp #>RX_IDLE_TENTHS
+    bcc @no
+    bne @yes
+    lda net_to_cnt
+    cmp #<RX_IDLE_TENTHS
+    bcc @no
+@yes:
+    sec
+    rts
+@no:
+    clc
+    rts
+
+rx_wait_poll:
+    jsr net_poll
+    cmp #NET_NODATA
+    bne @have
+    jsr rx_idle_expired     ; clobbers A: rebuild the status below
+    bcs @expired
+    lda #NET_NODATA
+    rts
+@expired:
+    lda #NET_EOF
+    rts
+@have:
+    pha
+    jsr rx_idle_reset     ; progress: restart the idle window
+    pla
+    rts
+
 .segment "CLIENT_LOW"
 
 ; ---------------------------------------------------------------------------
@@ -557,12 +630,18 @@ set_rp:
 ; recv_msg: receive next non-IGNORE/DEBUG packet; returns A=0 ok, else
 ; 1 EOF, 2 disconnect, 3 MAC error, 4 net/protocol error
 recv_msg:
+    jsr rx_idle_reset     ; a long local computation may precede this wait
 @again:
     jsr transport_recv
     cmp #RX_OK
     beq @ok
     cmp #RX_NODATA
-    beq @again
+    bne @not_nd
+    jsr rx_idle_expired   ; C=1: nothing received for RX_IDLE_TENTHS (60 s)
+    bcc @again
+    lda #4                ; dead/silent server: report a protocol/net error
+    rts
+@not_nd:
     cmp #RX_EOF
     beq @eof
     cmp #RX_BADAUTH
@@ -602,7 +681,7 @@ recv_fail:
 ; ---------------------------------------------------------------------------
 ; version exchange (RFC 4253 section 4.2)
 ; ---------------------------------------------------------------------------
-var_line: .byte "SSH-2.0-C64U_SSH_0.4.6", $0D, $0A
+var_line: .byte "SSH-2.0-C64U_SSH_0.4.7", $0D, $0A
 var_line_e:
 
 ; net_getc: read one raw byte from the socket; C=1 on EOF/error
@@ -621,7 +700,8 @@ net_getc:
     bcc @avail
 @poll:
     ; wait for the peer: READ_SOCKET reports NET_NODATA until bytes arrive
-    jsr net_poll
+    ; (rx_wait_poll adds the handshake idle timeout -> NET_EOF)
+    jsr rx_wait_poll
     cmp #NET_OK
     beq @avail
     cmp #NET_NODATA
@@ -1572,7 +1652,7 @@ ssh_key_d:    SSH_EMIT_KEY_D
 ; (The 40-column build boots straight into the login form in login.s.)
 s_menu:
     .byte $0D, $0A
-    .byte "  C64SSH 0.4.6 - C64 Ultimate SSH", $0D, $0A
+    .byte "  C64SSH 0.4.7 - C64 Ultimate SSH", $0D, $0A
     .byte $0D, $0A
     .byte "  Select display profile:", $0D, $0A, $0D, $0A
     .byte "   2=80x25 green   3=80x25 amber", $0D, $0A

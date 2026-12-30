@@ -14,7 +14,10 @@
  *     GET_RANDOM backed by a real POSIX TCP socket, Control target palette
  *     GET_PALETTE/SET_PALETTE_COLOR/RESET_PALETTE (for the amber profile)
  *   - a CIA1 keyboard matrix at $DC00/$DC01 and a TOD clock at $DC08-$DC0B
- *     so scripts can type into the client (--ctl reads commands on stdin)
+ *     so scripts can type into the client (--ctl reads commands on stdin);
+ *     the TOD ticks with emulated time (100k instructions per tenth) unless
+ *     EMU_TOD_REAL=1 is set, in which case it ticks with wall-clock time
+ *     like the real CIA (used by tests that face a real sshd)
  *   - a picture-level VIC-II ($D000-$D02E + $DD00 bank bits): the control
  *     interface's `frame FILE` renders what a real VIC-II would show from
  *     the current memory + registers (standard/multicolour/ECM text,
@@ -593,8 +596,27 @@ static int char_key(unsigned char c, int *col, int *bit, int *shift) {
 #define TOD_PERIOD 100000ULL /* instructions per tenth of a second */
 static uint64_t tod_last_insn;
 static unsigned tod_ticks; /* tenths since midnight */
+/* EMU_TOD_REAL=1: advance the TOD with wall-clock time instead of emulated
+ * (instruction) time.  The C64's TOD is a real-time clock, so layers that mix
+ * the emulated 6502 with real external peers (e.g. a real sshd whose reply
+ * latency is wall time, not emulated time) run with this set: 60 s of TOD
+ * then really is 60 s, as on the hardware.  Default stays instruction-based
+ * so the all-emulated tests remain fast and deterministic. */
+static int tod_real;
+static double tod_wall_t0;
+
+static double tod_wall(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+}
 
 static void tod_update(uint64_t insns) {
+    if (tod_real) {
+        unsigned n = (unsigned)((tod_wall() - tod_wall_t0) * 10.0);
+        if (n) tod_ticks = n % (24U * 3600U * 10U);
+        return;
+    }
     if (insns >= tod_last_insn + TOD_PERIOD) {
         unsigned n = (unsigned)((insns - tod_last_insn) / TOD_PERIOD);
         tod_last_insn += (uint64_t)n * TOD_PERIOD;
@@ -1577,6 +1599,8 @@ int main(int argc, char **argv) {
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
     tod_last_insn = 0;
     tod_ticks = 0;
+    tod_real = getenv("EMU_TOD_REAL") != NULL;
+    tod_wall_t0 = tod_wall();
 
     while (!halted && insns < max_insns) {
         if (trace_n > 0 && (long)insns >= trace_from && (long)insns < trace_n)

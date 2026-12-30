@@ -97,9 +97,9 @@ End of each area and bytes left free (from `build/c64ssh40.map` /
 
 | Area | Range | 40-col build ends / free | 80-col build ends / free |
 |---|---|---|---|
-| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FE3` / 28 B | `$1FC6` / 57 B |
-| HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9B95` / 106 B (`font8` 1 KB linked; `font4` absent) | `$9995` / 618 B (`font4` 512 B linked; `font8` absent) |
-| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CEBD` / 322 B | `$CFDA` / 37 B |
+| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FEE` / 17 B | `$1FD1` / 46 B |
+| HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9BED` / 18 B (`font8` 1 KB linked; `font4` absent) | `$99ED` / 530 B (`font4` 512 B linked; `font8` absent) |
+| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CEC0` / 319 B | `$CFDD` / 34 B |
 | BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / 1208 B | `$FF29` / 208 B |
 
 BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
@@ -481,6 +481,43 @@ Three changes fixed the "hanging on authentication" report:
   print `>`; `»` U+00BB is handled in the 2-byte path.  Other `E2` codes
   (e.g. box drawing `─` U+2500) still print `?`, as does a broken sequence.
   `test_utf8_glyphs` in `tests/test_client.py` pins all of these.
+- **Handshake receive idle timeout (0.4.7)**: a real login sat at
+  "Authenticating..." forever after the user pressed `Y` at the TOFU prompt
+  1-2 minutes after connecting.  The client had completed KEX (`tx=1,
+  rx=1`: SERVICE_REQUEST sent, server EXT_INFO read) and then waited for
+  SERVICE_ACCEPT that never came: sshd's `LoginGraceTime` (120 s) had
+  already expired while the prompt was on screen, and the C64 Ultimate's
+  TCP stack kept answering READ_SOCKET with `02,NO DATA` rather than
+  `01,CLOSED`, so the client never saw the dead connection (and
+  `recv_msg` had no deadline).  Fix: a wall-clock idle timer (CIA1 TOD,
+  `RX_IDLE_TENTHS` 600 = 60 s, `rx_idle_reset`/`rx_idle_expired` in
+  `CLIENT_HIGH` of `c64ssh.s`, state `net_to_last`/`net_to_cnt` in BSS2).
+  `net_open` arms it, `recv_msg` re-arms it at entry (so slow local crypto
+  or the TOFU prompt itself never count as idle) and, while waiting on
+  RX_NODATA, abandons the attempt with the standard "Protocol error / link
+  lost." result screen once 60 s pass without a single received byte;
+  `net_getc` (version exchange) uses `rx_wait_poll`, which polls
+  `net_poll` and returns NET_EOF on the same timeout.  The interactive
+  session loop is untouched (an idle shell never times out).  Test:
+  `test_recv_idle_timeout` (`MockSshd(stall_after_newkeys=True)`: silent
+  server, open connection).  Note for users: press `Y` at the TOFU prompt
+  within two minutes of RETURN; once accepted the key is remembered in REU
+  bank 3 and later connects print ` (known host)` and skip the prompt.
+  Follow-up fix in the same release: `rx_wait_poll` called
+  `rx_idle_expired`, which clobbers A, and on the not-yet-expired path
+  returned that garbage instead of NET_NODATA.  `net_getc` then treated
+  the status as a socket error, so ANY handshake that saw a single
+  `02,NO DATA` poll ended with "Closed during handshake." (seen in the
+  emulator end-to-end layers against a real sshd, and a latent risk on
+  hardware whenever the server banner was not ready on the first poll).
+  `rx_wait_poll` now rebuilds A (`NET_NODATA` while the timer runs,
+  `NET_EOF` once it expires); pinned by `test_nodata_wait`
+  (`MockSshd(banner_delay=0.05)`), which fails to reach the TOFU prompt
+  on the buggy build.  The emulator's CIA1 TOD also gained an opt-in
+  `EMU_TOD_REAL=1` mode (wall-clock ticking like the real CIA) used by
+  the two real-sshd end-to-end layers, whose server latency is wall time
+  while the default emulated TOD runs ~120x faster (60 s of TOD in
+  ~0.5 s).
 
 ## 4. Display profiles and the amber CRT option
 
@@ -720,6 +757,17 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   receives every mapped prompt arrow (`❯ ➜ → ⇒ ▶ ▸ ➔ ➡ ➤ ⟶ ⮕ › »`), box
   drawing `─` and a broken `E2 !` sequence; row 0 must read
   `mock$ >>>>>>>>>>>>?Z>GLYPHDONE` and row 1 `Q?R`.
+  **Idle-timeout layer** (`MockSshd(stall_after_newkeys=True)`): the server
+  stops sending after the client's NEWKEYS while keeping the TCP connection
+  open; after the 60 s idle window (`RX_IDLE_TENTHS`) the client must show
+  `Protocol error / link lost.` + `Press any key to continue.` and return to
+  the login form (0.4.7 regression: it hung at `Authenticating...`
+  forever).
+  **NO DATA receive layer** (`MockSshd(banner_delay=0.05)`): the server
+  accepts the connection but sends its SSH banner 50 ms later, so the
+  client's receive loop sees `02,NO DATA` before any data; the handshake
+  must keep waiting and reach the TOFU prompt (not `Closed during
+  handshake.`).  This pins the `rx_wait_poll` A-clobber fix.
   **Reconnect-after-abort layer** (no sshd needed, stdlib `MockSshd` accepting
   two connections): attempt 1 reaches the TOFU prompt and is rejected (`n` →
   `Host key not trusted.`), which leaves part of the server's KEXINIT unread

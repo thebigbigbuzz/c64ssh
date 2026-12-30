@@ -76,6 +76,21 @@ Layers (some have sub-layers; see the section comments):
      that rejects the password must leave the client on the "Authentication
      failed." result screen.
 
+  3d. Handshake idle timeout (mock SSH server): a server that stops
+     answering after KEX while keeping the TCP connection open (what a C64
+     Ultimate sees when sshd's LoginGraceTime expired during the TOFU
+     prompt: READ_SOCKET keeps reporting "02,NO DATA") must not hang at
+     "Authenticating..." — after RX_IDLE_TENTHS (60 s) the client shows
+     "Protocol error / link lost." and returns to the login form.
+
+  3e. Receive waits through "02,NO DATA" (mock SSH server): a server whose
+     SSH banner arrives a moment after the TCP connection is accepted makes
+     the client's receive loop see NET_NODATA before any data.  The handshake
+     must keep waiting (not treat the status as an error: rx_wait_poll must
+     preserve NET_NODATA after rx_idle_expired clobbers A), then reach the
+     TOFU prompt once the banner arrives — the 0.4.7 'Closed during
+     handshake.' regression.
+
   3c. UTF-8 prompt glyphs (mock SSH server): 3-byte `E2 xx yy` sequences
      (U+2000..U+2FFF) are decoded in BANK: right-pointing prompt arrows
      (❯ U+276F, ➜ U+279C, → U+2192, ⇒ U+21D2, ▶ U+25B6, ▸ U+25B8, ➔ U+2794,
@@ -232,7 +247,8 @@ class EmuRun:
     def __init__(self, prg: Path, lbl: Path, max_insns: int = 40_000_000_000,
                  uci: bool = True, no_reu: bool = False,
                  no_turbo: bool = False, reu_load: tuple[int, Path] | None = None,
-                 reu_save: tuple[int, int, Path] | None = None) -> None:
+                 reu_save: tuple[int, int, Path] | None = None,
+                 env: dict[str, str] | None = None) -> None:
         self.labels = parse_labels(lbl)
         self.tmp = Path(tempfile.mkdtemp(prefix="c64emu_"))
         args = [str(EMU), "--quiet", "--ctl", "--max", str(max_insns)]
@@ -249,9 +265,13 @@ class EmuRun:
             addr, length, path = reu_save
             args.extend(("--reu-save", f"{addr}:{length}:{path}"))
         args.append(str(prg))
+        run_env = None
+        if env:
+            run_env = dict(os.environ)
+            run_env.update(env)
         self.proc = subprocess.Popen(args, stdin=subprocess.PIPE,
                                      stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.PIPE)
+                                     stderr=subprocess.PIPE, env=run_env)
         self.seq = 0
 
     def send(self, line: str) -> None:
@@ -624,7 +644,9 @@ class MockSshd:
                  accept: bool = True, connections: int = 1,
                  post_auth_hostkeys: bool = True,
                  bind: str = "127.0.0.1", big_banner: bool = False,
-                 shell_output: bytes | None = None) -> None:
+                 shell_output: bytes | None = None,
+                 stall_after_newkeys: bool = False,
+                 banner_delay: float = 0.0) -> None:
         self.port = free_port()
         self.bind = bind           # LAN address for the hardware test
         # fish 4.x-style shell startup: DCS XTGETTCAP queries, XTVERSION,
@@ -635,6 +657,15 @@ class MockSshd:
         # Extra bytes queued right after the prompt (arbitrary terminal
         # payloads for the SGR/colour tests).
         self.shell_output = shell_output
+        # Silent server: complete KEX (through receiving the client's
+        # NEWKEYS) and then never send another byte while keeping the TCP
+        # connection open - the state a C64U sees after sshd's
+        # LoginGraceTime expires (READ_SOCKET keeps reporting "02,NO DATA").
+        self.stall_after_newkeys = stall_after_newkeys
+        # Seconds to wait before sending the server's SSH banner, so the
+        # client's receive loop must poll through NET_NODATA ("02,NO DATA")
+        # before the first byte of the handshake arrives.
+        self.banner_delay = banner_delay
         # OpenSSH >= 10.6 sshd notifies the client of all host keys right
         # after USERAUTH_SUCCESS (hostkeys-00@openssh.com GLOBAL_REQUEST).
         # With the hybrid ML-DSA-44 key the packet is ~2 KB on the wire,
@@ -734,6 +765,8 @@ class MockSshd:
         while not line.endswith(b"\n"):
             line += rd(1)
         v_c = line.rstrip(b"\r\n")
+        if self.banner_delay:
+            time.sleep(self.banner_delay)
         conn.sendall(self.V_S + b"\r\n")
 
         # --- KEXINIT (plaintext, seq 0) ----------------------------------
@@ -780,6 +813,14 @@ class MockSshd:
         send_plain(bytes([21]))
         nk = recv_plain()                        # client NEWKEYS, seq 2
         assert nk[0] == 21, f"expected NEWKEYS, got {nk[0]}"
+        if self.stall_after_newkeys:
+            try:
+                while not self._stop:
+                    if not conn.recv(4096):
+                        break
+            except OSError:
+                pass
+            return
 
         # --- transport keys: C = client->server, D = server->client -------
         def kdf(letter: bytes) -> bytes:
@@ -1777,7 +1818,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.6 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.7 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -2503,6 +2544,103 @@ def test_utf8_glyphs() -> None:
 
 
 # ---------------------------------------------------------------------------
+# layer 3d: handshake receive idle timeout
+# ---------------------------------------------------------------------------
+def test_recv_idle_timeout() -> None:
+    """A silent server must end the attempt instead of hanging.
+
+    MockSshd(stall_after_newkeys=True) completes KEX through the client's
+    NEWKEYS and then never sends another byte while the TCP connection stays
+    open - exactly what the C64 Ultimate sees when sshd's LoginGraceTime
+    expired while the user sat at the TOFU prompt (READ_SOCKET reports
+    "02,NO DATA" forever, never "closed").  The handshake idle timer
+    (RX_IDLE_TENTHS 600 = 60 s, checked in recv_msg) must abandon the wait
+    with the standard "Protocol error / link lost." result screen, which
+    must return to the login form like any other failed attempt.
+    """
+    work = Path(tempfile.mkdtemp(prefix="c64stall_"))
+    mock = MockSshd(user="alice", password="s3cret!", stall_after_newkeys=True)
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+        emu = EmuRun(prg, lbl)
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_set_login(emu, "alice", "s3cret!")
+        emu.wait_for("Trust this host key?", timeout=240)
+        emu.tap("y")
+        t0 = time.time()
+        emu.wait_for("Protocol error", timeout=300)
+        emu.wait_for(RESULT_KEY, timeout=60)
+        flat = flatten(emu.screen_text())
+        assert "Protocol error / link lost." in flat, emu.screen_text()
+        print(f"  PASS handshake idle timeout -> 'Protocol error / link lost.' "
+              f"({time.time() - t0:.1f}s)")
+        emu.tap("x")
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        emu.quit()
+        emu = None
+        mock.stop()
+        assert mock.error is None, f"mock server error: {mock.error!r}"
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_nodata_wait() -> None:
+    """Waiting through "02,NO DATA" must not abort the handshake.
+
+    MockSshd(banner_delay=0.05) accepts the TCP connection and sends its
+    SSH banner a moment later, so the client's receive loop gets NET_NODATA
+    from READ_SOCKET before the first byte arrives.  rx_wait_poll calls
+    rx_idle_expired, which clobbers A; the wait must still return NET_NODATA
+    and keep polling until the banner arrives (0.4.7 regression: the
+    clobbered status was treated as a socket error, ending every handshake
+    that saw a single NO DATA poll with 'Closed during handshake.').
+    """
+    work = Path(tempfile.mkdtemp(prefix="c64nodata_"))
+    mock = MockSshd(user="alice", password="s3cret!", banner_delay=0.05)
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+        emu = EmuRun(prg, lbl)
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_set_login(emu, "alice", "s3cret!")
+        txt = emu.wait_for("Trust this host key?", timeout=240)
+        assert "Closed during handshake" not in flatten(txt), txt
+        print("  PASS receive polls through NO DATA to the TOFU prompt")
+        emu.tap("n")
+        emu.wait_for("Host key not trusted", timeout=120)
+        emu.quit()
+        emu = None
+        mock.stop()
+        # the client aborts this attempt at the TOFU prompt, so the mock's
+        # peer closing (EOF or a reset) is expected, not a server failure
+        assert mock.error is None or isinstance(mock.error, (EOFError, OSError)), \
+            f"mock server error: {mock.error!r}"
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # layer 2f: a second connection attempt after an aborted first one
 # ---------------------------------------------------------------------------
 def test_reconnect_after_abort() -> None:
@@ -2841,7 +2979,10 @@ def test_e2e() -> None:
         print(f"  sshd on 127.0.0.1:{server.port} (user {server.user})")
         prg, lbl = build_client(work, work / "build", "40")
 
-        emu = EmuRun(prg, lbl)
+        # real sshd + emulated CPU: the client's CIA1 TOD is a real-time
+        # clock, so run the emulator's TOD on wall time (like the hardware)
+        # rather than the default 100k-insn tenths that run ~120x faster
+        emu = EmuRun(prg, lbl, env={"EMU_TOD_REAL": "1"})
         t0 = time.time()
 
         # 1. boot login form, 40-col colour build (no profile chooser)
@@ -2943,7 +3084,8 @@ def test_e2e_stock() -> None:
             "test must exercise the >1024 case the old cap rejected")
 
         prg, lbl = build_client(work, work / "build", "80")
-        emu = EmuRun(prg, lbl)
+        # real sshd: TOD on wall time, as on the hardware (see test_e2e)
+        emu = EmuRun(prg, lbl, env={"EMU_TOD_REAL": "1"})
         t0 = time.time()
 
         # 1. boot menu: 80 columns, green chooser, then key 3 = amber -> form
@@ -3076,6 +3218,18 @@ def main() -> int:
             test_utf8_glyphs()
         except AssertionError as e:
             print(f"  FAIL UTF-8 glyph layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_recv_idle_timeout()
+        except AssertionError as e:
+            print(f"  FAIL receive idle timeout layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_nodata_wait()
+        except AssertionError as e:
+            print(f"  FAIL NO DATA receive layer: {e}")
             ok = False
     if ok:
         try:
