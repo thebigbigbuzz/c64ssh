@@ -60,6 +60,7 @@ bss_end:
 ; --- terminal state ----------------------------------------------------------
 .export t_cols, t_row, t_col, t_fg, t_bg, t_attr, t_charset
 .export t_vt_state, t_vt_np, t_vt_p0, t_vt_p1, t_vt_p2, t_vt_p3
+.export t_vt_p4, t_vt_p5, t_vt_p6, t_vt_p7
 .export t_vt_priv, t_wrap, t_save_row, t_save_col, t_dirty
 .export t_profile, t_theme
 .export t_render_top, t_render_bot
@@ -76,6 +77,10 @@ t_vt_p0:        .res 1
 t_vt_p1:        .res 1
 t_vt_p2:        .res 1
 t_vt_p3:        .res 1
+t_vt_p4:        .res 1
+t_vt_p5:        .res 1
+t_vt_p6:        .res 1
+t_vt_p7:        .res 1
 t_vt_priv:      .res 1
 t_wrap:         .res 1
 t_save_row:     .res 1

@@ -49,7 +49,7 @@ with `-D BUILD40` / `-D BUILD80` (`src/render.s`, `src/c64ssh.s`,
 | `src/reu_cache.s` | Versioned P-256 comb-table cache in REU bank 2; full-table SHA-256 validation and header store (`comb_cache_valid`, `comb_cache_store`) |
 | `src/hostkeys.s` | Known-host table in REU bank 3: 16 slots × 128 B (`KH_SLOTS`, `KH_REC` 92 bytes used per record); `kh_check` (KH_NONE / KH_MATCH / KH_CHANGED), `kh_store`, and `kh_prompt` (the TOFU prompt, `(known host)`, `WARNING: host key changed!`). `kh_prompt`/`kh_check`/`kh_dma` and strings live in `CLIENT_HIGH2` (HIGH); `kh_store` is in `CODE` (BANK) so both builds fit their HIGH areas |
 | `src/amber.s` | UCI Control target palette: `GET_PALETTE`, `SET_PALETTE_COLOR` (colour 7 → `FF B0 00`), restore / `RESET_PALETTE` (80-column build only) |
-| `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes, scrolling, DEC graphics, UTF-8 → Latin-1 |
+| `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes (8 CSI parameters, `38;5;N` 256-colour and `38;2;R;G;B` truecolor via the 256-entry `t_ansi_tab` ANSI→C64 palette table in BANK when `BUILD40`), scrolling, DEC graphics, UTF-8 → Latin-1 |
 | `src/render.s` | VIC-II hires bitmap renderer, conditional per build: `-D BUILD40` keeps only the 8×8 glyph path with per-cell fg/bg (`r_expand40`/`r_draw40`, `font8`); `-D BUILD80` keeps only the 4×8 glyph path with one theme (`r_expand4`/`r_draw80`/`r_xtab`, `font4`). Dirty-row incremental redraw; writes the bitmap character-major as the VIC fetches it (8 contiguous bytes per cell, `bitmap + row*320 + col*8 + py`; `r_cell_ptr`/`r_blit8`) |
 | `src/keyboard.s` | CIA1 matrix scanner, edge detection, 10 Hz auto-repeat, key map to ANSI/VT byte sequences, C= + RUN/STOP disconnect |
 | `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`, incl. `auth_user`, `auth_priv`, `qc_pre` 32 B for the precomputed `Q_C`) |
@@ -97,9 +97,9 @@ End of each area and bytes left free (from `build/c64ssh40.map` /
 
 | Area | Range | 40-col build ends / free | 80-col build ends / free |
 |---|---|---|---|
-| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FBC` / 67 B | `$1FE0` / 31 B |
+| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FC4` / 59 B | `$1FA7` / 88 B |
 | HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9B95` / 106 B (`font8` 1 KB linked; `font4` absent) | `$9995` / 618 B (`font4` 512 B linked; `font8` absent) |
-| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CC82` / 893 B | `$CF52` / 173 B |
+| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CE65` / 410 B | `$CF82` / 125 B |
 | BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / 1208 B | `$FF29` / 208 B |
 
 BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
@@ -432,6 +432,44 @@ Three changes fixed the "hanging on authentication" report:
   - answers DA1 (`CSI c` / `CSI 0 c`) with `ESC [ ? 1 ; 2 c` queued through
     `kbd_q`, which `send_keys` delivers as `CHANNEL_DATA` (`tc_c`, kept in
     `CODE`/BANK so LOW stays tiny).
+- **SGR colour mapping (fixed in 0.4.5)** — "the color mapping is bad": eza's
+  `ls -l` output (bold yellow/red/green permission bits, dark-grey
+  punctuation, cyan symlinks) lost most of its colours on the real C64U.
+  Root cause: in `@csi` (`src/terminal.s`) the parameter separator `;`
+  (`$3B`) fell through the `'0'..'9'` range test into `@csi_high`, where the
+  `cmp #$40 / bcc @csi_keep` private-byte check dropped it — the
+  `cmp #';' / beq @csi_semi` inside `@csi_low` was unreachable for `;`.
+  Every multi-parameter CSI therefore concatenated its digits into `p0`
+  (`ESC [ 1 ; 33 m` → 133 → capped at 200 → ignored), so `bold+colour`
+  sequences never applied and cells kept the previous colour (the first
+  `r` of `.rw-r--r--` stayed cyan, the `-` runs stayed yellow, ...).  Fixes:
+  - `;` is recognised before the digit test; `@csi_semi` now keeps up to 8
+    parameters (`t_vt_p0..t_vt_p7`, `t_vt_np` 0..7), cleared on each CSI;
+  - parameter accumulation saturates at 255 (truecolor R/G/B need 255; the
+    old cap was 200);
+  - extended colour `38;5;N` / `48;5;N` (256-colour) and `38;2;R;G;B` /
+    `48;2;R;G;B` (truecolor) are parsed by `t_sgr_ext` (`CODE`/BANK): the
+    sub-parameters are consumed (never mis-read as SGR codes — a trailing
+    `1` in a truncated sequence no longer turns bold on) and, in the
+    40-column build, mapped to a C64 colour.  Truecolor is quantised to the
+    xterm 256-colour palette (6×6×6 cube / 24-step grey ramp) and looked up
+    in the same table.
+  - One 256-entry table `t_ansi_tab` (`CODE`/BANK) is the single source of
+    truth: entries 0-7 = ANSI 30-37, 8-15 = ANSI 90-97 (used directly by
+    `t_sgr` as `t_fg_tab` / `t_fg_bright`), 16-231 nearest C64 colour for
+    the 6×6×6 cube, 232-255 nearest neutral for the grey ramp.  Two palette
+    choices changed: `90` (DarkGray) now maps to C64 **12 grey** instead
+    of 11 dark grey (11 is nearly invisible on black, and eza paints the
+    permission dashes with it), and `93` (bright yellow) maps to **7
+    yellow** instead of 8 orange.  ANSI 34/94 remain C64 6/14 blue.
+  - The 80-column monochrome build ignores colour SGR entirely (its table
+    and colour lookups are compiled out; `t_sgr_ext` only consumes the
+    extended parameters), which also frees LOW space there.
+  Tests: new `test_sgr_colors` layer in `tests/test_client.py` (mock SSH
+  server sends multi-param SGR, 30-37/90-97, 40-47/100-107, 256-colour,
+  truecolor, malformed extended colour and an eza-style `.rw-r--r--`
+  string; every cell's `term_color`/`term_attr` is checked, plus the
+  80-column consume-only path).
 
 ## 4. Display profiles and the amber CRT option
 
@@ -653,6 +691,20 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   queries must not leak to the screen, the DA1 query must be answered with
   `ESC [ ? 1 ; 2 c`, and `BIGEND` at the end of the big output must arrive
   (0.4.4 regression: the client advertised a 256-byte window and stalled).
+  **SGR colour layer** (`MockSshd(..., shell_output=...)`, no sshd needed):
+  the 40-col build receives eight probe rows — multi-parameter SGR in both
+  orders (`ESC[1;33m`, `ESC[33;1m`, `ESC[1m ESC[33m`, `ESC[0;1;33m`,
+  `ESC[22;33m`, `ESC[39m`), ANSI 30-37/90-97, 40-47/100-107 with `49`, a two-
+  parameter background switch, 256-colour `38;5;N` (base, cube, grey ramp),
+  truecolor `38;2;R;G;B` and `48;2;R;G;B`, an extended colour sandwiched
+  between attributes (`1;38;5;196;4` then `24;38;2;0;255;0`), malformed /
+  truncated extended colour (must be swallowed, not read as bold), and an
+  eza-style `.rw-r--r--` permission string — and every cell's `term_color`
+  (fg and bg) and `term_attr` must match the C64 palette table
+  (0.4.5 regression: `;` was dropped by the CSI parser, so `ESC[1;33m`
+  became 200 and was ignored).  The 80-col monochrome build receives the
+  same kind of payload and must consume `38`/`48` sub-parameters silently
+  while keeping the bold bit.
   **Reconnect-after-abort layer** (no sshd needed, stdlib `MockSshd` accepting
   two connections): attempt 1 reaches the TOFU prompt and is rejected (`n` →
   `Host key not trusted.`), which leaves part of the server's KEXINIT unread

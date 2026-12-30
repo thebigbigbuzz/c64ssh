@@ -8,6 +8,14 @@
 ; Attributes per cell: bit0 reverse, bit1 bold, bit2 underline.
 ; t_fg/t_bg hold C64 palette indices (0..15), already mapped from ANSI.
 ;
+; SGR colour mapping (40-column build): one 256-entry ANSI palette table
+; (t_ansi_tab) maps ANSI 30-37/90-97, 256-colour indices (38;5;N, 48;5;N)
+; and truecolor (38;2;R;G;B, 48;2;R;G;B, quantised to the 6x6x6 cube /
+; 24-step grey ramp first) to the nearest C64 colour.  Up to 8 CSI
+; parameters are kept (t_vt_p0..t_vt_p7) so a full 38;2;R;G;B sequence
+; fits even after leading attributes; extended-colour sub-parameters are
+; consumed, never mis-read as SGR codes.
+;
 ; VT100 subset: CR LF BS TAB BEL FF SO SI, ESC ( B / ESC ( 0 (DEC
 ; graphics), ESC 7/8/8/ D/E/M/c, CSI A B C D E F G d H f J K m P @ X s u.
 ; UTF-8 input is decoded for Latin-1 / common punctuation (2-byte); longer
@@ -28,6 +36,7 @@
 .import kbd_q, kbd_qlen
 .import t_cols, t_row, t_col, t_fg, t_bg, t_attr, t_charset
 .import t_vt_state, t_vt_np, t_vt_p0, t_vt_p1, t_vt_p2, t_vt_p3
+.import t_vt_p4, t_vt_p5, t_vt_p6, t_vt_p7
 .import t_vt_priv, t_wrap, t_save_row, t_save_col, t_dirty
 .importzp cz_a, cz_b, cz_c, cz_d, cz_e, cz_f, cz_p0, cz_p1, cz_p2
 
@@ -46,6 +55,7 @@ t_dst:      .res 2        ; cell copy destination index
 t_iter:     .res 2
 t_cnt:      .res 2
 t_lstart:   .res 2
+t_rgb_tmp:  .res 1        ; scratch for rgb_to_c64
 
 .segment "TERM_CODE"
 
@@ -926,11 +936,11 @@ t_ech:
 ; ---------------------------------------------------------------------------
 ; SGR (CSI m)
 ; ---------------------------------------------------------------------------
-t_fg_tab:
-    .byte 0, 2, 5, 7, 6, 4, 3, 15
-t_fg_bright:
-    .byte 11, 10, 13, 8, 14, 4, 3, 1
-
+; Colour SGR (30-37, 39, 40-47, 49, 90-97, 100-107): in the 40-column
+; build t_fg_tab (ANSI 30-37) and t_fg_bright (ANSI 90-97) are entries
+; 0-7 and 8-15 of t_ansi_tab (BANK); the 80-column monochrome renderer
+; has no per-cell colour, so those codes are parsed and ignored there
+; (saves the tables and the lookups in LOW).
 t_sgr:
     ldx #0
 @sgr_loop:
@@ -950,12 +960,14 @@ t_sgr:
     bcc @small
     cmp #38
     bcc @j_fg_n
+    beq @j_ext_fg
     cmp #39
     beq @j_fg_def
     cmp #40
     bcc @j_next
     cmp #48
     bcc @j_bg_n
+    beq @j_ext_bg
     cmp #49
     beq @j_bg_def
     cmp #90
@@ -983,6 +995,8 @@ t_sgr:
     jmp @next
 @j_reset:   jmp @reset
 @j_fg_n:    jmp @fg_n
+@j_ext_fg:  jmp @ext_fg
+@j_ext_bg:  jmp @ext_bg
 @j_fg_def:  jmp @fg_def
 @j_bg_n:    jmp @bg_n
 @j_bg_def:  jmp @bg_def
@@ -1033,6 +1047,7 @@ t_sgr:
     and #$FE
     sta t_attr
     jmp @next
+.ifdef BUILD40
 @fg_n:
     sec
     sbc #30
@@ -1068,6 +1083,33 @@ t_sgr:
 @bg_def:
     lda #0
     sta t_bg
+    jmp @next
+.else
+@fg_n:
+@bg_n:
+@fg_b:
+@bg_b:
+@fg_def:
+@bg_def:
+    jmp @next             ; 80-column monochrome: no per-cell colour
+.endif
+
+; --- extended colour: 38 (foreground) / 48 (background) --------------------
+; ESC [ 38 ; 5 ; N m (256-colour index) and ESC [ 38 ; 2 ; R ; G ; B m
+; (truecolor), and the 48 variants for the background.  t_sgr_ext (in
+; BANK, shared by both builds) consumes the sub-parameters so they can
+; never be mis-read as SGR codes, maps the colour in the 40-column build,
+; and returns X = the last consumed parameter so the SGR loop continues.
+@ext_fg:
+    lda #0
+    sta cz_d
+    jmp @ext_go
+@ext_bg:
+    lda #1
+    sta cz_d
+@ext_go:
+    jsr t_sgr_ext
+    jmp @next
 @next:
     inx
     jmp @sgr_loop
@@ -1220,6 +1262,200 @@ tc_c:
 @r:
     rts
 s_da1_reply: .byte $1B, '[', '?', '1', ';', '2', 'c'
+
+; ---------------------------------------------------------------------------
+; t_sgr_ext: extended SGR colour parameters (38 = foreground, 48 =
+; background).  Called from t_sgr (TERM_CODE, LOW) with X = index of the
+; 38/48 parameter and cz_d = 0 (fg) / 1 (bg).  Consumes ESC [ 38 ; 5 ; N m
+; and ESC [ 38 ; 2 ; R ; G ; B m (and the 48 forms) and returns X = the
+; last parameter consumed, so t_sgr's loop continues with the next one.
+; Malformed or truncated sequences consume the rest of the CSI.
+; In the 40-column build the colour is mapped to the C64 palette through
+; t_ansi_tab; the 80-column monochrome build has no colour and only
+; consumes the parameters.  Lives in CODE (BANK) so LOW stays free.
+; ---------------------------------------------------------------------------
+t_sgr_ext:
+    txa
+    cmp t_vt_np
+    bcs @skip              ; no mode parameter
+    inx
+    lda t_vt_p0,x
+    cmp #5
+    beq @m256
+    cmp #2
+    beq @mrgb
+@skip:
+    ldx t_vt_np            ; swallow the rest of the sequence
+    rts
+@m256:
+    txa
+    cmp t_vt_np
+    bcs @skip              ; index parameter missing
+    inx
+.ifdef BUILD40
+    lda t_vt_p0,x          ; 256-colour index
+    tay
+    lda t_ansi_tab,y       ; -> C64 colour
+    jmp @store
+.else
+    rts
+.endif
+@mrgb:
+    txa
+    clc
+    adc #3
+    bcs @skip              ; need p[x+1], p[x+2], p[x+3]
+    cmp t_vt_np
+    beq @rgb_ok
+    bcs @skip
+@rgb_ok:
+.ifdef BUILD40
+    inx
+    lda t_vt_p0,x
+    sta cz_a               ; R
+    inx
+    lda t_vt_p0,x
+    sta cz_b               ; G
+    inx
+    lda t_vt_p0,x
+    sta cz_c               ; B
+    txa
+    pha                    ; rgb_to_c64 clobbers X: save the param index
+    jsr rgb_to_c64         ; -> A = C64 colour
+    tay                    ; colour -> Y
+    pla
+    tax                    ; X = index of the last consumed parameter
+    tya                    ; A = colour
+@store:
+    ldy cz_d
+    bne @store_bg
+    sta t_fg
+    rts
+@store_bg:
+    sta t_bg
+    rts
+.else
+    inx
+    inx
+    inx
+    rts
+.endif
+
+.ifdef BUILD40
+; ---------------------------------------------------------------------------
+; rgb_to_c64: truecolor (cz_a = R, cz_b = G, cz_c = B) -> A = C64 colour.
+; Quantises to the xterm 256-colour palette (6x6x6 cube, or the 24-step
+; grey ramp for pure greys) and looks the result up in t_ansi_tab, so
+; ESC [ 38 ; 2 ; R ; G ; B m and ESC [ 38 ; 5 ; N m share one mapping.
+; ---------------------------------------------------------------------------
+rgb_to_c64:
+    lda cz_a
+    cmp cz_b
+    bne @cube
+    cmp cz_c
+    bne @cube
+    ; --- pure grey: 8 + 10*(i-232) ramp, index 232..255 ---
+    sec
+    sbc #8
+    bcc @grey0             ; 0..7 -> index 232 (black)
+    ldx #0
+@grey_loop:
+    cmp #10
+    bcc @grey_done
+    sbc #10                ; C = 1 (A >= 10)
+    inx
+    jmp @grey_loop
+@grey_done:
+    txa
+    clc
+    adc #232
+    bcc @lookup            ; 232..255
+    lda #255               ; overflow (v >= 248): clamp to the last ramp entry
+    bcs @lookup            ; C is still set from the adc: skip @grey0
+@grey0:
+    lda #232               ; v < 8: first ramp entry (maps to black)
+@lookup:
+    tax
+    lda t_ansi_tab,x
+    rts
+@cube:
+    lda cz_a
+    jsr t_rgb_level
+    tax
+    lda s_rgb_mul36,x
+    sta t_rgb_tmp
+    lda cz_b
+    jsr t_rgb_level
+    tax
+    lda s_rgb_mul6,x
+    clc
+    adc t_rgb_tmp
+    sta t_rgb_tmp
+    lda cz_c
+    jsr t_rgb_level
+    clc
+    adc t_rgb_tmp
+    clc
+    adc #16
+    tax
+    lda t_ansi_tab,x
+    rts
+
+; t_rgb_level: A = 0..255 -> A = 0..5 cube level (0, 95, 135, 175, 215, 255)
+t_rgb_level:
+    ldx #0
+    cmp #48
+    bcc @r
+    ldx #1
+    cmp #115
+    bcc @r
+    ldx #2
+    cmp #155
+    bcc @r
+    ldx #3
+    cmp #195
+    bcc @r
+    ldx #4
+    cmp #235
+    bcc @r
+    ldx #5
+@r:
+    txa
+    rts
+
+s_rgb_mul36: .byte 0, 36, 72, 108, 144, 180
+s_rgb_mul6:  .byte 0, 6, 12, 18, 24, 30
+
+; ANSI/xterm 256-colour index -> C64 palette index (0..15).
+;   0-7   ANSI 30-37  : blk red grn yel blu pur cyn lgry
+;   8-15  ANSI 90-97  : grey lred lgrn yel lblu pur cyn wht
+;                      (90 -> C64 12 grey, readable on black, not 11
+;                       dark grey; 93 -> C64 7 yellow, not 8 orange)
+;   16-231 6x6x6 cube : nearest C64 colour, distance weighted 3*R^2 +
+;                       4*G^2 + 2*B^2 against the Pepto palette
+;   232-255 grey ramp : nearest of the neutral set {blk,dgy,gry,lgry,wht}
+; t_fg_tab / t_fg_bright (ANSI 30-37 / 90-97 in t_sgr) are entries 0-7
+; and 8-15 of this table.
+t_ansi_tab:
+    .byte  0,  2,  5,  7,  6,  4,  3, 15, 12, 10, 13,  7, 14,  4,  3,  1    ; 0-15
+t_fg_tab    = t_ansi_tab
+t_fg_bright = t_ansi_tab + 8
+    .byte  0,  6,  6,  6,  6,  6,  9, 11,  6,  6, 14, 14,  5,  5,  5,  3    ; 16-31
+    .byte  3, 14,  5,  5,  5,  3,  3,  3,  5,  5,  3,  3,  3,  3,  5,  5    ; 32-47
+    .byte  3,  3,  3,  3,  9,  6,  6,  6,  4,  4,  8, 12, 12, 14, 14, 14    ; 48-63
+    .byte  5,  5, 12,  3,  3,  3,  5,  5,  3,  3,  3,  3,  5, 13, 13,  3    ; 64-79
+    .byte  3,  3, 13, 13, 13, 13, 13,  3,  2,  4,  4,  4,  4,  4,  8, 10    ; 80-95
+    .byte 12, 14, 14, 14,  5, 10, 15, 15,  3,  3,  5, 13, 15,  3,  3,  3    ; 96-111
+    .byte  7, 13, 13, 13,  3,  3, 13, 13, 13, 13, 13, 13,  2,  4,  4,  4    ; 112-127
+    .byte  4,  4,  8, 10, 10, 14, 14, 14, 10, 10, 15, 15, 15, 15,  7,  7    ; 128-143
+    .byte  7, 15, 15,  3,  7,  7, 13, 13, 13,  1,  7, 13, 13, 13,  1,  1    ; 144-159
+    .byte  2,  4,  4,  4,  4,  4, 10, 10, 10, 15, 15, 14, 10, 10, 15, 15    ; 160-175
+    .byte 15, 15,  7,  7,  7,  7, 15,  1,  7,  7,  7,  7,  1,  1,  7,  7    ; 176-191
+    .byte  7,  1,  1,  1,  2, 10,  4,  4,  4,  4, 10, 10, 10, 10, 15, 15    ; 192-207
+    .byte 10,  7,  7, 15, 15, 15,  7,  7,  7,  7,  1,  1,  7,  7,  7,  1    ; 208-223
+    .byte  1,  1,  7,  7,  1,  1,  1,  1,  0,  0,  0, 11, 11, 11, 11, 11    ; 224-239
+    .byte 11, 12, 12, 12, 12, 15, 15, 15, 15, 15, 15, 15,  1,  1,  1,  1    ; 240-255
+.endif ; BUILD40
 
 .segment "TERM_CODE"
 
@@ -1475,45 +1711,46 @@ term_putc:
     lda #0
     sta t_vt_np
     sta t_vt_priv
-    sta t_vt_p0
-    sta t_vt_p1
-    sta t_vt_p2
-    sta t_vt_p3
+    ldx #7
+@csi_clr:
+    sta t_vt_p0,x
+    dex
+    bpl @csi_clr
     rts
 
 @csi:
     pla
-    cmp #'?'
-    beq @csi_priv
-    cmp #'0'
-    bcc @csi_low
+    cmp #';'              ; parameter separator ($3B: checked before the
+    beq @csi_semi         ; '0'..'9' range test, which would send it to
+    cmp #'?'              ; @csi_high and drop it - that bug concatenated
+    beq @csi_priv         ; every multi-parameter CSI into p0 (ESC[1;33m
+    cmp #'0'              ; became 200 -> ignored, so eza's bold colours
+    bcc @csi_low          ; never applied)
     cmp #'9'+1
     bcs @csi_high
-    ; digit
+    ; digit: p = p*10 + digit, saturating at 255 (truecolor R/G/B)
     sec
     sbc #'0'
     sta t_tmp
     ldx t_vt_np
     lda t_vt_p0,x
-    cmp #20
-    bcs @csi_cap
+    cmp #26
+    bcs @csi_cap          ; 10*p would overflow
     sta cz_b
     asl a
-    sta cz_c
+    sta cz_c              ; 2p
     lda cz_b
     asl a
     asl a
-    asl a
+    asl a                 ; 8p
     clc
-    adc cz_c
-    clc
-    adc t_tmp
-    cmp #200
-    bcc @csi_st
+    adc cz_c              ; 10p (<= 250)
+    adc t_tmp             ; + digit; carry => > 255
+    bcs @csi_cap
+    sta t_vt_p0,x
+    rts
 @csi_cap:
-    lda #200
-@csi_st:
-    ldx t_vt_np
+    lda #255
     sta t_vt_p0,x
     rts
 @csi_priv:
@@ -1521,13 +1758,11 @@ term_putc:
     sta t_vt_priv
     rts
 @csi_low:
-    cmp #';'
-    beq @csi_semi
     ; other intermediates / control bytes ignored
     rts
 @csi_semi:
     ldx t_vt_np
-    cpx #3
+    cpx #7                ; up to 8 parameters (p0..p7)
     bcs @csi_semi_x
     inx
     stx t_vt_np

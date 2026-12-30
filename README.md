@@ -165,6 +165,19 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   its 10 s warning. The mock server now honours the advertised window like a
   real sshd and sends a fish-style startup batch (>256 B of output + the
   queries) in both the emulator and real-hardware password tests.
+  The first live fish session then showed "the color mapping is bad" (fixed
+  in 0.4.5): eza's `ls -l` output lost most of its bold colours because the
+  CSI parser dropped the `;` parameter separator (it fell into the
+  `$3A-$3F` private-byte path), so `ESC [ 1 ; 33 m` was concatenated into a
+  single `p0` = 133 → capped at 200 → ignored. The parser now keeps up to 8
+  CSI parameters, saturates at 255 and understands extended colour
+  (`38;5;N`/`48;5;N` 256-colour and `38;2;R;G;B`/`48;2;R;G;B` truecolor,
+  quantised to the xterm palette), all mapped through one 256-entry
+  ANSI→C64 table (`t_ansi_tab`, BANK) in the 40-column build. `90`
+  (DarkGray) now maps to C64 12 grey instead of the nearly invisible 11, and
+  `93` to 7 yellow instead of 8 orange. The new `test_sgr_colors` layer
+  pins every cell's colour/attribute, including an eza permissions string;
+  the 80-column monochrome build consumes extended SGR without leaking it.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a

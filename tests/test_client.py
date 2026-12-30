@@ -76,6 +76,16 @@ Layers (some have sub-layers; see the section comments):
      that rejects the password must leave the client on the "Authentication
      failed." result screen.
 
+  3b. SGR colour mapping (mock SSH server): the 40-col build receives
+     multi-parameter SGR (ESC[1;33m and ESC[33;1m, reset, 22, 39),
+     30-37/90-97, 40-47/100-107, 256-colour (38;5;N) and truecolor
+     (38;2;R;G;B) foreground/background sequences and an eza-style
+     ".rw-r--r--" permission string, and every cell's term_color /
+     term_attr must match the C64 palette mapping (regression: ';' was
+     dropped by the CSI parser, so ESC[1;33m became 200 -> ignored).  The
+     80-col monochrome build must consume extended colour parameters
+     silently and keep the bold attribute.
+
   4. P-256 REU cache (no server needed): builds the real Lim-Lee table on a
      cold boot, saves/reloads REU bank 2, verifies a warm boot skips the
      precompute and still derives the configured public key, and requires
@@ -606,7 +616,8 @@ class MockSshd:
     def __init__(self, user: str = "alice", password: str = "s3cret!",
                  accept: bool = True, connections: int = 1,
                  post_auth_hostkeys: bool = True,
-                 bind: str = "127.0.0.1", big_banner: bool = False) -> None:
+                 bind: str = "127.0.0.1", big_banner: bool = False,
+                 shell_output: bytes | None = None) -> None:
         self.port = free_port()
         self.bind = bind           # LAN address for the hardware test
         # fish 4.x-style shell startup: DCS XTGETTCAP queries, XTVERSION,
@@ -614,6 +625,9 @@ class MockSshd:
         # output (the old client advertised a 256-byte CHANNEL_OPEN window,
         # so everything past byte 256 stalled forever).
         self.big_banner = big_banner
+        # Extra bytes queued right after the prompt (arbitrary terminal
+        # payloads for the SGR/colour tests).
+        self.shell_output = shell_output
         # OpenSSH >= 10.6 sshd notifies the client of all host keys right
         # after USERAUTH_SUCCESS (hostkeys-00@openssh.com GLOBAL_REQUEST).
         # With the hybrid ML-DSA-44 key the packet is ~2 KB on the wire,
@@ -876,6 +890,8 @@ class MockSshd:
                 break
 
         queue_chan(self.prompt)
+        if self.shell_output:
+            queue_chan(self.shell_output)
         if self.big_banner:
             batch = (b"\x1bP+q696e646e\x1b\\"          # DCS XTGETTCAP "indn"
                      b"\x1bP+q71756572792d6f732d6e616d65\x1b\\"  # query-os-name
@@ -1754,7 +1770,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.4 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.5 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -2246,6 +2262,168 @@ def test_password_auth() -> None:
         mock.stop()
         assert mock.error is None, f"mock server error: {mock.error!r}"
         print("  PASS rejected password -> 'Authentication failed.' result screen")
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# layer 3b: SGR colour mapping (40-column colour build + 80-column consent)
+# ---------------------------------------------------------------------------
+# The 40-col terminal maps ANSI SGR to C64 palette indices through one
+# 256-entry table (src/terminal.s t_ansi_tab).  Regression under test: the
+# CSI parser dropped ';' (it fell into @csi_high and was ignored), so every
+# multi-parameter CSI concatenated its digits into p0 (ESC[1;33m -> 200 ->
+# ignored).  eza's bold-yellow/red/grey permissions therefore lost their
+# colours ("the color mapping is bad").  Also covers 256-colour and
+# truecolor sequences, which must consume their sub-parameters instead of
+# mis-reading them as SGR codes.
+SGR_ROWS = [
+    # (payload line, expected text, expected fg per cell, expected attr per cell)
+    # multi-param SGR in both orders, ESC[0m reset, bold off (22), default fg (39)
+    (b"\x1b[1;33mA\x1b[33;1mB\x1b[1m\x1b[33mC\x1b[0;1;33mD"
+     b"\x1b[22;33mE\x1b[1;39mF\x1b[39;1mG\x1b[0m\r\n",
+     "ABCDEFG", [7, 7, 7, 7, 7, 15, 15], [2, 2, 2, 2, 0, 2, 2]),
+    # ANSI 30-37 then 90-97 (90 -> C64 12 grey readable on black, 93 -> 7 yellow)
+    (b"\x1b[30mA\x1b[31mB\x1b[32mC\x1b[33mD\x1b[34mE\x1b[35mF\x1b[36mG\x1b[37mH"
+     b"\x1b[90mI\x1b[91mJ\x1b[92mK\x1b[93mL\x1b[94mM\x1b[95mN\x1b[96mO\x1b[97mP\x1b[0m\r\n",
+     "ABCDEFGHIJKLMNOP",
+     [0, 2, 5, 7, 6, 4, 3, 15, 12, 10, 13, 7, 14, 4, 3, 1], [0] * 16),
+    # backgrounds 40-47, 100-107, 49 (default bg) and a two-param bg switch
+    (b"\x1b[41mA\x1b[42mB\x1b[104mC\x1b[103mD\x1b[49mE\x1b[43;44mF\x1b[0m\r\n",
+     "ABCDEF", [15] * 6, [0] * 6),
+    # 256-colour indices: base, cube, grey ramp
+    (b"\x1b[38;5;1mA\x1b[38;5;196mB\x1b[38;5;21mC\x1b[38;5;46mD\x1b[38;5;201mE"
+     b"\x1b[38;5;208mF\x1b[38;5;240mG\x1b[38;5;15mH\x1b[0m\r\n",
+     "ABCDEFGH", [2, 2, 6, 5, 4, 10, 11, 1], [0] * 8),
+    # truecolor: primaries, white, grey, magenta, near-black
+    (b"\x1b[38;2;255;0;0mA\x1b[38;2;0;255;0mB\x1b[38;2;0;0;255mC"
+     b"\x1b[38;2;255;255;255mD\x1b[38;2;128;128;128mE\x1b[38;2;255;0;255mF"
+     b"\x1b[38;2;10;10;10mG\x1b[0m\r\n",
+     "ABCDEFG", [2, 5, 6, 1, 12, 4, 0], [0] * 7),
+    # extended backgrounds + extended colour between attributes
+    (b"\x1b[48;5;21mA\x1b[48;2;255;0;0mB\x1b[1;38;5;196;4mC"
+     b"\x1b[24;38;2;0;255;0mD\x1b[0m\r\n",
+     "ABCD", [15, 15, 2, 5], [0, 0, 6, 2]),
+    # truncated / malformed extended colour: swallowed, never read as SGR
+    # (the trailing 1s must NOT turn bold on)
+    (b"A\x1b[38;2;1mB\x1b[38;5mC\x1b[38;9;1mD\x1b[0m\r\n",
+     "ABCD", [15] * 4, [0] * 4),
+    # eza's ".rw-r--r--": punctuation/punctuation-with-DarkGray.bold,
+    # user_read Yellow.bold, user_write Red.bold, group/other Yellow/Red
+    (b"\x1b[1;34m.\x1b[0m\x1b[1;33mr\x1b[0m\x1b[1;31mw\x1b[0m\x1b[1;90m-\x1b[0m"
+     b"\x1b[33mr\x1b[0m\x1b[1;90m--\x1b[0m\x1b[33mr\x1b[0m\x1b[1;90m--\x1b[0m\r\n",
+     ".rw-r--r--", [6, 7, 2, 12, 7, 12, 12, 7, 12, 12],
+     [2, 2, 2, 2, 0, 2, 2, 0, 2, 2]),
+]
+SGR_BG_ROWS = {2: [2, 5, 14, 7, 0, 6], 5: [6, 2, 2, 2]}
+
+
+def _check_sgr_rows(emu: EmuRun) -> None:
+    cols, rows = emu.screen()
+    assert cols == 40
+    color = emu.dump(emu.labels["term_color"], cols * 25)
+    attr = emu.dump(emu.labels["term_attr"], cols * 25)
+    for r, (_, text, exp_fg, exp_attr) in enumerate(SGR_ROWS, start=1):
+        row = rows[r]
+        assert row == text, f"row {r}: {row!r} != {text!r}\n{emu.screen_text()}"
+        cs = color[r * cols: r * cols + len(text)]
+        at = attr[r * cols: r * cols + len(text)]
+        fgs = [c >> 4 for c in cs]
+        bgs = [c & 15 for c in cs]
+        assert fgs == exp_fg, f"row {r} fg {fgs} != {exp_fg}"
+        assert list(at) == exp_attr, f"row {r} attr {list(at)} != {exp_attr}"
+        if r - 1 in SGR_BG_ROWS:
+            assert bgs == SGR_BG_ROWS[r - 1], \
+                f"row {r} bg {bgs} != {SGR_BG_ROWS[r - 1]}"
+        else:
+            assert bgs == [0] * len(text), f"row {r} bg {bgs} != 0"
+
+
+def test_sgr_colors() -> None:
+    """SGR parsing and the ANSI -> C64 colour mapping (40-col build), and
+    that the 80-col monochrome build consumes extended colour parameters
+    without leaking them to the grid."""
+    # The mock sends its green prompt ("mock$ ") first; the leading CRLF
+    # puts the SGR probe rows on screen rows 1..8 (row 0 is the prompt).
+    payload = b"\r\n" + b"".join(row[0] for row in SGR_ROWS) + b"SGRDONE\r\n"
+    assert max(len(row[1]) for row in SGR_ROWS) <= 40
+    work = Path(tempfile.mkdtemp(prefix="c64sgr_"))
+    mock = MockSshd(user="alice", password="s3cret!", shell_output=payload)
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+        emu = EmuRun(prg, lbl)
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_set_login(emu, "alice", "s3cret!")
+        emu.wait_for("Trust this host key?", timeout=240)
+        emu.tap("y")
+        emu.wait_for("SGRDONE", timeout=240)
+        _check_sgr_rows(emu)
+        flat = flatten(emu.screen_text())
+        assert "[0m" not in flat and "[38" not in flat, emu.screen_text()
+        print("  PASS 40-col SGR: multi-param CSI, 256-colour, truecolor, eza permissions")
+        emu.quit()
+        emu = None
+        mock.stop()
+        assert mock.error is None, f"mock server error: {mock.error!r}"
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+    # --- 80-column monochrome build: extended SGR is consumed silently ------
+    work = Path(tempfile.mkdtemp(prefix="c64sgr80_"))
+    mono_out = (b"A\x1b[1;38;5;196;4mBOLD\x1b[0m"
+                b"\x1b[38;2;1;2;3mRGB\x1b[0m\x1b[48;5;21mBG\x1b[0m"
+                b"SGRDONE\r\n")
+    mock = MockSshd(user="alice", password="s3cret!", shell_output=mono_out)
+    emu = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build80", "80")
+        emu = EmuRun(prg, lbl)
+        emu.wait_for(CHOOSER80, timeout=60)
+        emu.tap("2")                      # 80x25 green
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_set_login(emu, "alice", "s3cret!")
+        emu.wait_for("Trust this host key?", timeout=240)
+        emu.tap("y")
+        emu.wait_for("SGRDONE", timeout=240)
+        flat = flatten(emu.screen_text())
+        assert "ABOLDRGBBG" in flat, emu.screen_text()
+        for junk in ("[38", "[48", "[0m", "38;2", "5;196"):
+            assert junk not in flat, f"extended SGR leaked to the 80-col grid: {junk!r}"
+        # BOLD keeps the bold attribute bit (2); RGB and BG are plain
+        attr = emu.dump(emu.labels["term_attr"], 80 * 25)
+        row0 = emu.screen_text().splitlines()[0]
+        base = 0
+        bold_at = row0.find("BOLD")
+        assert bold_at >= 0, row0
+        assert all(attr[base + bold_at + i] & 2 for i in range(4)), row0
+        rgb_at = row0.find("RGB")
+        assert all(not (attr[base + rgb_at + i] & 2) for i in range(3)), row0
+        print("  PASS 80-col monochrome consumes 38/48 extended SGR silently")
+        emu.quit()
+        emu = None
+        mock.stop()
+        assert mock.error is None, f"mock server error: {mock.error!r}"
     finally:
         if emu is not None:
             emu.close()
@@ -2815,6 +2993,12 @@ def main() -> int:
             test_password_auth()
         except AssertionError as e:
             print(f"  FAIL password auth layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_sgr_colors()
+        except AssertionError as e:
+            print(f"  FAIL SGR colour layer: {e}")
             ok = False
     if ok:
         try:
