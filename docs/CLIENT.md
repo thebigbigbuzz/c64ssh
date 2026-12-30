@@ -49,7 +49,7 @@ with `-D BUILD40` / `-D BUILD80` (`src/render.s`, `src/c64ssh.s`,
 | `src/reu_cache.s` | Versioned P-256 comb-table cache in REU bank 2; full-table SHA-256 validation and header store (`comb_cache_valid`, `comb_cache_store`) |
 | `src/hostkeys.s` | Known-host table in REU bank 3: 16 slots × 128 B (`KH_SLOTS`, `KH_REC` 92 bytes used per record); `kh_check` (KH_NONE / KH_MATCH / KH_CHANGED), `kh_store`, and `kh_prompt` (the TOFU prompt, `(known host)`, `WARNING: host key changed!`). `kh_prompt`/`kh_check`/`kh_dma` and strings live in `CLIENT_HIGH2` (HIGH); `kh_store` is in `CODE` (BANK) so both builds fit their HIGH areas |
 | `src/amber.s` | UCI Control target palette: `GET_PALETTE`, `SET_PALETTE_COLOR` (colour 7 → `FF B0 00`), restore / `RESET_PALETTE` (80-column build only) |
-| `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes (8 CSI parameters, `38;5;N` 256-colour and `38;2;R;G;B` truecolor via the 256-entry `t_ansi_tab` ANSI→C64 palette table in BANK when `BUILD40`), scrolling, DEC graphics, UTF-8 → Latin-1 |
+| `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes (8 CSI parameters, `38;5;N` 256-colour and `38;2;R;G;B` truecolor via the 256-entry `t_ansi_tab` ANSI→C64 palette table in BANK when `BUILD40`), scrolling, DEC graphics, UTF-8 → Latin-1 plus the `E2 xx yy` prompt arrows → `>` (`t_utf8_3b`/`s_utf8_gt_tab`, BANK) |
 | `src/render.s` | VIC-II hires bitmap renderer, conditional per build: `-D BUILD40` keeps only the 8×8 glyph path with per-cell fg/bg (`r_expand40`/`r_draw40`, `font8`); `-D BUILD80` keeps only the 4×8 glyph path with one theme (`r_expand4`/`r_draw80`/`r_xtab`, `font4`). Dirty-row incremental redraw; writes the bitmap character-major as the VIC fetches it (8 contiguous bytes per cell, `bitmap + row*320 + col*8 + py`; `r_cell_ptr`/`r_blit8`) |
 | `src/keyboard.s` | CIA1 matrix scanner, edge detection, 10 Hz auto-repeat, key map to ANSI/VT byte sequences, C= + RUN/STOP disconnect |
 | `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`, incl. `auth_user`, `auth_priv`, `qc_pre` 32 B for the precomputed `Q_C`) |
@@ -97,9 +97,9 @@ End of each area and bytes left free (from `build/c64ssh40.map` /
 
 | Area | Range | 40-col build ends / free | 80-col build ends / free |
 |---|---|---|---|
-| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FC4` / 59 B | `$1FA7` / 88 B |
+| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FE3` / 28 B | `$1FC6` / 57 B |
 | HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9B95` / 106 B (`font8` 1 KB linked; `font4` absent) | `$9995` / 618 B (`font4` 512 B linked; `font8` absent) |
-| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CE65` / 410 B | `$CF82` / 125 B |
+| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CEBD` / 322 B | `$CFDA` / 37 B |
 | BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / 1208 B | `$FF29` / 208 B |
 
 BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
@@ -470,6 +470,17 @@ Three changes fixed the "hanging on authentication" report:
   truecolor, malformed extended colour and an eza-style `.rw-r--r--`
   string; every cell's `term_color`/`term_attr` is checked, plus the
   80-column consume-only path).
+- **Prompt arrows map to `>` (0.4.6)**: the fish prompt ended in a `?` because
+  the prompt symbol is a 3-byte UTF-8 arrow (`❯` U+276F etc.), which the
+  parser used to skip as `?`.  A new state 9 in `term_putc` (entered for a
+  `$E2` lead byte) hands the continuation bytes to `t_utf8_3b` (`CODE`/BANK,
+  shared by both builds), which parks the second byte in `t_vt_priv` and
+  matches the third against `s_utf8_gt_tab`: right-pointing arrows `›`
+  U+203A, `→` U+2192, `⇒` U+21D2, `▶` U+25B6, `▸` U+25B8, `❯` U+276F,
+  `➔` U+2794, `➜` U+279C, `➡` U+27A1, `➤` U+27A4, `⟶` U+27F6, `⮕` U+2B95
+  print `>`; `»` U+00BB is handled in the 2-byte path.  Other `E2` codes
+  (e.g. box drawing `─` U+2500) still print `?`, as does a broken sequence.
+  `test_utf8_glyphs` in `tests/test_client.py` pins all of these.
 
 ## 4. Display profiles and the amber CRT option
 
@@ -705,6 +716,10 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   became 200 and was ignored).  The 80-col monochrome build receives the
   same kind of payload and must consume `38`/`48` sub-parameters silently
   while keeping the bold bit.
+  **UTF-8 glyph layer** (`MockSshd(..., shell_output=...)`): the 40-col build
+  receives every mapped prompt arrow (`❯ ➜ → ⇒ ▶ ▸ ➔ ➡ ➤ ⟶ ⮕ › »`), box
+  drawing `─` and a broken `E2 !` sequence; row 0 must read
+  `mock$ >>>>>>>>>>>>?Z>GLYPHDONE` and row 1 `Q?R`.
   **Reconnect-after-abort layer** (no sshd needed, stdlib `MockSshd` accepting
   two connections): attempt 1 reaches the TOFU prompt and is rejected (`n` →
   `Host key not trusted.`), which leaves part of the server's KEXINIT unread

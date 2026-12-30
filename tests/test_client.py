@@ -76,6 +76,13 @@ Layers (some have sub-layers; see the section comments):
      that rejects the password must leave the client on the "Authentication
      failed." result screen.
 
+  3c. UTF-8 prompt glyphs (mock SSH server): 3-byte `E2 xx yy` sequences
+     (U+2000..U+2FFF) are decoded in BANK: right-pointing prompt arrows
+     (❯ U+276F, ➜ U+279C, → U+2192, ⇒ U+21D2, ▶ U+25B6, ▸ U+25B8, ➔ U+2794,
+     ➡ U+27A1, ➤ U+27A4, ⟶ U+27F6, ⮕ U+2B95, › U+203A) and » (U+00BB) render
+     as '>', other E2 codepoints (box drawing ─) and malformed sequences
+     as '?'.
+
   3b. SGR colour mapping (mock SSH server): the 40-col build receives
      multi-parameter SGR (ESC[1;33m and ESC[33;1m, reset, 22, 39),
      30-37/90-97, 40-47/100-107, 256-colour (38;5;N) and truecolor
@@ -1770,7 +1777,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.5 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.6 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -2432,6 +2439,70 @@ def test_sgr_colors() -> None:
 
 
 # ---------------------------------------------------------------------------
+# layer 3c: UTF-8 prompt glyphs -> '>'
+# ---------------------------------------------------------------------------
+UTF8_GT_GLYPHS = [
+    b"\xe2\x9d\xaf",   # U+276F ❯
+    b"\xe2\x9e\x9c",   # U+279C ➜
+    b"\xe2\x86\x92",   # U+2192 →
+    b"\xe2\x87\x92",   # U+21D2 ⇒
+    b"\xe2\x96\xb6",   # U+25B6 ▶
+    b"\xe2\x96\xb8",   # U+25B8 ▸
+    b"\xe2\x9e\x94",   # U+2794 ➔
+    b"\xe2\x9e\xa1",   # U+27A1 ➡
+    b"\xe2\x9e\xa4",   # U+27A4 ➤
+    b"\xe2\x9f\xb6",   # U+27F6 ⟶
+    b"\xe2\xae\x95",   # U+2B95 ⮕
+    b"\xc2\xbb",       # U+00BB » (2-byte path)
+]
+
+
+def test_utf8_glyphs() -> None:
+    """Right-pointing prompt arrows render as '>' instead of '?'.
+
+    3-byte E2 xx yy sequences are decoded in BANK by t_utf8_3b
+    (s_utf8_gt_tab); box drawing ─ (U+2500) is not an arrow and still
+    renders '?', and a broken sequence (E2 followed by a non-continuation)
+    prints one '?' and is dropped."""
+    payload = (b"".join(UTF8_GT_GLYPHS) + b"\xe2\x94\x80Z"
+               + b"\xe2\x9d\xaf" + b"GLYPHDONE\r\n"
+               + b"Q" + b"\xe2!" + b"R\r\n")
+    work = Path(tempfile.mkdtemp(prefix="c64u8_"))
+    mock = MockSshd(user="alice", password="s3cret!", shell_output=payload)
+    emu: EmuRun | None = None
+    try:
+        cfg = work / "cfg"
+        cfg.mkdir()
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+        prg, lbl = build_client(cfg, work / "build")
+        emu = EmuRun(prg, lbl)
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_set_login(emu, "alice", "s3cret!")
+        emu.wait_for("Trust this host key?", timeout=240)
+        emu.tap("y")
+        emu.wait_for("GLYPHDONE", timeout=240)
+        rows = emu.screen_text().splitlines()
+        want0 = "mock$ " + ">" * len(UTF8_GT_GLYPHS) + "?Z>GLYPHDONE"
+        assert rows[0] == want0, f"row 0 {rows[0]!r} != {want0!r}"
+        # Q + E2 (broken: '!' is not a continuation) + R -> "Q?R"
+        assert rows[1] == "Q?R", f"row 1 {rows[1]!r} != 'Q?R'"
+        print("  PASS UTF-8 prompt arrows (❯ ➜ → ▶ …) render as '>', others '?'")
+        emu.quit()
+        emu = None
+        mock.stop()
+        assert mock.error is None, f"mock server error: {mock.error!r}"
+    finally:
+        if emu is not None:
+            emu.close()
+        mock.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
 # layer 2f: a second connection attempt after an aborted first one
 # ---------------------------------------------------------------------------
 def test_reconnect_after_abort() -> None:
@@ -2999,6 +3070,12 @@ def main() -> int:
             test_sgr_colors()
         except AssertionError as e:
             print(f"  FAIL SGR colour layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_utf8_glyphs()
+        except AssertionError as e:
+            print(f"  FAIL UTF-8 glyph layer: {e}")
             ok = False
     if ok:
         try:

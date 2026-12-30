@@ -18,8 +18,11 @@
 ;
 ; VT100 subset: CR LF BS TAB BEL FF SO SI, ESC ( B / ESC ( 0 (DEC
 ; graphics), ESC 7/8/8/ D/E/M/c, CSI A B C D E F G d H f J K m P @ X s u.
-; UTF-8 input is decoded for Latin-1 / common punctuation (2-byte); longer
-; sequences are skipped.  OSC strings are ignored up to BEL/ST; DCS
+; UTF-8 input is decoded for Latin-1 / common punctuation (2-byte) and
+; for 3-byte E2 xx yy sequences (U+2000..U+2FFF) the right-pointing prompt
+; arrows (❯ › → ➜ ▶ …) print '>' via s_utf8_gt_tab in BANK, everything
+; else as '?'; other 3/4-byte sequences are skipped as '?'.
+; OSC strings are ignored up to BEL/ST; DCS
 ; (ESC P ... ESC \) is skipped like OSC.  CSI c (Primary Device Attribute,
 ; DA1) is answered with ESC [ ? 1 ; 2 c queued through kbd_q so fish 4.x
 ; does not stall 10 s at startup; private-marker CSI (ESC [ ? ...) is ignored.
@@ -1341,6 +1344,69 @@ t_sgr_ext:
     rts
 .endif
 
+; ---------------------------------------------------------------------------
+; t_utf8_3b: continuation bytes of a 3-byte UTF-8 sequence whose lead byte
+; was $E2 (U+2000..U+2FFF: arrows, punctuation, symbols).  Called from
+; term_putc in state 9 (LOW); the second byte is parked in t_vt_priv, and
+; when the third arrives the (byte2, byte3) pair is looked up in
+; s_utf8_gt_tab.  Right-pointing prompt arrows print '>' instead of '?',
+; any other codepoint prints '?' (as before); a non-continuation byte
+; aborts the sequence and prints '?' for it.  Lives in CODE (BANK) so LOW
+; stays free; shared by both builds.
+; ---------------------------------------------------------------------------
+t_utf8_3b:
+    pla
+    sta cz_a
+    and #$C0
+    cmp #$80
+    bne @abort             ; not a continuation byte
+    lda t_vt_priv
+    bne @third
+    lda cz_a
+    sta t_vt_priv          ; second byte; state stays 9
+    rts
+@third:
+    ldy #0
+@loop:
+    lda s_utf8_gt_tab,y
+    beq @nomatch
+    cmp t_vt_priv
+    bne @next
+    lda s_utf8_gt_tab+1,y
+    cmp cz_a
+    beq @gt
+@next:
+    iny
+    iny
+    bne @loop
+@nomatch:
+@abort:
+    lda #0
+    sta t_vt_state
+    lda #'?'
+    jmp t_print_raw
+@gt:
+    lda #0
+    sta t_vt_state
+    lda #'>'
+    jmp t_print_raw
+
+; (byte2, byte3) of E2 xx yy codepoints mapped to '>', 0-terminated.
+s_utf8_gt_tab:
+    .byte $80, $BA          ; E2 80 BA  U+203A  ›
+    .byte $86, $92          ; E2 86 92  U+2192  →
+    .byte $87, $92          ; E2 87 92  U+21D2  ⇒
+    .byte $96, $B6          ; E2 96 B6  U+25B6  ▶
+    .byte $96, $B8          ; E2 96 B8  U+25B8  ▸
+    .byte $9D, $AF          ; E2 9D AF  U+276F  ❯
+    .byte $9E, $94          ; E2 9E 94  U+2794  ➔
+    .byte $9E, $9C          ; E2 9E 9C  U+279C  ➜
+    .byte $9E, $A1          ; E2 9E A1  U+27A1  ➡
+    .byte $9E, $A4          ; E2 9E A4  U+27A4  ➤
+    .byte $9F, $B6          ; E2 9F B6  U+27F6  ⟶
+    .byte $AE, $95          ; E2 AE 95  U+2B95  ⮕
+    .byte 0
+
 .ifdef BUILD40
 ; ---------------------------------------------------------------------------
 ; rgb_to_c64: truecolor (cz_a = R, cz_b = G, cz_c = B) -> A = C64 colour.
@@ -1536,6 +1602,8 @@ term_putc:
     beq @j_charset
     cmp #7
     beq @j_utf8b
+    cmp #9
+    beq @j_u3
     ; state 8: skip continuation bytes
     pla
     dec t_vt_priv
@@ -1550,6 +1618,7 @@ term_putc:
 @j_skip1:   jmp @skip1
 @j_charset: jmp @charset
 @j_utf8b:   jmp @utf8b
+@j_u3:      jmp t_utf8_3b
 
 @skip1:
     pla
@@ -1605,6 +1674,8 @@ term_putc:
     asl a
     asl a
     ora cz_b
+    cmp #$BB
+    beq @u_gt          ; U+00BB RIGHT-POINTING DOUBLE ANGLE QUOTATION MARK (»)
     cmp #$A0
     bcs @u_raw
     cmp #$91
@@ -1629,6 +1700,9 @@ term_putc:
     jmp t_print_raw
 @u_dash:
     lda #$2D
+    jmp t_print_raw
+@u_gt:
+    lda #'>'
     jmp t_print_raw
 @u_raw:
     lda #'?'
@@ -1817,6 +1891,8 @@ term_putc:
     bcc @latin1
     cmp #$C4
     bcc @u2lead
+    cmp #$E2
+    beq @u3lead        ; E2 xx yy (U+2000..U+2FFF): decoded by t_utf8_3b
     cmp #$E0
     bcc @u_skip1
     cmp #$F0
@@ -1830,6 +1906,12 @@ term_putc:
     and #$03
     sta t_vt_priv
     lda #7
+    sta t_vt_state
+    rts
+@u3lead:
+    lda #0             ; 0 = second byte not seen yet
+    sta t_vt_priv
+    lda #9
     sta t_vt_state
     rts
 @u_skip1:

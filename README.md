@@ -178,6 +178,9 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   `93` to 7 yellow instead of 8 orange. The new `test_sgr_colors` layer
   pins every cell's colour/attribute, including an eza permissions string;
   the 80-column monochrome build consumes extended SGR without leaking it.
+  v0.4.6 maps the fish prompt's 3-byte UTF-8 arrow (`❯` U+276F, plus `› →
+  ⇒ ▶ ▸ ➔ ➜ ➡ ➤ ⟶ ⮕ »`) to `>` instead of `?` (`t_utf8_3b` /
+  `s_utf8_gt_tab`, BANK; `test_utf8_glyphs`), other `E2` glyphs still `?`.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a
