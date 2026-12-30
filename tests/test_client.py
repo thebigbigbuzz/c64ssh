@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Host tests for the C64SSH client (build/c64ssh40.prg, build/c64ssh80.prg).
 
 The client is built as two separate PRGs so each one only carries its own

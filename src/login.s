@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; login.s - login form (server IP + port, user, password) and
 ;           username/password authentication

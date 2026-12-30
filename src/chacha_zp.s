@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; chacha_zp.s - zero-page allocation for c64-ChaCha20-Poly1305 (consumer)
 ;

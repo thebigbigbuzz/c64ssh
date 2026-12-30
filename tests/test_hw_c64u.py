@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Real-hardware test: run C64SSH on a Commodore 64 Ultimate on the LAN.
 
 Finds a C64 Ultimate with the Ultimate Ident Service (UDP port 64 broadcast +

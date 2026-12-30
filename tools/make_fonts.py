@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Build C64-native bitmap fonts for C64SSH.
 
 Sources (pinned in tools/fonts/):

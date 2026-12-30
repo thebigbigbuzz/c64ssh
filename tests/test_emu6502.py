@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Verify build/emu6502 (tools/emu6502.c) with Klaus Dormann's 6502
 functional test suite.
 

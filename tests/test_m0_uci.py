@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Host verification of build/m0_uci.prg with py65 and a mock UCI device.
 
 The mock implements the UCI register state machine at $DF1C-$DF1F closely

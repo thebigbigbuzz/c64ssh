@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /*
  * tools/emu6502.c - small, fast NMOS 6502 emulator for C64SSH test harnesses.
  *

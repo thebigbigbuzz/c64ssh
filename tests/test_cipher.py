@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Host verification of src/ssh_cipher.s (OpenSSH chacha20-poly1305 record).
 
 Uses a dependency-free pure-Python ChaCha20 (RFC 8439 core, 32-bit counter

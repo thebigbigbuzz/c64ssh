@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; hwcheck.s - Commodore 64 Ultimate hardware prerequisites
 ;

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
 # C64SSH build (pure ca65/ld65 assembly; cc65 is used only as the assembler)
 #
 # Targets:

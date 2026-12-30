@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; ssh_pubkey.s - SSH public-key authentication (ecdsa-sha2-nistp256)
 ;

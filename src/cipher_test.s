@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; cipher_test.s - vector-driven test harness for src/ssh_cipher.s
 ;

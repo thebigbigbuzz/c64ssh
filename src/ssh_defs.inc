@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; ssh_defs.inc - SSH-2 protocol constants for the C64SSH client
 ;

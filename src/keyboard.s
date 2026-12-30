@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; keyboard.s - C64 keyboard matrix scanner for the C64SSH client
 ;

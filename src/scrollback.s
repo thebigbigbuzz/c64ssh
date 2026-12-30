@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; scrollback.s - REU line scrollback for the interactive session
 ;

@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Host verification of build/m0_video.prg with py65.
 
 Runs the real 6502 code from $080D, feeds CIA1 keyboard row reads for keys

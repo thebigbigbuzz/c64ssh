@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; terminal.s - VT100/ANSI terminal grid for the C64SSH client
 ;

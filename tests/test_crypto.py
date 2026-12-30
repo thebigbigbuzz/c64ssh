@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Host verification of the SSH crypto / KEX assembly modules.
 
 Builds deterministic vectors with a small, dependency-free pure-Python oracle

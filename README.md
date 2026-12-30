@@ -624,6 +624,19 @@ build/                 generated (fonts/, cards/, preview/, *.prg, *.map, *.lbl,
   check. A visual check on real C64U HDMI output (especially 4×8 legibility) is still
   needed.
 
+## Licence
+
+C64SSH is free software: you can redistribute it and/or modify it under the terms
+of the **GNU General Public License, version 3 or (at your option) any later
+version** (GPL-3.0-or-later). The full licence text is in [LICENSE](LICENSE).
+
+Copyright (C) 2026 The Big Big Buzz.
+
+Our own sources carry `SPDX-License-Identifier: GPL-3.0-or-later` headers. Vendored
+and bundled third-party components keep their own licences (MIT, public domain,
+permissive font licence, and the GPL-3.0 Klaus Dormann test fixture); see
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
 ## Font sources and licences
 
 - `tools/fonts/font8x8_*.h` — Daniel Hepper's `font8x8`, **public domain** (based on

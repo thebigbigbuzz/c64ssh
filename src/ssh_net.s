@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; ssh_net.s - UCI Network target driver, random bytes, console helpers
 ;

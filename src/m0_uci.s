@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ---------------------------------------------------------------------------
 ; C64SSH M0(a) UCI socket feasibility spike - pure ca65 6502 assembly
 ;

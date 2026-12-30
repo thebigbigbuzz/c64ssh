@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; ssh_strings.s - NUL-terminated algorithm names and SSH identifiers
 ; ===========================================================================

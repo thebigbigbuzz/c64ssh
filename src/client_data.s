@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; client_data.s - crypto working buffers for the C64SSH client
 ;

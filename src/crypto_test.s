@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; crypto_test.s - vector-driven harness for the SSH crypto / KEX modules
 ;

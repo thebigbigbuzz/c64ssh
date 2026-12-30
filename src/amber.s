@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; amber.s - amber CRT palette option (C64 Ultimate UCI Control target)
 ;

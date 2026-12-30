@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; hostkeys.s - known-host table for the TOFU prompt (REU bank 3)
 ;

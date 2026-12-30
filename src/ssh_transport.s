@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; ssh_transport.s - SSH-2 binary packet protocol (RFC 4253 section 6)
 ;

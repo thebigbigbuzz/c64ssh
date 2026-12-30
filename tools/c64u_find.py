@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Find Commodore 64 Ultimate / Ultimate 64 devices on the local network.
 
 Uses the Ultimate Ident Service (UDP port 64, firmware >= 3.11, switchable

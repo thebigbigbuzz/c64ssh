@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; c64ssh.s - C64SSH client main: boot, profile menu, handshake, session loop
 ;

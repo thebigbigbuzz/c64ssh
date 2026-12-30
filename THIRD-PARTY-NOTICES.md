@@ -1,7 +1,9 @@
 # Third-party notices
 
-C64SSH itself is original 6502 assembly. The following sources are used or
-referenced by the repository:
+C64SSH itself is original 6502 assembly, licensed under the GNU General Public
+License v3.0 or later (GPL-3.0-or-later) — see the root `LICENSE` file. The
+following sources are used or referenced by the repository and keep their own
+licences:
 
 ## Fonts
 

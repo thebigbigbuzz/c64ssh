@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Generate M0 video-test card data and PNG previews.
 
 The render model here mirrors the assembly renderer in src/m0_video.s:

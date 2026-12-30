@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; render.s - VIC-II hires bitmap terminal renderer (40x25 colour / 80x25 mono)
 ;

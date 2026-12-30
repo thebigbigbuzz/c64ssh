@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; ssh_wire.s - SSH binary wire encoding/decoding helpers (RFC 4251 §5)
 ;

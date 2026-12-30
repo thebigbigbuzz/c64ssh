@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ---------------------------------------------------------------------------
 ; M0(a) UCI socket spike configuration.
 ; Edit these three values, then `make` again.

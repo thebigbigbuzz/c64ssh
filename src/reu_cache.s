@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; reu_cache.s - persistent P-256 Lim-Lee comb table validation
 ;

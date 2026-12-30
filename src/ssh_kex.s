@@ -1,3 +1,4 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
 ; ===========================================================================
 ; ssh_kex.s - SSH-2 key exchange (curve25519-sha256) and host-key verify
 ;
