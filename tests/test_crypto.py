@@ -42,7 +42,7 @@ LABELS = ROOT / "build" / "crypto_test.lbl"
 EMU = ROOT / "build" / "emu6502"
 VEC = ROOT / "build" / "vectors"
 
-V_C = b"SSH-2.0-C64U_SSH_0.4.9"
+V_C = b"SSH-2.0-C64U_SSH_0.4.10"
 V_S = b"SSH-2.0-OpenSSH_9.6p1"
 CIPHER = b"chacha20-poly1305@openssh.com"
 HOSTKEY = b"ecdsa-sha2-nistp256"
@@ -226,6 +226,75 @@ def mpint_int(n: int) -> bytes:
 
 def mpint(n: int) -> bytes:
     return ssh_str(mpint_int(n))
+
+
+def mpint_len(n: int) -> int:
+    """Canonical SSH mpint length (bytes, without the 4-byte string header)."""
+    return len(mpint_int(n))
+
+
+# (k, r) pairs for the shape-signing search below: r = x(k*G) mod n does not
+# depend on the message hash, so it is computed once and reused.
+_SIGN_CACHE: list[tuple[int, int]] = []
+
+
+def warm_sign_cache(count: int = 8192) -> None:
+    """Precompute (k, r) for k = 1..count so ecdsa_r_s_with_shape is fast.
+
+    Each point_mul() takes ~0.2 ms in pure Python.  Searching for a nonce
+    inside a MockSshd session can take hundreds of them, long enough for the
+    6502 client's 60 s (emulated) receive idle timeout to expire while the
+    server is still "thinking", so warm this before starting a login."""
+    k = len(_SIGN_CACHE) + 1
+    while len(_SIGN_CACHE) < count:
+        r = point_mul(k)[0] % P256_N
+        if r:
+            _SIGN_CACHE.append((k, r))
+        k += 1
+
+
+def _r_s_shape_ok(r: int, sl: int, want: str) -> bool:
+    rl, sll = mpint_len(r), mpint_len(sl)
+    if want == "r31":          # 31-byte magnitude, top bit clear
+        return rl == 31 and sll == 32
+    if want == "s31":
+        return rl == 32 and sll == 31
+    if want == "r32z":         # 31-byte magnitude, top bit set -> 00 xx..
+        return rl == 32 and r < (1 << 248) and sll == 32
+    if want == "s32z":
+        return rl == 32 and sll == 32 and sl < (1 << 248)
+    if want == "r33":          # 32-byte magnitude, top bit set -> 00 xx..
+        return rl == 33 and sll == 32
+    raise ValueError(f"unknown signature shape {want!r}")
+
+
+def ecdsa_r_s_with_shape(d: int, h1: bytes, want: str,
+                         limit: int = 65536) -> tuple[int, int]:
+    """ECDSA P-256 (low-s) signature whose r/s mpint has a chosen width.
+
+    want (the other value stays a plain 32-byte mpint):
+      "r31" / "s31"  magnitude 31 bytes, top bit clear -> 31-byte mpint
+      "r32z" / "s32z" magnitude 31 bytes, top bit set -> 32-byte mpint
+                      with the 0x00 sign byte (r in [2^247, 2^248))
+      "r33"           magnitude 32 bytes, top bit set -> 33-byte mpint
+                      with the 0x00 sign byte (r >= 2^255)
+    Unlike rfc6979_r_s() the nonce is searched, so the signature is valid for
+    the given h1 and d but not deterministic.  Call warm_sign_cache() first:
+    this then scans the cached (k, r) pairs in a few milliseconds per login.
+    """
+    h1i = int.from_bytes(h1, "big")
+    while True:
+        warm_sign_cache(8192)
+        for k, r in _SIGN_CACHE:
+            s = (pow(k, -1, P256_N) * (h1i + r * d)) % P256_N
+            if s == 0:
+                continue
+            sl = low_s(s)
+            if _r_s_shape_ok(r, sl, want):
+                return r, sl
+        if len(_SIGN_CACHE) >= limit:
+            raise RuntimeError(f"no ECDSA nonce found for signature shape {want!r}")
+        warm_sign_cache(len(_SIGN_CACHE) * 2)
 
 
 def encode_r_s(r: int, s: int) -> bytes:

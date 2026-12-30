@@ -50,7 +50,7 @@ term_color      = term_attr + 1000      ; unused in the 80-column build
 ; The linker assert in client_data.s pins rx_pkt+1472 == union_base.
 .export rx_pkt, tx_pkt, resp_buf
 tx_pkt:         .res 384
-resp_buf:       .res 520
+resp_buf:       .res 264      ; 2-byte UCI count + UCI_READ_CHUNK (256) + slack
 rx_pkt:         .res 1472
 
 bss_end:

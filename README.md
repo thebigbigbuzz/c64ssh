@@ -58,7 +58,11 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
     public-key userauth implementation kept in `ssh_pubkey.s` (hidden from
     the UI for now: `lg_method` is forced to password), `chacha20-poly1305@openssh.com`
     record cipher, pty + shell session, VT100/ANSI terminal, C64 keyboard map,
-    C= + RUN/STOP disconnect.
+    C= + RUN/STOP disconnect, REU line **scrollback** (`src/scrollback.s`:
+    every line that scrolls off the top is captured in a REU ring in banks
+    4..`sb_last` — sized by an REU alias probe, up to 64 banks = 3.75 MB —
+    and browsed with C=+SHIFT+CRSR / C=+CRSR in 24-line pages; RUN/STOP or
+    C=+CRSR on the newest page returns to live).
   - The **login form** (boot screen of the 40-col build, shown after the
     profile choice in the 80-col build) has four fields — **Host** (IPv4) and
     **Port** editable at runtime so no rebuild is needed to change the target,
@@ -80,7 +84,11 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
     palette restore layer, the login-form UI layer (Host first, DEL/typing,
     masked password, cursor up/down, RETURN, lone ESC, C= + RUN/STOP ignored,
     runtime Host/Port editing, validation and a connection that reaches the
-    edited target), and cold/warm/stale/garbage/corrupted REU cache tests.
+    edited target), cold/warm/stale/garbage/corrupted REU cache tests,
+    the REU scrollback layer (both builds, REU sizes 4..128 banks, ring
+    wrap-around, output arriving while viewing), and the KEX framing / mpint
+    width layer (fragmented delivery at 7/13/64 bytes per TCP write and
+    every canonical host-signature mpint width).
   - C64U hardware prerequisites are checked at runtime ([src/hwcheck.s](src/hwcheck.s)):
     the login form (and the 80-col profile chooser) hints when `$D031` is not
     writable (Turbo Control not `C64U Turbo Registers`), and a connection
@@ -151,7 +159,11 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   A post-auth receive window (`RX_MAX_PLEN_BIG` 3040, `rx_pkt` growing into
   the now-dead crypto union) fixes it, and the hardware test now also drives
   the **password** login on the real C64U against a LAN mock sshd that sends
-  that 2 KB packet.
+  that 2 KB packet. The hardware test also verifies REU scrollback on both
+  builds (`seq 1 60` in the live shell → ~40 lines captured with
+  `sb_last = 63`, C=+SHIFT+CRSR opens 14..37, page back/forward and
+  RUN/STOP; plus mock-pushed lines and output arriving while the view is
+  open, which closes the view and lands on the live screen).
   Monitoring that first live password login exposed a sixth bug (fixed in
   0.4.4): the shell (`fish` 4.x) stalled after its first ~173 bytes of output
   because the `CHANNEL_OPEN` initial window was sent as `00 00 01 00` (**256**,
@@ -209,6 +221,37 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   `ESC[2J`, scrolling and server RIS never touch the bar; the result screen gets all
   25 rows back). Cold `t_el`/`t_dch` moved to `TERM_COLD_B`/`TERM_COLD_H`
   (BANK/HIGH) to make room in LOW; `test_session_bar` pins it.
+  v0.4.10 adds **REU scrollback**: every line that scrolls off grid row 1
+  is copied into a REU ring (banks 4..`sb_last`; `sb_start` probes the REU
+  size by bank aliasing — 4/8/16/32/64+ banks → `sb_last`
+  3/7/15/31/63/63, capped at 64 banks = 3.75 MB of 120 B/160 B line
+  records), C=+SHIFT+CRSR opens the 24 lines above the live screen and
+  pages back (clamped at the oldest page), C=+CRSR pages forward and leaves
+  the view from the newest page, RUN/STOP leaves it, typed keys are dropped
+  while viewing, and server output arriving during the view closes it first
+  (`sb_feed`). `C=`+`CRSR` works from the session bar (`C=+RUN/STOP quit
+  C=+CRSR scroll` / `… SHIFT+HOME clear` in 80 columns); the view bar reads
+  `C=+CRSR page  STOP live` / `RUN/STOP live`. Memory: UCI read chunk
+  512→256 (`resp_buf` 264), persistent APP buffers moved to `BSS_APP`,
+  new SB_* segments; both builds still link (40-col: LOW 17 B free, HIGH
+  18 B, BANK 43 B, SPARE 12 B, BSS 784 B; 80-col: LOW 28 B, HIGH 6 B,
+  BANK 29 B, SPARE 12 B, BSS 32 B). Tests: `test_scrollback` (both builds,
+  paging/clamp, keys, REU sizes 4/8/16/32/64/128 banks, output during
+  view, 8-bank ring wrap) and the hardware test stages; the C64U at
+  `c64u.local` passed the scrollback checks for 40 and 80 columns.
+  v0.4.10 also fixes the rare `KEX/host key failed.` (`kex_err = 7`):
+  `r_mpint32` rejected a canonical 32-byte mpint that begins with the `0x00`
+  sign byte (a 31-byte magnitude whose top bit is set, `00 a4 68 …`) — a
+  valid host signature fails that way in about 1 login in 170.  The parser
+  now strips a `0x00` sign byte at any length 2..33 (when the next byte has
+  bit 7 set) and pads the magnitude to 32 bytes; zero, negative,
+  non-canonical leading zeros and >32-byte magnitudes are still rejected.
+  New `test_kex_robust` layer: `MockSshd(send_chunk=7|13|64)` fragments the
+  handshake across UCI reads (UCI_READ_CHUNK = 256) and
+  `MockSshd(sig_shape="r31"|"s31"|"r32z"|"s32z"|"r33")` signs with a
+  nonce chosen so r / low-s has each canonical mpint width (31 bytes, the
+  32-byte `0x00`-sign form, the 33-byte form); the pre-fix parser fails the
+  two `*32z` cases with `kex_err = 7`.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a
@@ -273,9 +316,11 @@ keep it and the built PRG secret. On the C64 Ultimate (all three settings are
 off by default; see [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)):
 
 1. **Command Interface** = Enabled (F2 settings, *C64 and Cartridge Settings*).
-2. **RAM Expansion Unit** = Enabled, **REU Size** 256 KB or more — default is
+2. **RAM Expansion Unit** = Enabled, **REU Size** 512 KB or more — default is
    2 MB (*Memory & ROMs*); the P-256 comb table and its integrity-checked
-   cache live in REU bank 2.
+   cache live in REU bank 2, and scrollback uses banks 4..63 (3.75 MB on a
+   4 MB or larger REU; 8 banks = 512 KB gives a small 4-bank ring, 4 banks
+   = 256 KB leaves scrollback off).
 3. **Turbo Control** = **C64U Turbo Registers** (*U64 Specific Settings*) so
    the client's `$D031 = $8F` write takes effect (64 MHz, no badline stalls).
 4. Connect Ethernet or Wi-Fi. Exit the menu and press `Y` to save.
@@ -496,7 +541,9 @@ src/
   amber.s              UCI Control palette: GET/SET_PALETTE_COLOR, restore
   terminal.s           VT100/ANSI parser + 40x25/80x25 cell grid
   render.s             VIC-II hires bitmap renderer (40-col colour, 80-col mono)
-  keyboard.s           CIA1 matrix scan, repeat, key map, C=+RUN/STOP disconnect
+  keyboard.s           CIA1 matrix scan, repeat, key map, C=+RUN/STOP disconnect,
+                       C=+CRSR scrollback keys
+  scrollback.s         REU line ring: capture, C=+CRSR 24-line view, REU size probe
   c64ssh.s             client boot, menu, flow, KEX/auth/channel/session loops
   c64ssh.cfg           ld65 memory map for the client PRG
   client_buffers.s     BSS layout (terminal grid, buffers, state)
@@ -513,6 +560,7 @@ tools/
   emu6502.c            fast functional 6502 + minimal REU + mock UCI + VIC-II picture model
                        + CPU-port ($01) PLA banking emulator (tests);
                        --no-reu / --no-turbo simulate a default C64U;
+                       --reu-banks N sets the REU size (scrollback probe tests);
                        --reu-load / --reu-save preload and save REU ranges
   c64u_find.py         find Ultimate devices on the LAN (UDP ident on port 64,
                        broadcast + ARP sweep + /v1/info fallback)
@@ -525,7 +573,7 @@ tests/
   test_crypto.py       emu6502 + pure-Python crypto/KEX/public-key oracle
   test_cipher.py       emu6502 + OpenSSH ChaCha20-Poly1305 record-cipher oracle
   test_client.py       hardware/profiles/login UI/password auth (mock server)/
-                       REU cache + end-to-end vs real sshd
+                       REU cache/scrollback + end-to-end vs real sshd
   test_hw_c64u.py      real hardware (`make test-hw`): finds a C64 Ultimate,
                        runs the client on it over REST, checks VIC registers and
                        all 1000 bitmap cells, then a full SSH session against a
@@ -592,8 +640,8 @@ build/                 generated (fonts/, cards/, preview/, *.prg, *.map, *.lbl,
    (accepted keys skip the TOFU prompt and a changed key warns). A
    `known_hosts` import or more slots would be a natural extension.
 3. Optional protocol width: rekeying, Ed25519/RSA host and user keys,
-   `known_hosts` import, keyboard-interactive auth, scrollback or
-   IL/DL terminal support.
+   `known_hosts` import, keyboard-interactive auth, or IL/DL terminal
+   support (scrollback is done, REU ring up to 3.75 MB).
 4. Run `m0_uci.prg` on hardware as well if a standalone UCI timing check is
    wanted (real DNS/TCP timing, FPGA fence timing, READ_SOCKET 40 ms empty
    read, `GET_RANDOM`, UCI DOS, REU DMA).

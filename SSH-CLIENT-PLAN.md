@@ -93,9 +93,41 @@
 > `Accepted publickey`; `make test` passes (emulator + real sshd + MockSshd
 > password auth).
 >
-> Real C64 Ultimate hardware validation of the display, UCI timing/fences, UCI
-> palette commands, UCI DOS, REU DMA, and `GET_RANDOM` remains pending (no C64
-> Ultimate was available in this session).
+> **REU scrollback + top command bars (2026-12-29, v0.4.10):** `src/scrollback.s`
+> captures every session line that scrolls off grid row 1 into a REU ring
+> (banks 4..`sb_last`, REU size probed by bank aliasing, capped at 64 banks =
+> 3.75 MB of 120 B/160 B records) and browses it in 24-line pages: C=+SHIFT+CRSR
+> opens the 24 lines above live / pages back (clamped to the oldest page),
+> C=+CRSR pages forward and exits from the newest page, RUN/STOP exits, typed
+> keys are swallowed in the view, and output arriving in the view closes it
+> first (`sb_feed`). The session bar (`C=+RUN/STOP quit  C=+CRSR scroll`, 80-col
+> adds `SHIFT+HOME clear`) and the view bar sit in grid row 0. Memory: UCI read
+> chunk 512→256, persistent APP buffers moved to `BSS_APP`, new SB_* segments.
+> Verified by `test_scrollback` (both builds, REU sizes 4..128 banks, ring wrap,
+> output during view) and `tests/test_hw_c64u.py` on the real C64 Ultimate at
+> `c64u.local` (both builds: `seq 1 60`, open/page/clamp/forward/RUN/STOP;
+> mock-pushed lines and push-while-viewing).
+>
+> **Rare `KEX/host key failed.` fixed (v0.4.10, `kex_err = 7`):** `r_mpint32`
+> (`src/ssh_wire.s`) rejected a canonical 32-byte mpint with a leading `0x00`
+> sign byte — the encoding of a 31-byte magnitude whose top bit is set
+> (`00 a4 68 …`), which a valid host signature's r or low-s takes in about 1
+> login in 170 (P(r) ≈ 1/512 + P(s) ≈ 1/256). It only accepted a sign byte at
+> length 33 and treated every shorter leading zero as non-canonical. The parser
+> now applies the RFC 4251 §5 rule for lengths 1..33 (strip a `0x00` sign byte
+> whenever the next byte has bit 7 set, left-pad the 1..32-byte magnitude) and
+> still rejects zero, negative, non-canonical leading zeros and >32-byte
+> magnitudes. Pinned by the new `test_kex_robust` layer: `MockSshd` gained
+> `send_chunk` (handshake reply delivered 7/13/64 bytes per TCP write, split
+> across UCI reads) and `sig_shape` (`r31`/`s31`/`r32z`/`s32z`/`r33` — valid
+> signatures with a nonce chosen per mpint width); the pre-fix parser fails
+> `r32z` and `s32z` with `kex_err = 7`.
+>
+> Real C64 Ultimate hardware validation of the display, login form, VIC bitmap,
+> REU cache reset behaviour, KEX/TOFU/auth/shell, password login, session
+> command bar and REU scrollback has been performed on the device at
+> `c64u.local` (`tests/test_hw_c64u.py`, see [docs/CLIENT.md](docs/CLIENT.md)
+> §9); UCI DOS and standalone `GET_RANDOM` checks remain optional items.
 
 ---
 
@@ -584,7 +616,9 @@ The client scans the C64 keyboard matrix directly; Shift, `C=`, and key chords a
 | Shift + `C=` + digit 1–8 | F9–F12 |
 | `C=` + `I` | Tab (Ctrl+I); Shift + `C=` + `I` = Shift+Tab (`ESC[Z`) |
 | Shift + Up/Down | Page Up / Page Down |
-| `C=` + `RUN/STOP` | Local SSH menu (disconnect, help, scrollback, reboot) |
+| `C=` + `RUN/STOP` | Disconnect from the session (implemented; returns to the result screen) |
+| `C=` + `SHIFT` + CRSR down | Scrollback view: open (lines above live) / page back |
+| `C=` + CRSR down | Scrollback view: page forward, leave from the newest page; opens the view from live; `RUN/STOP` leaves the view |
 | `RESTORE` | Local SSH menu (NMI) |
 
 `C=` is thus the terminal modifier; it is not sent as a character. Key repeat is implemented for arrows, Backspace, Delete, and page keys, with a configurable initial delay.

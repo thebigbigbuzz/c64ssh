@@ -45,3 +45,22 @@ inlen:      .res 2      ; input SSH payload length
 tx_len:     .res 2      ; output SSH payload length (tx_buf)
 ssh_status: .res 1      ; status / error code
 ssh_stage:  .res 1      ; protocol stage flag
+
+; ---------------------------------------------------------------------------
+; Scrollback session state (scrollback.s).  Reuses the handshake-only slots
+; below: mp_be_p/nl_p/nl_l are live only inside ssh_kex.s (the handshake),
+; hm_* only inside ssh_pubkey.s (public-key auth).  Neither runs during an
+; interactive session (a server KEXINIT in mid-session is rejected as a
+; rekey, err 10), so the scrollback gets zero-page addressing for its state.
+; sb_off..sb_key are 8 contiguous bytes cleared as one block by sb_start.
+; ---------------------------------------------------------------------------
+.exportzp sb_off, sb_cnt, sb_bank, sb_full, sb_mode, sb_key, sb_q, sb_col
+sb_off  = mp_be_p       ; 2 bytes: ring write offset in the current bank
+sb_cnt  = nl_p          ; 2 bytes: lines stored (saturates at capacity)
+sb_bank = nl_l          ; 1 byte : ring write bank (4..sb_last)
+sb_full = nl_l + 1      ; 1 byte : ring wrapped (cnt = capacity)
+sb_mode = hm_keyp       ; 1 byte : 1 = scrollback view open
+sb_key  = hm_keyp + 1   ; 1 byte : pending key (1 = page back, 2 = forward)
+sb_q    = hm_keylen     ; 2 bytes: records from the write cursor back to
+                        ;          the top of the view window (>= 24 while viewing)
+sb_col  = hm_msgp       ; 1 byte : live t_col saved while the cursor is hidden

@@ -44,7 +44,7 @@
 .export cipher_encrypt_packet, cipher_decrypt_len, cipher_decrypt_packet
 .export c_srcp, c_len16, c_keybase, c_seqp, cipher_len_be
 
-.segment "APP"
+.segment "BSS_APP"
 
 c_srcp:       .res 2      ; input/output packet buffer
 c_len16:      .res 2      ; byte count

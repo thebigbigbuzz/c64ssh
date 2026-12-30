@@ -42,13 +42,15 @@
 .import t_vt_p4, t_vt_p5, t_vt_p6, t_vt_p7
 .import t_vt_priv, t_wrap, t_save_row, t_save_col, t_dirty
 .import t_bar
+.import sb_capture
 .importzp cz_a, cz_b, cz_c, cz_d, cz_e, cz_f, cz_p0, cz_p1, cz_p2
 
 .export term_init, term_feed_buf, term_putc, t_puts, term_clear_home
-.export term_session_bar
+.export term_session_bar, s_sess_bar, s_sess_txt
+.export t_mark_all
 .export t_pp, t_inp, t_inlen
 
-.segment "APP"
+.segment "BSS_APP"
 t_pp:       .res 2
 t_inp:      .res 2
 t_inlen:    .res 2
@@ -455,8 +457,11 @@ t_move_up_one:
     rts
 
 ; t_scroll_up: scroll the terminal area (grid rows t_bar..24) up one line,
-; clear the bottom line; grid row 0 (t_bar=1) is left untouched
+; clear the bottom line; grid row 0 (t_bar=1) is left untouched.
+; scrollback.s hooks the top of this routine (jsr sb_capture) to copy grid
+; row 1 - the line being discarded - into the REU ring before it is lost.
 t_scroll_up:
+    jsr sb_capture
     lda #<960
     sta cz_c
     lda #>960
@@ -2222,7 +2227,14 @@ term_session_bar:
 
 s_sess_bar:
     .byte $1B, "[7m"
-    .byte "C=+RUN/STOP disconnect SHIFT+HOME clear"
+s_sess_txt:                    ; bar text without the reverse-video prefix
+                       ; (scrollback.s rewrites row 0 from this string)
+.ifdef BUILD40
+    ; 39 printed columns max in this build (the 40th column sets t_wrap)
+    .byte "C=+RUN/STOP quit  C=+CRSR scroll"
+.else
+    .byte "C=+RUN/STOP quit  C=+CRSR scroll  SHIFT+HOME clear"
+.endif
     .byte 0
 s_sgr0:
     .byte $1B, "[0m", 0

@@ -76,6 +76,16 @@ Layers (some have sub-layers; see the section comments):
      that rejects the password must leave the client on the "Authentication
      failed." result screen.
 
+  3g. REU scrollback (mock SSH server): every session line that scrolls
+     off grid row 1 is captured into the REU ring (banks 4..sb_last, sized
+     by the REU size probe; 4/8/16/32/64/128 banks -> sb_last 3/7/15/31/
+     63/63, 4 banks = disabled), C=+SHIFT+CRSR opens a 24-line view of the
+     lines above live and pages back (clamped at the oldest line),
+     C=+CRSR pages forward / leaves the view from the newest page,
+     RUN/STOP leaves it, typed keys are dropped while viewing, output
+     arriving during the view closes it first, and the ring wraps on an
+     8-bank (512 KB) REU.  Covers the 40- and 80-column builds.
+
   3d. Handshake idle timeout (mock SSH server): a server that stops
      answering after KEX while keeping the TCP connection open (what a C64
      Ultimate sees when sshd's LoginGraceTime expired during the TOFU
@@ -85,7 +95,7 @@ Layers (some have sub-layers; see the section comments):
 
   3f. Session command bar (mock SSH server): once the interactive channel
      is open the client reserves grid row 0 for a reverse-video command
-     bar ("C=+RUN/STOP disconnect SHIFT+HOME clear") and the terminal uses
+     bar ("C=+RUN/STOP quit  C=+CRSR scroll") and the terminal uses
      the 24 rows 1..24 (pty-req asks for 24 rows).  Scrolling 30 lines,
      ESC[2J clear and CSI cursor positioning (row 25 clamps to grid row 24)
      must leave the bar intact; C= + RUN/STOP returns to the full 25-row
@@ -105,6 +115,15 @@ Layers (some have sub-layers; see the section comments):
      ➡ U+27A1, ➤ U+27A4, ⟶ U+27F6, ⮕ U+2B95, › U+203A) and » (U+00BB) render
      as '>', other E2 codepoints (box drawing ─) and malformed sequences
      as '?'.
+
+  3a. Host-signature framing and mpint widths (mock SSH server): the reply is
+     delivered 7, 13 and 64 bytes per TCP write (it must be reassembled across
+     UCI socket reads, UCI_READ_CHUNK = 256) and signed with nonces chosen so
+     r or low-s has a 31-byte mpint, a 32-byte mpint with the 0x00 sign byte
+     (00 a4 68 ...) or r needs the 33-byte 0x00-prefixed form; kex_err must be
+     0 (signature parsed and verified) in every case.  Regression for the rare
+     'KEX/host key failed.' (kex_err=7): a canonical 32-byte mpint with a
+     leading 0x00 sign byte was rejected as a 'leading zero'.
 
   3b. SGR colour mapping (mock SSH server): the 40-col build receives
      multi-parameter SGR (ESC[1;33m and ESC[33;1m, reset, 22, 39),
@@ -154,7 +173,9 @@ import base64
 import getpass
 import hashlib
 import os
+import queue
 import re
+import select
 import shutil
 import socket
 import struct
@@ -182,9 +203,15 @@ PRG80 = BUILD / "c64ssh80.prg"       # 80x25 monochrome client
 LOGIN_FORM = "RETURN connect"
 CHOOSER80 = "Select display profile"
 RESULT_KEY = "Press any key to continue"
-# Reverse-video command bar on grid row 0 of an interactive session (0.4.9):
-# the terminal itself uses rows 1..24 (t_bar = 1).
-SESSION_BAR = "C=+RUN/STOP disconnect SHIFT+HOME clear"
+# Reverse-video command bar on grid row 0 of an interactive session (0.4.10):
+# the terminal itself uses rows 1..24 (t_bar = 1).  The bar text is
+# build-specific: 40 columns has room for the two session keys, 80 columns
+# adds SHIFT+HOME (clear) as well.
+SESSION_BAR = "C=+RUN/STOP quit  C=+CRSR scroll"
+SESSION_BAR80 = "C=+RUN/STOP quit  C=+CRSR scroll  SHIFT+HOME clear"
+# The scrollback view replaces the bar while it is open (0.4.10).
+SCROLLBAR = "C=+CRSR page  STOP live"
+SCROLLBAR80 = "C=+CRSR page  RUN/STOP live"
 SRC = ROOT / "src"
 CRYPTO = ROOT / "vendor" / "crypto"
 PY = sys.executable
@@ -259,6 +286,7 @@ class EmuRun:
                  uci: bool = True, no_reu: bool = False,
                  no_turbo: bool = False, reu_load: tuple[int, Path] | None = None,
                  reu_save: tuple[int, int, Path] | None = None,
+                 reu_banks: int | None = None,
                  env: dict[str, str] | None = None) -> None:
         self.labels = parse_labels(lbl)
         self.tmp = Path(tempfile.mkdtemp(prefix="c64emu_"))
@@ -269,6 +297,8 @@ class EmuRun:
             args.append("--no-reu")      # C64U default: RAM Expansion Unit Disabled
         if no_turbo:
             args.append("--no-turbo")    # C64U default: Turbo Control Off ($D031=FF)
+        if reu_banks is not None:
+            args.extend(("--reu-banks", str(reu_banks)))
         if reu_load is not None:
             addr, path = reu_load
             args.extend(("--reu-load", f"{addr}:{path}"))
@@ -366,7 +396,8 @@ class EmuRun:
     def state(self) -> str:
         """One-line client state summary for failure messages."""
         parts = []
-        for name in ("t_cols", "kbd_qlen", "kbd_disc", "sess_end", "err_code"):
+        for name in ("t_cols", "kbd_qlen", "kbd_disc", "sess_end", "err_code",
+                     "kex_err", "rx_msg"):
             if name in self.labels:
                 parts.append(f"{name}={self.byte(name)}")
         if "rem_win" in self.labels:
@@ -656,9 +687,21 @@ class MockSshd:
                  post_auth_hostkeys: bool = True,
                  bind: str = "127.0.0.1", big_banner: bool = False,
                  shell_output: bytes | None = None,
+                 shell_timed: list[tuple[float, bytes]] | None = None,
                  stall_after_newkeys: bool = False,
-                 banner_delay: float = 0.0) -> None:
+                 banner_delay: float = 0.0,
+                 send_chunk: int = 0,
+                 sig_shape: str | None = None) -> None:
         self.port = free_port()
+        # Fragment every send into send_chunk-byte TCP writes (0 = whole
+        # buffers).  Forces the client's receive path to reassemble the
+        # banner, KEXINIT, KEX_ECDH_REPLY and NEWKEYS across arbitrary UCI
+        # socket read boundaries.
+        self.send_chunk = send_chunk
+        # Sign the exchange hash with a nonce chosen so r or s has a
+        # particular canonical mpint width ("r31" / "s31" / "r33");
+        # None = RFC 6979 (r is 32 or 33 bytes, low-s 31 or 32 bytes).
+        self.sig_shape = sig_shape
         self.bind = bind           # LAN address for the hardware test
         # fish 4.x-style shell startup: DCS XTGETTCAP queries, XTVERSION,
         # kitty-keyboard query, a DA1 query (ESC [ 0 c) and >256 bytes of
@@ -668,6 +711,12 @@ class MockSshd:
         # Extra bytes queued right after the prompt (arbitrary terminal
         # payloads for the SGR/colour tests).
         self.shell_output = shell_output
+        # (delay, data) pairs queued once the shell is open, delay in seconds
+        # from `shell`; and push() for data delivered on demand.
+        self.shell_timed = shell_timed or []
+        self._timed: list[tuple[float, bytes]] = []
+        self._timed_idx = 0
+        self._push: queue.Queue[bytes] = queue.Queue()
         # Silent server: complete KEX (through receiving the client's
         # NEWKEYS) and then never send another byte while keeping the TCP
         # connection open - the state a C64U sees after sshd's
@@ -701,6 +750,13 @@ class MockSshd:
         self._sock: socket.socket | None = None
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def push(self, data: bytes) -> None:
+        """Send channel data to the interactive shell now (thread-safe).
+
+        The shell loop polls with a 50 ms select() timeout, so data pushed
+        while the client is idle (no key presses) is delivered promptly."""
+        self._push.put(data)
 
     def stop(self) -> None:
         self._stop = True
@@ -758,13 +814,21 @@ class MockSshd:
             del buf[:n]
             return out
 
+        def send_raw(data: bytes) -> None:
+            if not self.send_chunk:
+                conn.sendall(data)
+                return
+            for i in range(0, len(data), self.send_chunk):
+                conn.sendall(data[i:i + self.send_chunk])
+                time.sleep(0.001)
+
         def send_plain(payload: bytes) -> None:
             padlen = 4
             while (4 + 1 + len(payload) + padlen) % 8 != 0:
                 padlen += 1
             plen = 1 + len(payload) + padlen
-            conn.sendall(plen.to_bytes(4, "big") + bytes([padlen])
-                         + payload + bytes(padlen))
+            send_raw(plen.to_bytes(4, "big") + bytes([padlen])
+                     + payload + bytes(padlen))
 
         def recv_plain() -> bytes:
             plen = int.from_bytes(rd(4), "big")
@@ -778,7 +842,7 @@ class MockSshd:
         v_c = line.rstrip(b"\r\n")
         if self.banner_delay:
             time.sleep(self.banner_delay)
-        conn.sendall(self.V_S + b"\r\n")
+        send_raw(self.V_S + b"\r\n")
 
         # --- KEXINIT (plaintext, seq 0) ----------------------------------
         i_s = (bytes([20]) + bytes(range(16))
@@ -815,8 +879,13 @@ class MockSshd:
             + tcrypto.ssh_str(i_c) + tcrypto.ssh_str(i_s)
             + tcrypto.ssh_str(k_s) + tcrypto.ssh_str(q_c)
             + tcrypto.ssh_str(q_s) + k_mpint).digest()
-        r, s = tcrypto.rfc6979_r_s(host_d, hashlib.sha256(h).digest())
-        sig_blob = tcrypto.encode_r_s(r, tcrypto.low_s(s))
+        if self.sig_shape:
+            r, s = tcrypto.ecdsa_r_s_with_shape(host_d, hashlib.sha256(h).digest(),
+                                                self.sig_shape)
+            sig_blob = tcrypto.encode_r_s(r, s)
+        else:
+            r, s = tcrypto.rfc6979_r_s(host_d, hashlib.sha256(h).digest())
+            sig_blob = tcrypto.encode_r_s(r, tcrypto.low_s(s))
 
         # --- KEX_ECDH_REPLY (seq 1) + NEWKEYS (seq 2) ---------------------
         send_plain(bytes([31]) + tcrypto.ssh_str(k_s)
@@ -866,7 +935,7 @@ class MockSshd:
             plen = 1 + len(payload) + padlen
             pkt = (plen.to_bytes(4, "big") + bytes([padlen]) + payload
                    + bytes(padlen))
-            conn.sendall(tcipher.openssh_encrypt(key_s2c, seq_out, pkt))
+            send_raw(tcipher.openssh_encrypt(key_s2c, seq_out, pkt))
             seq_out = (seq_out + 1) & 0xFFFFFFFF
 
         def u32(v: int) -> bytes:
@@ -948,6 +1017,9 @@ class MockSshd:
             if rtype == b"shell":
                 break
 
+        t_shell = time.monotonic()
+        self._timed = sorted((t_shell + delay, data)
+                             for delay, data in self.shell_timed)
         queue_chan(self.prompt)
         if self.shell_output:
             queue_chan(self.shell_output)
@@ -961,6 +1033,27 @@ class MockSshd:
             queue_chan(batch)
         try:
             while True:
+                # Deliver pushed / timed channel data.  select() with a
+                # short timeout replaces the blocking recv so data can be
+                # injected while the client is idle (window adjusts and
+                # key presses are still read the moment they arrive).
+                try:
+                    while True:
+                        queue_chan(self._push.get_nowait())
+                except queue.Empty:
+                    pass
+                while (self._timed_idx < len(self._timed)
+                       and self._timed[self._timed_idx][0] <= time.monotonic()):
+                    queue_chan(self._timed[self._timed_idx][1])
+                    self._timed_idx += 1
+                if not buf:
+                    wait = 0.05
+                    if self._timed_idx < len(self._timed):
+                        wait = min(wait, max(0.0, self._timed[self._timed_idx][0]
+                                             - time.monotonic()))
+                    ready, _, _ = select.select([conn], [], [], wait)
+                    if not ready:
+                        continue
                 pkt = recv_enc()
                 if pkt[0] == 94:                 # CHANNEL_DATA -> echo
                     data, off = tcrypto.parse_ssh_str(pkt, 5)
@@ -1003,7 +1096,7 @@ CLIENT_OBJS = ["c64ssh", "ssh_transport", "terminal", "render", "keyboard",
                "client_data", "client_buffers", "client_zp", "chacha_zp",
                "ssh_net", "hwcheck", "reu_cache", "hostkeys", "amber",
                "ssh_cipher", "ssh_kex", "ssh_pubkey", "ssh_wire",
-               "ssh_strings", "login", "ssh_zp"]
+               "ssh_strings", "login", "ssh_zp", "scrollback"]
 CLIENT_LIBS = ["nistcurves-p256-comb-onchip.a", "x25519.a", "sha2-sha256.a",
                "chacha20poly1305-compact.a"]
 
@@ -1278,11 +1371,21 @@ def _ui_wait(emu: EmuRun, pred, what: str, timeout: float = 10.0) -> None:
     raise AssertionError(f"login UI: timed out waiting for {what}\n{emu.screen_text()}")
 
 
-def _ui_tap(emu: EmuRun, key: str, pred, what: str) -> None:
+def _ui_tap(emu: EmuRun, key: str, pred, what: str,
+            attempts: int = 4, timeout: float = 2.0) -> None:
     """Tap one key (explicit hold, so it never auto-repeats) and wait for
-    the expected state change."""
-    emu.send(f"tap {key} {TAP_HOLD}")
-    _ui_wait(emu, pred, what)
+    the expected state change.  A tap that lands while the previous hold of
+    the same key is still scheduled (the emulator is fast: TAP_HOLD is a
+    few ms of wall time) coalesces into that hold and produces no new key
+    edge, so a lost tap is retried."""
+    for _ in range(attempts):
+        emu.send(f"tap {key} {TAP_HOLD}")
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pred():
+                return
+            time.sleep(0.005)
+    raise AssertionError(f"login UI: timed out waiting for {what}\n{emu.screen_text()}")
 
 
 def _ui_type_char(emu: EmuRun, ch: str, pred, what: str) -> None:
@@ -1841,7 +1944,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.9 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.10 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -1854,7 +1957,7 @@ def test_login_ui() -> None:
         r_help = next(i for i, ln in enumerate(rows) if "UP/DN field" in ln)
         r_conn = next(i for i, ln in enumerate(rows) if "RETURN connect" in ln)
         r_host = next(i for i, ln in enumerate(rows) if ln.lstrip().startswith("Host:"))
-        r_title = next(i for i, ln in enumerate(rows) if "C64SSH 0.4.9" in ln)
+        r_title = next(i for i, ln in enumerate(rows) if "C64SSH 0.4.10" in ln)
         assert r_title < r_help < r_conn < r_host, \
             f"commands must be at the top of the login form:\n{raw}"
         for gone in ("Auth:", "5 = Connection settings", "Select display profile",
@@ -2499,7 +2602,7 @@ def test_sgr_colors() -> None:
         # BOLD keeps the bold attribute bit (2); RGB and BG are plain
         attr = emu.dump(emu.labels["term_attr"], 80 * 25)
         rows80 = emu.screen_text().splitlines()
-        assert rows80[0] == SESSION_BAR, rows80[0]
+        assert rows80[0] == SESSION_BAR80, rows80[0]
         row0 = rows80[1]
         base = 80
         bold_at = row0.find("BOLD")
@@ -2591,7 +2694,7 @@ def test_session_bar() -> None:
     """The interactive session lists its commands at the top of the screen.
 
     term_session_bar draws a reverse-video bar in grid row 0
-    ("C=+RUN/STOP disconnect SHIFT+HOME clear"), pads it to the full width
+    (SESSION_BAR), pads it to the full width
     and reserves that row (t_bar = 1): the terminal's 24 rows map to grid
     rows 1..24.  Scrolling over 30 lines, ESC[2J and CSI H row positioning
     must leave the bar intact (CSI row 25 clamps to the last terminal row,
@@ -2692,6 +2795,433 @@ def test_session_bar() -> None:
             emu.close()
         mock.stop()
         shutil.rmtree(work, ignore_errors=True)
+
+
+# ---------------------------------------------------------------------------
+# layer 3g: REU line scrollback and the C=+CRSR view
+# ---------------------------------------------------------------------------
+def _sb_cnt(emu: EmuRun) -> int:
+    b = emu.dump(emu.labels["sb_cnt"], 2)
+    return b[0] | (b[1] << 8)
+
+
+def _sb_q(emu: EmuRun) -> int:
+    b = emu.dump(emu.labels["sb_q"], 2)
+    return b[0] | (b[1] << 8)
+
+
+def _sb_press(emu: EmuRun, shift: bool, settle: float = 0.6) -> None:
+    """Press C= (+ SHIFT) + CRSR down: the scrollback page-back (with SHIFT)
+    or page-forward / open key (without).  The tap holds CRSR down long
+    enough for the session loop's kbd_scan to see one clean edge; callers
+    wait_until() the resulting state change."""
+    emu.down("c=")
+    if shift:
+        emu.down("lshift")
+    emu.tap("down", 400_000)
+    time.sleep(settle)
+    emu.up("lshift")
+    emu.up("c=")
+    time.sleep(0.05)
+
+
+def _sb_open_work(work: Path, variant: str, mock: MockSshd,
+                  reu_banks: int | None = None,
+                  expect: str = "LINE060") -> EmuRun:
+    """Build the client variant for mock's port (cached per work dir), boot
+    it, log in through the password form, accept the TOFU prompt and wait
+    until `expect` is on screen."""
+    cfg = work / "cfg"
+    if not cfg.exists():
+        cfg.mkdir(parents=True)
+        subprocess.run(
+            [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+             "--port", str(mock.port), "--user", "cfguser", "--new-key",
+             "--output", str(cfg / "ssh_config.inc")],
+            capture_output=True, text=True, check=True)
+    bdir = work / f"build-{variant}-{mock.port}"
+    prg, lbl = bdir / f"c64ssh{variant}.prg", bdir / f"c64ssh{variant}.lbl"
+    if not prg.exists():
+        prg, lbl = build_client(cfg, bdir, variant)
+    emu = EmuRun(prg, lbl, reu_banks=reu_banks)
+    try:
+        if variant == "80":
+            emu.wait_for("Select display profile", timeout=60)
+            emu.tap("2")
+        emu.wait_for(LOGIN_FORM, timeout=60)
+        _ui_set_login(emu, "alice", "s3cret!")
+        emu.wait_for("Trust this host key?", timeout=300)
+        emu.tap("y")
+        emu.wait_for(expect, timeout=300)
+    except BaseException:
+        emu.close()
+        raise
+    return emu
+
+
+def _sb_teardown(emu: EmuRun | None, mock: MockSshd | None,
+                 work: Path | None) -> None:
+    if emu is not None:
+        emu.close()
+    if mock is not None:
+        mock.stop()
+    if work is not None:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def _sb_check_clean(mock: MockSshd) -> None:
+    assert mock.error is None or isinstance(mock.error, (EOFError, OSError)), \
+        f"mock server error: {mock.error!r}"
+
+
+def test_kex_robust() -> None:
+    """Host-signature framing: fragmented delivery and every canonical mpint width.
+
+    UCI_READ_CHUNK is 256 bytes and the KEX_ECDH_REPLY packet is exactly 256
+    bytes on the wire, and the banner + KEXINIT already arrive split when the
+    server sends them back-to-back; TCP may still hand the reply over in any
+    number of pieces.  send_chunk=7/13/64 forces every server write into tiny
+    TCP segments, so the receive path must reassemble the 4-byte length, body
+    and the trailing NEWKEYS byte-accurately.  The ECDSA signature carries r
+    and s as SSH mpints whose canonical width varies with the leading bytes:
+    a 31-byte magnitude with the top bit clear encodes in 31 bytes, one with
+    the top bit set needs the 0x00 sign byte (a 32-byte mpint: 00 a4 68 ...),
+    and r >= 2^255 needs the same sign byte in front of a 32-byte magnitude
+    (33 bytes).  Every shape must parse and verify: kex_err stays 0 and the
+    TOFU prompt appears.  (Regression: a 32-byte mpint with the 0x00 sign byte
+    was rejected as a 'leading zero' -> 'KEX/host key failed.', kex_err=7, in
+    about 1 in 170 logins.  send_chunk stays >= 7 so a trickled reply does not
+    trip the 60 s emulated receive idle timeout.)
+    """
+    cases = [(7, None), (13, None), (64, None),
+             (0, "r31"), (0, "s31"), (0, "r32z"), (0, "s32z"), (0, "r33")]
+    # one-time nonce table (r = x(kG) does not depend on the message hash);
+    # searching for a nonce inside the session would trip the client's 60 s
+    # emulated receive idle timeout while the mock "thinks".
+    tcrypto.warm_sign_cache(8192)
+    for send_chunk, sig_shape in cases:
+        label = f"chunk={send_chunk}" if send_chunk else f"sig={sig_shape}"
+        work = Path(tempfile.mkdtemp(prefix="c64kx_"))
+        # post_auth_hostkeys sends a ~2 KB GLOBAL_REQUEST; trickled at
+        # send_chunk bytes per ms that alone would exceed the client's 60 s
+        # emulated receive idle timeout, and it is not what this test covers.
+        mock = MockSshd(user="alice", password="s3cret!",
+                        shell_output=b"KEXDONE\r\n",
+                        post_auth_hostkeys=False,
+                        send_chunk=send_chunk, sig_shape=sig_shape)
+        emu: EmuRun | None = None
+        try:
+            cfg = work / "cfg"
+            cfg.mkdir()
+            subprocess.run(
+                [PY, str(ROOT / "tools" / "sshconfig.py"), "--host", "127.0.0.1",
+                 "--port", str(mock.port), "--user", "cfguser", "--new-key",
+                 "--output", str(cfg / "ssh_config.inc")],
+                capture_output=True, text=True, check=True)
+            prg, lbl = build_client(cfg, work / "build")
+            emu = EmuRun(prg, lbl)
+            emu.wait_for(LOGIN_FORM, timeout=60)
+            _ui_set_login(emu, "alice", "s3cret!")
+            emu.wait_for("Trust this host key?", timeout=240)
+            ke = emu.byte("kex_err")
+            assert ke == 0, f"{label}: kex_err={ke} [{emu.state()}]"
+            emu.tap("y")                       # accept the host key, finish
+            emu.wait_for("KEXDONE", timeout=240)
+            print(f"  PASS KEX {label}: host signature parsed and verified")
+            emu.quit()
+            emu = None
+            mock.stop()
+            assert mock.error is None, f"mock server error: {mock.error!r}"
+        finally:
+            if emu is not None:
+                emu.close()
+            mock.stop()
+            shutil.rmtree(work, ignore_errors=True)
+
+
+def test_scrollback() -> None:
+    """REU line scrollback and the C=+CRSR view, both builds and REU sizes.
+
+    Every session line that scrolls off the top of the 24-row terminal area
+    is copied into the REU ring (banks 4..sb_last, sized by an REU size
+    probe; up to 64 banks = 3.75 MB of line records).  C=+SHIFT+CRSR opens a
+    24-line view of the lines above the live screen and pages back (clamped
+    at the oldest line); C=+CRSR pages forward and leaves the view from the
+    newest page; RUN/STOP leaves the view; typed keys are swallowed while
+    viewing; channel data arriving while viewing closes the view first.
+
+    Subtests: 40-col paging/keys, 80-col paging, the REU size probe for
+    4/8/16/32/64/128 banks (4 banks = scrollback disabled, >= 64 capped at
+    63), output during the view, and ring wrap-around on an 8-bank REU.
+    """
+    nlines = 60
+    lines = b"".join(b"LINE%03d\r\n" % i for i in range(1, nlines + 1))
+
+    # --- A: 40-column build, 60 lines, full-size REU ---------------------
+    work = Path(tempfile.mkdtemp(prefix="c64sb40_"))
+    mock = MockSshd(user="alice", password="s3cret!", shell_output=lines)
+    emu: EmuRun | None = None
+    try:
+        emu = _sb_open_work(work, "40", mock)
+        emu.wait_until(lambda: _sb_cnt(emu) == 37 and emu.byte("sb_last") == 63
+                       and emu.byte("sb_mode") == 0,
+                       "40-col ring to capture the 37 scrolled-off lines")
+        rows = emu.screen_text().split("\n")
+        assert rows[0] == SESSION_BAR, repr(rows[0])
+        assert rows[1] == "LINE038", repr(rows[1])
+        assert rows[23] == "LINE060", repr(rows[23])
+        assert rows[24] == "", repr(rows[24])
+        print("  PASS 40-col: 37 lines captured in the REU ring (sb_last = 63)")
+
+        live_col = emu.byte("t_col")
+        _sb_press(emu, shift=True)
+        emu.wait_until(lambda: emu.byte("sb_mode") == 1,
+                       "C=+SHIFT+CRSR to open the view")
+        rows = emu.screen_text().split("\n")
+        assert rows[0] == SCROLLBAR, repr(rows[0])
+        assert rows[1] == "LINE014", repr(rows[1])
+        assert rows[24] == "LINE037", repr(rows[24])
+        assert _sb_q(emu) == 24, _sb_q(emu)
+        assert emu.byte("t_col") == 0xFF, "live cursor must be hidden in the view"
+        assert emu.byte("sb_col") == live_col
+        attr = emu.dump(emu.labels["term_attr"], 40 * 25)
+        assert all(a & 1 for a in attr[:40]), "view bar must stay reverse video"
+        print("  PASS 40-col: C=+SHIFT+CRSR opens the 24 lines above live (LINE014..LINE037)")
+
+        _sb_press(emu, shift=True)
+        emu.wait_until(lambda: _sb_q(emu) == 37 and
+                       emu.screen_text().split("\n")[1] == "mock$ LINE001",
+                       "oldest page (clamped to sb_cnt = 37)")
+        rows = emu.screen_text().split("\n")
+        assert rows[0] == SCROLLBAR, repr(rows[0])
+        assert rows[24] == "LINE024", repr(rows[24])
+        print("  PASS 40-col: page back shows the oldest 24 lines (mock$ LINE001..LINE024)")
+
+        # clamped at the oldest page: another page back changes nothing
+        _sb_press(emu, shift=True)
+        time.sleep(0.3)
+        rows2 = emu.screen_text().split("\n")
+        assert rows2 == rows, "page back past the oldest line changed the view"
+        assert _sb_q(emu) == 37, _sb_q(emu)
+        print("  PASS 40-col: page back clamps at the oldest page")
+
+        _sb_press(emu, shift=False)
+        emu.wait_until(lambda: _sb_q(emu) == 24 and
+                       emu.screen_text().split("\n")[1] == "LINE014",
+                       "page forward from the clamped oldest page")
+        rows = emu.screen_text().split("\n")
+        assert rows[0] == SCROLLBAR and rows[24] == "LINE037", rows[:2] + rows[23:]
+        assert emu.byte("sb_mode") == 1
+        print("  PASS 40-col: page forward returns to the newest page (LINE014..LINE037)")
+
+        _sb_press(emu, shift=False)
+        emu.wait_until(lambda: emu.byte("sb_mode") == 0 and
+                       emu.screen_text().split("\n")[0] == SESSION_BAR,
+                       "page forward off the newest page to live")
+        rows = emu.screen_text().split("\n")
+        assert rows[1] == "LINE038" and rows[23] == "LINE060" and rows[24] == "", rows
+        assert emu.byte("t_col") == live_col, "live cursor not restored"
+        print("  PASS 40-col: page forward from the newest page restores the live screen")
+
+        # C=+CRSR (no shift) opens the view from the live session too
+        _sb_press(emu, shift=False)
+        emu.wait_until(lambda: emu.byte("sb_mode") == 1,
+                       "C=+CRSR to open the view from the live session")
+        rows = emu.screen_text().split("\n")
+        assert rows[0] == SCROLLBAR and rows[1] == "LINE014" and rows[24] == "LINE037", \
+            rows[:2] + rows[23:]
+        # typed keys are swallowed while viewing (never sent to the shell)
+        rx_before = len(mock.shell_rx)
+        emu.tap("x")
+        time.sleep(0.4)
+        assert emu.byte("sb_mode") == 1, "a normal key closed the view"
+        assert len(mock.shell_rx) == rx_before, "a key leaked to the shell while viewing"
+        # RUN/STOP leaves the view back to the live screen
+        emu.tap("runstop")
+        emu.wait_until(lambda: emu.byte("sb_mode") == 0 and
+                       emu.screen_text().split("\n")[0] == SESSION_BAR,
+                       "RUN/STOP to leave the view")
+        rows = emu.screen_text().split("\n")
+        assert rows[1] == "LINE038" and rows[23] == "LINE060" and rows[24] == "", rows
+        assert emu.byte("t_col") == live_col
+        print("  PASS 40-col: C=+CRSR opens, typed keys are dropped, RUN/STOP returns live")
+
+        emu.disconnect_combo()
+        emu.wait_for("Disconnected", timeout=120)
+        assert emu.byte("sb_last") == 0, "sb_stop must disable capture on the result screen"
+        emu.quit()
+        emu = None
+        mock.stop()
+        _sb_check_clean(mock)
+        print("  PASS 40-col: disconnect disables scrollback capture")
+    finally:
+        _sb_teardown(emu, mock, work)
+
+    # --- B: 80-column build, 60 lines, full-size REU ---------------------
+    work = Path(tempfile.mkdtemp(prefix="c64sb80_"))
+    mock = MockSshd(user="alice", password="s3cret!", shell_output=lines)
+    emu = None
+    try:
+        emu = _sb_open_work(work, "80", mock)
+        assert emu.byte("t_cols") == 80, emu.byte("t_cols")
+        emu.wait_until(lambda: _sb_cnt(emu) == 37 and emu.byte("sb_last") == 63
+                       and emu.byte("sb_mode") == 0,
+                       "80-col ring to capture the 37 scrolled-off lines")
+        rows = emu.screen_text().split("\n")
+        assert rows[0] == SESSION_BAR80, repr(rows[0])
+        assert rows[1] == "LINE038" and rows[23] == "LINE060" and rows[24] == "", \
+            rows[:2] + rows[23:]
+        live_col = emu.byte("t_col")
+
+        _sb_press(emu, shift=True)
+        emu.wait_until(lambda: emu.byte("sb_mode") == 1,
+                       "80-col C=+SHIFT+CRSR to open the view")
+        rows = emu.screen_text().split("\n")
+        assert rows[0] == SCROLLBAR80, repr(rows[0])
+        assert rows[1] == "LINE014" and rows[24] == "LINE037", rows[:2] + rows[23:]
+        assert _sb_q(emu) == 24 and emu.byte("t_col") == 0xFF
+        attr = emu.dump(emu.labels["term_attr"], 80 * 25)
+        assert all(a & 1 for a in attr[:80]), "80-col view bar must be reverse video"
+        print("  PASS 80-col: view opens with SCROLLBAR80 (160-byte REU records)")
+
+        _sb_press(emu, shift=True)
+        emu.wait_until(lambda: _sb_q(emu) == 37 and
+                       emu.screen_text().split("\n")[1] == "mock$ LINE001",
+                       "80-col oldest page")
+        rows = emu.screen_text().split("\n")
+        assert rows[24] == "LINE024", repr(rows[24])
+
+        _sb_press(emu, shift=False)
+        emu.wait_until(lambda: _sb_q(emu) == 24 and
+                       emu.screen_text().split("\n")[1] == "LINE014",
+                       "80-col page forward")
+        _sb_press(emu, shift=False)
+        emu.wait_until(lambda: emu.byte("sb_mode") == 0 and
+                       emu.screen_text().split("\n")[0] == SESSION_BAR80,
+                       "80-col page forward to live")
+        rows = emu.screen_text().split("\n")
+        assert rows[1] == "LINE038" and rows[23] == "LINE060" and rows[24] == "", \
+            rows[:2] + rows[23:]
+        assert emu.byte("t_col") == live_col
+        print("  PASS 80-col: page back / forward and live restore")
+        emu.quit()
+        emu = None
+        mock.stop()
+        _sb_check_clean(mock)
+    finally:
+        _sb_teardown(emu, mock, work)
+
+    # --- C: REU size probe on the 40-column build ------------------------
+    sizes = [(4, 3), (8, 7), (16, 15), (32, 31), (64, 63), (128, 63)]
+    work = Path(tempfile.mkdtemp(prefix="c64sb_banks_"))
+    mock = MockSshd(user="alice", password="s3cret!", shell_output=lines,
+                    connections=len(sizes))
+    emu = None
+    try:
+        for banks, want in sizes:
+            emu = _sb_open_work(work, "40", mock, reu_banks=banks)
+            emu.wait_until(lambda want=want: emu.byte("sb_last") == want,
+                           f"REU size probe for {banks} banks (sb_last = {want})")
+            if want < 7:
+                emu.wait_until(lambda: _sb_cnt(emu) == 0, "disabled ring count")
+                rows = emu.screen_text().split("\n")
+                assert rows[1] == "LINE038" and rows[23] == "LINE060", \
+                    rows[:2] + rows[23:]
+                _sb_press(emu, shift=True)
+                time.sleep(0.3)
+                assert emu.byte("sb_mode") == 0, "view opened without a ring"
+                assert emu.screen_text().split("\n")[0] == SESSION_BAR
+            else:
+                emu.wait_until(lambda: _sb_cnt(emu) == 37 and emu.byte("sb_mode") == 0,
+                               f"ring capture for {banks} banks")
+                _sb_press(emu, shift=True)
+                emu.wait_until(lambda: emu.byte("sb_mode") == 1,
+                               f"view for {banks} banks")
+                rows = emu.screen_text().split("\n")
+                assert rows[0] == SCROLLBAR and rows[1] == "LINE014" \
+                    and rows[24] == "LINE037", rows[:2] + rows[23:]
+            print(f"  PASS REU {banks} banks: sb_last = {want}, "
+                  + ("scrollback disabled" if want < 7 else "view works"))
+            emu.quit()
+            emu = None
+        mock.stop()
+        _sb_check_clean(mock)
+    finally:
+        _sb_teardown(emu, mock, work)
+
+    # --- D: channel data arriving while the view is open ----------------
+    work = Path(tempfile.mkdtemp(prefix="c64sb_feed_"))
+    mock = MockSshd(user="alice", password="s3cret!", shell_output=lines)
+    emu = None
+    try:
+        emu = _sb_open_work(work, "40", mock)
+        emu.wait_until(lambda: _sb_cnt(emu) == 37 and emu.byte("sb_mode") == 0,
+                       "40-col ring (feed test)")
+        live_col = emu.byte("t_col")
+        _sb_press(emu, shift=True)
+        emu.wait_until(lambda: emu.byte("sb_mode") == 1,
+                       "view open before the push")
+        assert emu.screen_text().split("\n")[0] == SCROLLBAR
+        mock.push(b"PUSHED\r\n")
+        emu.wait_until(lambda: emu.screen_text().split("\n")[23] == "PUSHED"
+                       and emu.byte("sb_mode") == 0,
+                       "pushed output to close the view and reach the live screen")
+        rows = emu.screen_text().split("\n")
+        assert rows[0] == SESSION_BAR, repr(rows[0])
+        assert rows[1] == "LINE039" and rows[22] == "LINE060", rows[:24]
+        assert rows[24] == "", repr(rows[24])
+        assert _sb_cnt(emu) == 38, _sb_cnt(emu)
+        assert emu.byte("t_col") == live_col, "t_col not restored by sb_feed"
+        print("  PASS: output during the view closes it first, then feeds the live screen")
+        emu.quit()
+        emu = None
+        mock.stop()
+        _sb_check_clean(mock)
+    finally:
+        _sb_teardown(emu, mock, work)
+
+    # --- E: ring wrap-around on an 8-bank (512 KB) REU -------------------
+    wrap_n = 2220
+    wrap_cap = 4 * 546          # 4 ring banks x 546 forty-column records
+    wrap_lines = b"".join(b"LINE%04d\r\n" % i for i in range(1, wrap_n + 1))
+    work = Path(tempfile.mkdtemp(prefix="c64sb_wrap_"))
+    mock = MockSshd(user="alice", password="s3cret!", shell_output=wrap_lines)
+    emu = None
+    try:
+        t0 = time.time()
+        emu = _sb_open_work(work, "40", mock, reu_banks=8,
+                            expect="LINE%d" % wrap_n)
+        emu.wait_until(lambda: _sb_cnt(emu) == wrap_cap
+                       and emu.byte("sb_full") == 1 and emu.byte("sb_mode") == 0,
+                       f"wrapped ring to saturate at {wrap_cap} lines",
+                       timeout=600)
+        dt = time.time() - t0
+        rows = emu.screen_text().split("\n")
+        assert rows[23] == "LINE%d" % wrap_n, repr(rows[23])
+        assert rows[24] == "", repr(rows[24])
+
+        _sb_press(emu, shift=True)
+        emu.wait_until(lambda: emu.byte("sb_mode") == 1,
+                       "view over the wrapped ring")
+        rows = emu.screen_text().split("\n")
+        assert rows[0] == SCROLLBAR, repr(rows[0])
+        assert rows[1] == "LINE2174" and rows[24] == "LINE2197", \
+            rows[:2] + rows[23:]
+
+        _sb_press(emu, shift=True)
+        emu.wait_until(lambda: _sb_q(emu) == 48 and
+                       emu.screen_text().split("\n")[1] == "LINE2150",
+                       "second-newest page across the wrap")
+        rows = emu.screen_text().split("\n")
+        assert rows[24] == "LINE2173", repr(rows[24])
+        print(f"  PASS ring wrap: 8-bank REU saturates at {wrap_cap} lines ({dt:.0f} s); "
+              "newest page LINE2174..LINE2197, page back LINE2150..LINE2173")
+        emu.quit()
+        emu = None
+        mock.stop()
+        _sb_check_clean(mock)
+    finally:
+        _sb_teardown(emu, mock, work)
 
 
 # ---------------------------------------------------------------------------
@@ -3375,6 +3905,18 @@ def main() -> int:
             test_session_bar()
         except AssertionError as e:
             print(f"  FAIL session command bar layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_kex_robust()
+        except AssertionError as e:
+            print(f"  FAIL KEX framing layer: {e}")
+            ok = False
+    if ok:
+        try:
+            test_scrollback()
+        except AssertionError as e:
+            print(f"  FAIL REU scrollback layer: {e}")
             ok = False
     if ok:
         try:

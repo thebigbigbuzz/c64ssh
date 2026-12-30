@@ -20,7 +20,11 @@ the public-key userauth code in `src/ssh_pubkey.s` is kept in the tree but
 `chacha20-poly1305@openssh.com` session records, and an interactive pty shell
 over the UCI Network target. A host key accepted at the TOFU prompt is
 remembered per host:port in REU bank 3 (`src/hostkeys.s`): the next connection
-to the same server skips the prompt (and warns if the key has changed). The
+to the same server skips the prompt (and warns if the key has changed).
+Every session line that scrolls off the top of the screen is captured into a
+REU line ring (`src/scrollback.s`, banks 4..`sb_last`, sized by an REU size
+probe, up to 64 banks = 3.75 MB of records) and can be browsed with the
+`C=`+`CRSR` scrollback view. The
 80-column build additionally has the amber
 CRT palette override through the C64 Ultimate's UCI Control target
 (`src/amber.s` is linked into `c64ssh80` only).
@@ -49,11 +53,12 @@ with `-D BUILD40` / `-D BUILD80` (`src/render.s`, `src/c64ssh.s`,
 | `src/reu_cache.s` | Versioned P-256 comb-table cache in REU bank 2; full-table SHA-256 validation and header store (`comb_cache_valid`, `comb_cache_store`) |
 | `src/hostkeys.s` | Known-host table in REU bank 3: 16 slots × 128 B (`KH_SLOTS`, `KH_REC` 92 bytes used per record); `kh_check` (KH_NONE / KH_MATCH / KH_CHANGED), `kh_store`, and `kh_prompt` (the TOFU prompt, `(known host)`, `WARNING: host key changed!`). `kh_prompt`/`kh_check`/`kh_dma` and strings live in `CLIENT_HIGH2` (HIGH); `kh_store` is in `CODE` (BANK) so both builds fit their HIGH areas |
 | `src/amber.s` | UCI Control target palette: `GET_PALETTE`, `SET_PALETTE_COLOR` (colour 7 → `FF B0 00`), restore / `RESET_PALETTE` (80-column build only) |
-| `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes (8 CSI parameters, `38;5;N` 256-colour and `38;2;R;G;B` truecolor via the 256-entry `t_ansi_tab` ANSI→C64 palette table in BANK when `BUILD40`), scrolling, DEC graphics, UTF-8 → Latin-1 plus the `E2 xx yy` prompt arrows → `>` (`t_utf8_3b`/`s_utf8_gt_tab`, BANK). `term_session_bar` draws the reverse-video session command bar in grid row 0 and reserves it with `t_bar` = 1: the terminal then addresses rows 0..23 → grid rows `t_bar`..24 (`t_index` adds `t_bar`, scroll/clear/CSI row clamp use 24−`t_bar`); cold `t_el`/`t_dch` live in `TERM_COLD_B` (BANK, 40-col) / `TERM_COLD_H` (HIGH, 80-col) because LOW is full |
+| `src/terminal.s` | VT100/ANSI parser and cell grid (40×25 or 80×25), SGR/attributes (8 CSI parameters, `38;5;N` 256-colour and `38;2;R;G;B` truecolor via the 256-entry `t_ansi_tab` ANSI→C64 palette table in BANK when `BUILD40`), scrolling, DEC graphics, UTF-8 → Latin-1 plus the `E2 xx yy` prompt arrows → `>` (`t_utf8_3b`/`s_utf8_gt_tab`, BANK). `term_session_bar` draws the reverse-video session command bar in grid row 0 and reserves it with `t_bar` = 1: the terminal then addresses rows 0..23 → grid rows `t_bar`..24 (`t_index` adds `t_bar`, scroll/clear/CSI row clamp use 24−`t_bar`); the bar text is `s_sess_txt` (`C=+RUN/STOP quit  C=+CRSR scroll` in 40 columns, `C=+RUN/STOP quit  C=+CRSR scroll  SHIFT+HOME clear` in 80); `t_scroll_up` calls `sb_capture` first so every line that scrolls off the top is copied to the REU scrollback ring; cold `t_el`/`t_dch` live in `TERM_COLD_B` (BANK, 40-col) / `TERM_COLD_H` (HIGH, 80-col) because LOW is full |
+| `src/scrollback.s` | REU line scrollback (`sb_start` probes the REU size and resets the ring, `sb_stop` disables it on the result screen, `sb_capture` copies the scrolled-off grid row 1 to the ring, `sb_keys`/`sb_view` handle `C=`+`CRSR` paging and drain keys while viewing, `sb_draw` paints the 24-line view, `sb_bar` writes the view/session bar, `sb_exit` restores the live grid parked in REU bank 0, `sb_feed` closes the view when channel data arrives). Record = TCOLS chars + TCOLS attrs (+ TCOLS colours in 40-col): 120 B (40-col) / 160 B (80-col), 546 / 409 records per 64 KB bank. State: `sb_last` in `BSS_SB`, the rest in handshake-only ZP slots (`ssh_zp.s`) |
 | `src/render.s` | VIC-II hires bitmap renderer, conditional per build: `-D BUILD40` keeps only the 8×8 glyph path with per-cell fg/bg (`r_expand40`/`r_draw40`, `font8`); `-D BUILD80` keeps only the 4×8 glyph path with one theme (`r_expand4`/`r_draw80`/`r_xtab`, `font4`). Dirty-row incremental redraw; writes the bitmap character-major as the VIC fetches it (8 contiguous bytes per cell, `bitmap + row*320 + col*8 + py`; `r_cell_ptr`/`r_blit8`) |
-| `src/keyboard.s` | CIA1 matrix scanner, edge detection, 10 Hz auto-repeat, key map to ANSI/VT byte sequences, C= + RUN/STOP disconnect |
-| `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`, incl. `auth_user`, `auth_priv`, `qc_pre` 32 B for the precomputed `Q_C`) |
-| `src/client_data.s` | KEX/auth buffers (`BSS_UNION`, at `$F500` in the 40-col build and `$F8E8` in the 80-col build), compact transport `keys[128]` (KDF C/D), session ID, tx buffer |
+| `src/keyboard.s` | CIA1 matrix scanner, edge detection, 10 Hz auto-repeat, key map to ANSI/VT byte sequences, C= + RUN/STOP disconnect, C=+SHIFT+CRSR (`K_SBUP`) / C=+CRSR (`K_SBDN`) scrollback keys → `sb_key` |
+| `src/client_buffers.s` | BSS layout, terminal/keyboard/UCI/transport/session state (`BSS` at `$E000`, small state `BSS2` at `$0200`, incl. `auth_user`, `auth_priv`, `qc_pre` 32 B for the precomputed `Q_C`), `rx_pkt`/`tx_pkt`/`resp_buf` (264 B = 2-byte count + `UCI_READ_CHUNK` 256 + slack) in `BSS_APP` (with the `BSS_SB` scrollback state after them) |
+| `src/client_data.s` | KEX/auth buffers (`BSS_UNION`, at `$F400` in the 40-col build and `$F7E8` in the 80-col build), compact transport `keys[128]` (KDF C/D), session ID; persistent buffers (`session_id`, `keys`, `pubkey_blob`, `kex_flags`, `kex_err` and `tx_buf` in the 40-col build) moved to `BSS_APP` to free BANK for the scrollback module (`tx_buf` stays in `APP`/BANK in the 80-col build, whose BSS tail has no room) |
 | `src/client_zp.s`, `src/chacha_zp.s`, `src/ssh_zp.s` | Zero-page allocations (`$84`–`$BA`) |
 | `src/c64ssh.cfg` | ld65 memory map |
 | `src/ssh_config.inc` | **Generated** boot-default Host/Port/User + user private key (`tools/sshconfig.py`); Host, Port and User are editable at runtime in the login form |
@@ -82,13 +87,13 @@ in BSS2 (`hw_flags`/`reu_probe` live at the end of the BSS2 area).
 |---|---|---|
 | ZP | `$0084`–`$00BA` | Application zero page (`ssh_zp.s`, `client_zp.s`, `chacha_zp.s`) |
 | BSS2 | `$0200`–`$03FF` | Terminal, keyboard, UCI, transport, session state (`client_buffers.s`) |
-| LOW | `$0801`–`$1FFF` | Boot stub, `client_main`/connection flow (`CLIENT_LOW`), terminal parser (`TERM_CODE`), cipher glue (`CIPHER_CODE`); always visible |
+| LOW | `$0801`–`$1FFF` | Boot stub, `client_main`/connection flow (`CLIENT_LOW`), terminal parser (`TERM_CODE`), cipher glue (`CIPHER_CODE`), `sb_stop` (`SB_LOW`); always visible |
 | BITMAP | `$2000`–`$3F3F` | VIC-II hires bitmap (8000 B = 25 rows × 40 cells × 8 bytes, character-major: cell `(row, col)` pixel row `py` at `$2000 + row*320 + col*8 + py`; $3F40–$3FFF is never fetched) |
-| SPARE | `$3F40`–`$3FFF` | Bitmap tail: `CLIENT_SPARE` — login-form UI (`login_init`, `lg_draw`, `lg_rows`, `lg_render`, `lg_value`, `lg_ret`) |
-| HIGH | `$4000`–`$9BFF` | Crypto libraries, fonts, public-key code, one-time crypto/cache initialization; the two alignment holes in front of the `$100`-aligned `LIB_X25519_DATA` (`$4D53`–`$4DFF`) and `LIB_NISTCURVES_TABLES` (`$84A3`–`$84FF`) hold `CLIENT_HIGHB` (`lg_put`, `lg_key`, `lg_del`) / `CLIENT_HIGHC` (`lg_esc`); `CLIENT_HIGH` ends with `lg_mask` and `c64ssh.s` code, followed by `CLIENT_HIGH2` (known-host memory, `hostkeys.s`) |
+| SPARE | `$3F40`–`$3FFF` | Bitmap tail: `CLIENT_SPARE` — login-form UI (`login_init`, `lg_draw`, `lg_rows`, `lg_render`, `lg_value`, `lg_ret`) — then `SB_SPARE` (`sb_feed`) |
+| HIGH | `$4000`–`$9BFF` | Crypto libraries, fonts, public-key code, one-time crypto/cache initialization; the two alignment holes in front of the `$100`-aligned `LIB_X25519_DATA` (`$4D53`–`$4DFF`) and `LIB_NISTCURVES_TABLES` (`$84A3`–`$84FF`) hold `CLIENT_HIGHB` (`lg_put`, `lg_key`, `lg_del`) / `CLIENT_HIGHC` (`lg_esc`); `CLIENT_HIGH` ends with `lg_mask` and `c64ssh.s` code, followed by `CLIENT_HIGH2` (known-host memory, `hostkeys.s`), then the 80-col build's `TERM_COLD_H` and `SB_HIGH` (scrollback view/draw/bar code) |
 | SQTAB | `$9C00`–`$9FFF` | Shared quarter-square multiply table, rebuilt at boot by `mul_tables_init` |
-| BANK | `$A000`–`$CFFF` | ChaCha20-Poly1305 library, KEX/transport/net/render/keyboard/amber/REU-cache code, RODATA, persistent data |
-| BSS | `$E000`–`$FFF9` | Terminal grid, packet buffers, crypto union |
+| BANK | `$A000`–`$CFFF` | ChaCha20-Poly1305 library, KEX/transport/net/render/keyboard/amber/REU-cache code, RODATA, persistent data, then `SB_CODE` + `SB_RODATA` (the 40-col build's scrollback module and strings) |
+| BSS | `$E000`–`$FFF9` | Terminal grid, `BSS_UNION` (crypto union), `BSS_APP` (packet buffers + persistent KEX/auth data), `BSS_SB` (`sb_last`) |
 | Vectors | `$FFFA`–`$FFFF` | IRQ/NMI/RESET re-pointed at `isr_rti` |
 
 Both builds use the same linker config; only the conditional buffers differ.
@@ -97,10 +102,11 @@ End of each area and bytes left free (from `build/c64ssh40.map` /
 
 | Area | Range | 40-col build ends / free | 80-col build ends / free |
 |---|---|---|---|
-| LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FDD` / 34 B | `$1FC0` / 64 B |
-| HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9BED` / 18 B (`font8` 1 KB linked; `font4` absent) | `$9AF9` / 262 B (`font4` 512 B linked; `font8` absent) |
-| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CFD6` / 41 B | `$CFE7` / 24 B |
-| BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / 1208 B | `$FF29` / 208 B |
+| LOW (`SB_LOW`) | `$0801`–`$1FFF` | `$1FEE` / 17 B | `$1FE3` / 28 B |
+| SPARE (`SB_SPARE`) | `$3F40`–`$3FFF` | `$3FF3` / 12 B | `$3FF3` / 12 B |
+| HIGH (`SB_HIGH` 80-col, `CLIENT_HIGH2` 40-col) | `$4000`–`$9BFF` | `$9BED` / 18 B (`font8` 1 KB linked; `font4` absent) | `$9BF9` / 6 B (`font4` 512 B linked; `font8` absent) |
+| BANK (`SB_RODATA`) | `$A000`–`$CFFF` | `$CFD4` / 43 B | `$CFE2` / 29 B |
+| BSS (`BSS_SB`) | `$E000`–`$FFF9` | `$FCE9` / 784 B | `$FFD9` / 32 B |
 
 BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
 
@@ -112,7 +118,10 @@ BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
   unused alias at `term_attr + 1000`).
 - `rx_pkt` 1472 B (`RX_MAX_PLEN` 1452 packet_length — enough for a stock
   OpenSSH 10.x KEXINIT, measured 1035 payload bytes), `tx_pkt` 384 B,
-  `resp_buf` 520 B. Before networking, cache validation reuses 256 B of
+  `resp_buf` 264 B (2-byte count + `UCI_READ_CHUNK` 256 + 6 slack; the UCI
+  socket read chunk went from 512 to 256 to free BSS for the scrollback
+  module — at 64 MHz turbo the extra UCI transaction per 256 bytes is free).
+  These live in `BSS_APP`. Before networking, cache validation reuses 256 B of
   `rx_pkt` as a REU FETCH staging page and 48 B of `resp_buf` for the cache
   header; no additional BSS is required.
   `rx_pkt` is the **last** item of the BSS segment and sits immediately
@@ -127,14 +136,42 @@ BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
   10.6 server sends immediately after `USERAUTH_SUCCESS` (see "OpenSSH 10.6
   hostkeys-00 finding" below). `transport_reset` clears `auth_done` again so
   the next connection starts with the small window.
-- `BSS_UNION` (starts at `$F500` in the 40 build, `$F8E8` in the 80 build):
+- `BSS_UNION` (starts at `$F400` in the 40 build, `$F7E8` in the 80 build):
   KEX/auth scratch — `ic_buf` 384, `vs_buf` 128, `ks_buf` 128, `sig_buf` 128,
   `qc_buf`/`qs_buf` 32, `k_secret` 32, `k_mpint` 40, `h_buf` 32, lengths,
   padded to 1602 B so the fixed-offset auth-phase aliases (`req_len` at
   1600–1601) do not move. There is no server-KEXINIT copy buffer: the
   exchange hash is streamed into SHA-256 straight from `rx_pkt` (see below).
-- Persistent KEX/auth data (`APP`): `session_id` 32, `keys` 128 (KDF C/D,
-  64 B each), `pubkey_blob` 128, `tx_buf` 320.
+- Persistent KEX/auth data (`BSS_APP`, was `APP`/BANK until 0.4.10):
+  `session_id` 32, `keys` 128 (KDF C/D, 64 B each), `pubkey_blob` 128,
+  `kex_flags`, `kex_err`, `tx_buf` 320 (40-col build; 80-col keeps `tx_buf`
+  in `APP` because its BSS tail has no room). Moving the zero-initialised
+  buffers from BANK to the BSS tail freed the BANK space the scrollback
+  module needed.
+- `BSS_SB` (`sb_last`, 1 B after `BSS_APP`): the last scrollback ring bank;
+  zeroed at boot so terminal scrolling during the handshake never touches
+  the REU. The rest of the scrollback state (`sb_off` 2, `sb_cnt` 2,
+  `sb_bank`, `sb_full`, `sb_mode`, `sb_key`, `sb_q` 2, `sb_col`) reuses
+  handshake-only zero-page slots (`mp_be_p`, `nl_p`, `nl_l`, `hm_keyp`,
+  `hm_keylen`, `hm_msgp` in `ssh_zp.s`): KEX and public-key auth do not run
+  during an interactive session (a server KEXINIT mid-session is the
+  unsupported rekey error), so scrollback gets 2-byte ZP addressing for
+  free. `sb_start` clears the 8 bytes `sb_off..sb_key` on every session.
+- **REU layout during a session** (`src/scrollback.s`): bank 0 = the live
+  grid parked while the view is open (24 line records at offset 0); bank 2
+  = the P-256 comb table + header (`reu_cache.s`); bank 3 = the known-host
+  table (`hostkeys.s`); banks 4..`sb_last` = the scrollback ring. A record
+  is `TCOLS` chars + `TCOLS` attrs (+ `TCOLS` colours in the 40-col build):
+  120 B / 160 B, so a bank holds 546 / 409 whole lines (records never
+  straddle a bank). `sb_start` probes the REU size by aliasing: it writes
+  `$5A` to bank 0 `$FF00`, then for k = 4, 8, 16, 32, 64 writes `$A5` to
+  bank k (reloading the buffer each time) and checks whether bank 0 changed;
+  the first aliasing k is the REU size in banks. `sb_last = min(k, 64) - 1`:
+  a 4-bank (256 KB) REU gives 3 and scrollback stays off (< 7), 8 banks →
+  7, 16 → 15, 32 → 31, 64 → 63, and anything larger is capped at 63
+  (63 − 3 = 60 ring banks = 3.75 MB of line records on a 16 MB C64U; the
+  C64U's REU status register reports the same value for every size, so the
+  alias probe is used).
 - `qc_pre` 32 B at the end of BSS (`client_buffers.s`): the precomputed
   X25519 ephemeral public key `Q_C`. It lives outside `BSS_UNION` so the
   version exchange (`vs_buf`) cannot clobber it before `ECDH_INIT` is built.
@@ -295,16 +332,21 @@ continues the same SHA-256 stream with `K_S`, `Q_C`, `Q_S`, `K` and calls
    dispatched instead of being dropped.
 6. **Session command bar**: before `session_loop`, `term_clear_home` then
    `term_session_bar` draw a reverse-video bar in grid row 0
-   (`C=+RUN/STOP disconnect SHIFT+HOME clear`, padded to the screen width)
-   and set `t_bar = 1`.  The terminal's 24 rows map to grid rows 1..24:
+   (`C=+RUN/STOP quit  C=+CRSR scroll` padded to the screen width;
+   `C=+RUN/STOP quit  C=+CRSR scroll  SHIFT+HOME clear` in the 80-col
+   build) and set `t_bar = 1`.  The terminal's 24 rows map to grid rows 1..24:
    `t_index` adds `t_bar`, `t_lf`/`t_move_down`/`t_abs_row`/`tc_restore`
    clamp to row 23, `t_scroll_up`/`t_scroll_down`/`t_clear_no_home`/ED1
    skip row 0, and a server RIS (`ESC c`) clears only the terminal area
    (`t_soft_clear`).  `render_dirty` compares the cursor against
    `r_trow = t_row + t_bar`.  The result screens call `term_clear_home`
-   (`t_bar = 0`), restoring the full 25-row screen.
-7. **`session_loop`**: `render_dirty` → `kbd_scan` → `send_keys` (queued key
-   bytes as `CHANNEL_DATA`, bounded by the remote window) → `transport_recv` →
+   (`t_bar = 0`), restoring the full 25-row screen.  `sb_start` then
+   probes the REU size and resets the scrollback ring ("Session scrollback
+   (0.4.10)" below).
+7. **`session_loop`**: `render_dirty` → `kbd_scan` → `sb_keys` (the
+   `C=+CRSR` scrollback keys, or key draining while the view is open) →
+   `send_keys` (queued key bytes as `CHANNEL_DATA`, bounded by the remote
+   window; skipped while the view is open) → `transport_recv` →
    `session_msg` (CHANNEL_DATA/EXTENDED_DATA → terminal, WINDOW_ADJUST, EOF,
    CLOSE, REQUESTS, GLOBAL_REQUEST, DISCONNECT, KEXINIT → rekey not
    supported). Local window accounting sends `CHANNEL_WINDOW_ADJUST` when it
@@ -551,6 +593,50 @@ Three changes fixed the "hanging on authentication" report:
   `test_session_bar` (30-line scroll, `ESC[2J`, CSI row 25 clamp,
   disconnect restores the 25-row result screen); the SGR/UTF-8 layers
   assert row 0 is the bar and their probes moved to rows 2+.
+- **Session scrollback (0.4.10)**: every line that scrolls off grid row 1
+  is copied into a REU ring (banks 4..`sb_last`, sized by an alias probe of
+  the REU, capped at 64 banks = 3.75 MB of records) and browsed with the
+  `C=`+`CRSR` view.  `C=+SHIFT+CRSR` opens the 24 lines above the live
+  screen and pages back (clamped at the oldest page), `C=+CRSR` pages
+  forward and leaves the view from the newest page, `RUN/STOP` leaves the
+  view, typed keys are swallowed while viewing, and channel data arriving
+  while viewing closes the view first (`sb_feed`).  While the view is open
+  the live grid is parked in REU bank 0, the cursor is hidden (`t_col =
+  $FF`) and the bar row reads `C=+CRSR page  STOP live` (40-col) /
+  `C=+CRSR page  RUN/STOP live` (80-col); the session bar itself now reads
+  `C=+RUN/STOP quit  C=+CRSR scroll` (40) / `C=+RUN/STOP quit  C=+CRSR
+  scroll  SHIFT+HOME clear` (80).  Memory: UCI socket read chunk 512→256
+  (`resp_buf` 264), persistent APP buffers moved to `BSS_APP`, new segments
+  `SB_LOW`/`SB_HIGH`/`SB_SPARE`/`SB_CODE`/`SB_RODATA`/`BSS_SB`.  Tests:
+  `test_scrollback` (both builds, paging, clamp, keys, REU sizes
+  4/8/16/32/64/128 banks, output during view, 8-bank ring wrap-around) and
+  the hardware test stages (`seq 1 60` + `C=`+`CRSR` on the C64U, both
+  builds, plus MockSshd push + push-while-viewing).
+- **Rare `KEX/host key failed.` (0.4.10, `kex_err = 7`)**: a host signature
+  whose `r` or low-`s` is a 31-byte magnitude with the top bit **set** is a
+  canonical 32-byte mpint with a `0x00` sign byte (`00 a4 68 …`).
+  `r_mpint32` only stripped a `0x00` sign byte at length 33 and rejected
+  every shorter leading zero as "non-canonical", so about 1 login in 170
+  (P(r) ≈ 1/512 + P(s) ≈ 1/256) failed at KEX with `kex_err = 7`
+  (`KEX_ERR_MPINT`) before the signature was even verified.  `r_mpint32`
+  (`src/ssh_wire.s`) now accepts the general RFC 4251 §5 rule for lengths
+  1..33: a leading `0x00` is a sign byte iff the next byte has bit 7 set
+  (strip it, left-pad the 1..32-byte magnitude), otherwise the bytes must
+  start with a non-zero positive byte and fit in 32.  Zero (`len 0`, or
+  `00`), negative (bit 7 set with no sign byte), non-canonical leading
+  zeros (`00 00 ..`, `00 7f ..`) and magnitudes > 32 bytes are still
+  rejected.  Pinned by the new `test_kex_robust` layer: `MockSshd` gained
+  `sig_shape` (`r31`/`s31`/`r32z`/`s32z`/`r33`, a valid signature with a
+  nonce chosen per mpint width; the `(k, r)` nonce table is precomputed by
+  `tcrypto.warm_sign_cache` so the mock signs in milliseconds) and
+  `send_chunk` (fragment every server write into N-byte TCP segments:
+  7/13/64 bytes, which splits the reply, the banner+KEXINIT pair and the
+  4-byte length fields across UCI reads).  The old `r_mpint32` fails
+  `r32z` and `s32z` with `kex_err = 7`; the fix passes all eight cases.
+  Note: a very slow mock (nonce search inside the session, or trickling a
+  2 KB packet) can exceed the 60 s **emulated** receive idle timeout (~0.5 s
+  wall in `build/emu6502`), which looks like a handshake failure but is the
+  idle timer doing its job.
 
 ## 4. Display profiles and the amber CRT option
 
@@ -591,16 +677,25 @@ auto-repeat after a 0.4 s delay (`CIA1` TOD tenths). C64 key → ANSI/VT:
 - `F1`–`F8` → `ESC O P/Q/R/S`, `ESC [ 15/17/18/19 ~`;
 - `RUN/STOP` → ESC;
 - `CTRL` or `C=` + letter → control code (`& $1F`); `C=` + `RUN/STOP` =
-  disconnect from the session.
+  disconnect from the session;
+- `C=` + `SHIFT` + `CRSR down` / `C=` + `CRSR down` → scrollback page back /
+  page forward: in the live session either one opens the 24-line scrollback
+  view (when at least 24 lines have scrolled off), in the view they page
+  back / forward (`C=`+`CRSR` on the newest page returns to live).
+  `RUN/STOP` leaves the view; other keys are dropped while viewing so
+  nothing leaks into the shell.
 
 Pending bytes are queued in a 32-entry FIFO (`kbd_q`).
 
 The login form lists its key commands at the top of the screen (under the
 title, above the fields): `UP/DN field  DEL erase` and `RETURN connect`.
 The interactive session does the same in grid row 0 with a reverse-video
-bar: `C=+RUN/STOP disconnect SHIFT+HOME clear`; the terminal then scrolls
-in the 24 rows below it (keyboard mapping unchanged: `RUN/STOP` = ESC,
-`C=` + letter = control code, `Shift+Home` = `ESC[2J`).
+bar: `C=+RUN/STOP quit  C=+CRSR scroll` (40-col) /
+`C=+RUN/STOP quit  C=+CRSR scroll  SHIFT+HOME clear` (80-col); the terminal
+then scrolls in the 24 rows below it (keyboard mapping unchanged:
+`RUN/STOP` = ESC, `C=` + letter = control code, `Shift+Home` = `ESC[2J`).
+In the scrollback view the bar shows `C=+CRSR page  STOP live` (40-col) /
+`C=+CRSR page  RUN/STOP live` (80-col).
 
 ## 6. Configuration (`tools/sshconfig.py`)
 
@@ -642,11 +737,17 @@ default** on the C64U:
 
 1. **Command Interface** = Enabled (*C64 and Cartridge Settings*) and connect
    the network (Ethernet or Wi-Fi).
-2. **RAM Expansion Unit** = Enabled, **REU Size** 256 KB or more (*Memory &
-   ROMs*; the default 2 MB is fine). The P-256 Lim-Lee comb table is built
-   in REU bank 2 (`$020000`–`$023FFF`), with its integrity-checked cache
-   header at `$024000`; without the REU the client stops with
-   the setup instructions (result code 12) instead of failing inside KEX.
+2. **RAM Expansion Unit** = Enabled, **REU Size** 512 KB or more (*Memory &
+   ROMs*; the default 2 MB or 16 MB is fine). The P-256 Lim-Lee comb table
+   is built in REU bank 2 (`$020000`–`$023FFF`), with its integrity-checked
+   cache header at `$024000`; without the REU the client stops with the
+   setup instructions (result code 12) instead of failing inside KEX.
+   Scrollback uses banks 4..`sb_last`: with 4 banks (256 KB) the ring stays
+   off, 8 banks (512 KB) gives 4 ring banks (2,184 / 1,636 lines), 64 banks
+   (4 MB) or more uses the full cap (60 ring banks = 3.75 MB: 32,760 lines
+   of 40-column colour, 24,540 of 80-column mono).  The size is probed on
+   every connection (`sb_start`), so enabling/resizing the REU in the
+   Ultimate menu only needs a RETURN press at the login form.
 3. **Turbo Control = C64U Turbo Registers** (64 MHz, *U64 Specific
    Settings*); exit the menu and press `Y` to save. The client writes
    `$D031 = $8F` (64 MHz + badline/sprite stalls off). The client is designed
@@ -704,8 +805,16 @@ cleared (or overwriting REU bank 3), after which the prompt returns.
   in tests with a RAM write). Cipher: `chacha20-poly1305@openssh.com` only.
   KEX: `curve25519-sha256` (and its `@libssh.org` alias).
 - Interactive shell only: no exec, no sftp/scp, no port forwarding, no agent,
-  no keyboard-interactive auth. No insert/delete-line (IL/DL) or scrollback
-  buffer.
+  no keyboard-interactive auth. No insert/delete-line (IL/DL).
+- Scrollback: a REU ring of whole lines that scrolled off the top of the
+  24-row session area (up to 60 ring banks = 3.75 MB: 32,760 lines of
+  40×25 colour / 24,540 lines of 80×25 mono on a 64-bank REU; disabled
+  below 8 REU banks).  The `C=`+`CRSR` view shows 24-line pages (paging
+  back clamps at the oldest line), and closes as soon as server output
+  arrives (the view never hides new output; no anchored browsing).
+  Scrolling back does not reflow or restore the cursor/attributes of the
+  live screen — the live screen is parked in REU bank 0 and restored on
+  exit; lines already overwritten on screen are not in the ring.
 - Password authentication (`password` method only): the password lives in RAM
   (BSS2) for the session, is shown only as `*`, and is lost on power-off; it
   is not written to the PRG or `ssh_config.inc`. Because the C64 keyboard has
@@ -779,6 +888,29 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   queries must not leak to the screen, the DA1 query must be answered with
   `ESC [ ? 1 ; 2 c`, and `BIGEND` at the end of the big output must arrive
   (0.4.4 regression: the client advertised a 256-byte window and stalled).
+  **KEX framing / mpint width layer** (`MockSshd(send_chunk=7|13|64)`,
+  `MockSshd(sig_shape="r31"|"s31"|"r32z"|"s32z"|"r33")`): each login must
+  reach the TOFU prompt with `kex_err = 0`, then accept the key and reach
+  `KEXDONE`; `send_chunk` forces the handshake records to be reassembled
+  across UCI reads and the `sig_shape` cases cover every canonical host
+  signature mpint width (regression for the rare `kex_err = 7` above).
+  **REU scrollback layer** (`MockSshd(shell_output=60 lines)`): the 40-col
+  build captures the 37 scrolled-off lines (`sb_last = 63` on a 256-bank
+  emulated REU, `sb_cnt = 37`); `C=+SHIFT+CRSR` opens the 24 lines above
+  live (`LINE014..LINE037`, view bar, reverse video, `t_col = $FF`); page
+  back shows the oldest 24 lines (`mock$ LINE001..LINE024`, clamped at
+  `sb_cnt`); page forward returns to the newest page and then restores the
+  live screen (`LINE038..LINE060`, cursor restored); `C=+CRSR` (no shift)
+  opens from live too; typed keys are swallowed while viewing; RUN/STOP
+  leaves the view.  The 80-col build repeats the paging with the 80-col
+  bar (`SCROLLBAR80`) and 160-byte records.  The REU size probe is run for
+  4/8/16/32/64/128 banks (`sb_last` 3/7/15/31/63/63; 4 banks disables
+  scrollback and the view never opens).  Channel data pushed while the
+  view is open (`MockSshd.push`) closes the view first and lands on the
+  live screen (row 0 back to the session bar, `sb_cnt` + 1).  An 8-bank
+  REU wraps: 2,220 lines saturate the 2,184-line ring (`sb_full = 1`,
+  `sb_cnt = 2,184`) and the newest view page is `LINE2174..LINE2197`, the
+  second-newest `LINE2150..LINE2173`.
   **SGR colour layer** (`MockSshd(..., shell_output=...)`, no sshd needed):
   the 40-col build receives eight probe rows — multi-parameter SGR in both
   orders (`ESC[1;33m`, `ESC[33;1m`, `ESC[1m ESC[33m`, `ESC[0;1;33m`,
@@ -809,7 +941,8 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   must keep waiting and reach the TOFU prompt (not `Closed during
   handshake.`).  This pins the `rx_wait_poll` A-clobber fix.
   **Session command bar layer** (`MockSshd(shell_output=...)`): the bar
-  `C=+RUN/STOP disconnect SHIFT+HOME clear` must be in grid row 0 (reverse
+  `C=+RUN/STOP quit  C=+CRSR scroll` (40-col; `SESSION_BAR80` with the
+  SHIFT+HOME hint in 80 columns) must be in grid row 0 (reverse
   video, `t_bar` = 1).  Session 1 sends 30 lines: LINE01..07 scroll off,
   LINE08 sits in grid row 1 and LINE30 in grid row 23 while row 0 keeps
   the bar; C= + RUN/STOP returns to the 25-row result screen (`t_bar` = 0,
@@ -869,6 +1002,19 @@ make client     # just build the two client PRGs (c64ssh40.prg, c64ssh80.prg)
   sshd (fresh port and host key), because the 40-col run's accepted host key
   is remembered in REU bank 3 across the PRG reload; a fresh host:port keeps
   the 80-col run on the TOFU prompt path.
+- Hardware verification of REU scrollback (C64 Ultimate at
+  `c64u.local`, firmware 1.2.1s2p24, `tests/test_hw_c64u.py --host
+  c64u.local`): both builds pass the scrollback stage after the real
+  shell — `seq 1 60` captured 42 (40-col) / 41 (80-col) lines with
+  `sb_last = 63`, `C=+SHIFT+CRSR` opened 14..37 with the reverse bar, page
+  back clamped at the oldest page (1..19 / 1..20), page forward returned to
+  14..37 then to live (38..60, cursor restored), `C=+CRSR` opened the view
+  and RUN/STOP left it; with MockSshd, 60 pushed lines (`L001..L060`)
+  captured 56 lines, the view showed `L014..L037`, and a `PUSHED` line
+  pushed while viewing closed the view and landed on the live screen.
+  The C64U reported a 64+ bank REU (`sb_last = 63`, the 3.75 MB cap).
+  The REST keyboard combo holds the modifiers with `press` events around
+  the CRSR down tap because the client scans the matrix column by column.
 - Hardware verification of the "hanging on authentication" fix (C64 Ultimate
   at `c64u.local`, firmware 1.2.1s2p24):
   * local LAN sshd with `LoginGraceTime 20`: TOFU prompt 15.5 s after TCP
@@ -922,7 +1068,9 @@ device, used only for tests:
   These options model a warm reset/reload for the cache tests.
 - `--no-reu` / `--no-turbo` — simulate a C64U with RAM Expansion Unit =
   Disabled / Turbo Control = Off or Manual (`$DF00`–`$DF0A` and `$D031` read
-  `$FF`, writes ignored).
+  `$FF`, writes ignored).  `--reu-banks N` (1..256, default 256) sets the
+  REU size for the scrollback probe tests: banks alias modulo N × 64 KB
+  (the C64U REU only decodes the low bank-address bits).
 - `--trap ADDR` — stop when `PC` reaches `ADDR` and report the instruction
   count (used by `tests/test_emu6502.py`); `--max N` instruction limit;
   `--load ADDR` raw binary load; `--inject`, `--dump`, `--trace`,

@@ -27,11 +27,18 @@ REST API (firmware 1.2.1: `machine:readmem`, `machine:input`,
      is enabled for this test by writing lg_method = 0 in RAM, then RETURN
      connects: accepts the TOFU host-key prompt with y, waits for the
      interactive shell, types `echo hello123` and requires a screen line that
-     is exactly `hello123`;
+     is exactly `hello123`; then REU scrollback in the live shell: types
+     `seq 1 60` (the ring captures the ~40 scrolled-off lines, sb_last = 63),
+     C=+SHIFT+CRSR opens the 24 lines above the live screen (14..37) and
+     pages back to the clamped oldest page (lines 1..N), C=+CRSR pages
+     forward to the newest page and then to the live screen, C=+CRSR alone
+     opens the view and RUN/STOP leaves it (`sb_combo` holds the modifiers
+     with REST `press` events around the CRSR down tap);
   5. runs c64ssh80.prg: profile chooser at 80 columns (matrix $D0 green,
      keys 2 green / 3 amber / 4 white, no settings block), taps 3 (amber) ->
      login form, matrix $70, lg_method = 0 in RAM, RETURN -> the same TOFU +
-     public-key auth + `echo hello123`;
+     public-key auth + `echo hello123`, then the same scrollback stage in
+     80 columns (view bar `C=+CRSR page  RUN/STOP live`);
   6. checks the sshd log for `Accepted publickey`;
   7. password login on real hardware (the user-facing flow): starts the
      stdlib `MockSshd` on the LAN address (user `alice`, password `s3cret`,
@@ -44,7 +51,11 @@ REST API (firmware 1.2.1: `machine:readmem`, `machine:input`,
      requires the `mock$` prompt, the query responses (`ESC[?1;2c` for DA1,
      nothing leaked to the screen) and the end of the big output; the mock
      must receive a `password` auth request carrying the typed password (its
-     `sessions_ok` counter only increments when the session ends).
+     `sessions_ok` counter only increments when the session ends).  Finally
+     deterministic REU scrollback: the mock pushes 60 `L001..L060` lines
+     (live rows L038..L060, >= 37 captured), C=+SHIFT+CRSR shows L014..L037,
+     and a `PUSHED` line pushed while the view is open closes the view and
+     lands on the live screen (`sb_feed`).
 
   (The real-sshd part only accepts the generated public key, so it uses the
   same RAM-only lg_method = 0 switch as tests/test_client.py's real-sshd
@@ -142,13 +153,16 @@ class C64U:
                                timeout=120.0))
         assert not rep.get("errors"), f"run_prg: {rep}"
 
-    def tap(self, *keys: str) -> None:
-        events = [{"kind": "keyboard", "inputs": [k], "transition": "tap"}
-                  for k in keys]
+    def input(self, events: list[dict]) -> None:
+        """Apply REST input events (keyboard press / release / tap)."""
         for i in range(0, len(events), 32):        # API limit: 64 events
             rep = json.loads(_curl(self.base, "/v1/machine:input",
                                    json_body={"events": events[i:i + 32]}))
             assert not rep.get("errors"), f"machine:input: {rep}"
+
+    def tap(self, *keys: str) -> None:
+        self.input([{"kind": "keyboard", "inputs": [k], "transition": "tap"}
+                    for k in keys])
 
 
 def keys_for(text: str) -> list[str]:
@@ -335,6 +349,153 @@ def wait_log_count(server: tc.LocalSshd, needle: str, n: int,
     raise AssertionError(f"timeout waiting for #{n + 1} {needle!r}; log tail:\n{log[-1500:]}")
 
 
+# ---------------------------------------------------------------------------
+# REU scrollback on the real machine (C= + CRSR view)
+# ---------------------------------------------------------------------------
+def _sb_reg16(dev: C64U, labels: dict[str, int], name: str) -> int:
+    b = dev.readmem(labels[name], 2)
+    return b[0] | (b[1] << 8)
+
+
+def _sb_nums(rows: list[str]) -> list[int]:
+    """The 1-2 digit line numbers among screen rows (seq output `1`..`60`;
+    a 3-digit remainder like a wrapped `echo hello123` -> `123` is not a
+    line number)."""
+    return [int(r) for r in rows if r.strip().isdigit() and len(r.strip()) <= 2]
+
+
+def sb_combo(dev: C64U, shift: bool) -> None:
+    """Press C= (+ left_shift) + CRSR down on the C64U over the REST input
+    API.  The modifier(s) are held with `press`, CRSR down is tapped and
+    then the modifier(s) released: the client scans the keyboard matrix one
+    column at a time, so the modifiers must already be down at the scan
+    that sees the new CRSR edge (a single `tap` of all three keys could read
+    column 0 before columns 1/7)."""
+    mods = ["commodore", "left_shift"] if shift else ["commodore"]
+    dev.input([{"kind": "keyboard", "inputs": mods, "transition": "press"}])
+    time.sleep(0.3)
+    dev.tap("cursor_up_down")
+    time.sleep(0.4)
+    dev.input([{"kind": "keyboard", "inputs": mods, "transition": "release"}])
+    time.sleep(0.5)
+
+
+def wait_sb(dev: C64U, labels: dict[str, int], what: str, pred,
+            timeout: float = 15.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if pred():
+            return
+        time.sleep(0.15)
+    raise AssertionError(f"timeout waiting for {what} (sb_last="
+                         f"{dev.readmem(labels['sb_last'], 1)[0]} sb_cnt="
+                         f"{_sb_reg16(dev, labels, 'sb_cnt')} sb_q="
+                         f"{_sb_reg16(dev, labels, 'sb_q')} sb_mode="
+                         f"{dev.readmem(labels['sb_mode'], 1)[0]}):\n"
+                         + screen_text(dev, labels))
+
+
+def check_scrollback(dev: C64U, labels: dict[str, int], cols: int,
+                     session_bar: str, scrollbar: str, t0: float) -> None:
+    """Real-hardware REU scrollback in the live shell (C=+CRSR view).
+
+    Runs `seq 1 60`: ~40 lines scroll off (the login notice, the earlier
+    command lines and the first lines of output) and are captured in the
+    REU ring; C=+SHIFT+CRSR opens the 24 lines above the live screen
+    (14..37), pages back (clamped at the oldest page: lines 1..N),
+    C=+CRSR returns to the newest page and then leaves the view to the
+    live screen, C=+CRSR alone opens the view from live, and RUN/STOP
+    leaves it."""
+    sb_last = dev.readmem(labels["sb_last"], 1)[0]
+    assert sb_last == 63, f"sb_last={sb_last}, want 63 (64-bank REU ring cap)"
+    _, rows = screen(dev, labels)
+    assert rows[0] == session_bar, f"session bar missing: {rows[0]!r}"
+    live_col = dev.readmem(labels["t_col"], 1)[0]
+
+    for k in keys_for("seq 1 60\n"):
+        dev.tap(k)
+        time.sleep(0.35)
+    wait_sb(dev, labels, "seq 1 60 output + ring capture",
+            lambda: (_sb_reg16(dev, labels, "sb_cnt") >= 37
+                     and screen(dev, labels)[1][23] == "60" and
+                     dev.readmem(labels["sb_mode"], 1)[0] == 0), timeout=60)
+    cnt = _sb_reg16(dev, labels, "sb_cnt")
+    _, rows = screen(dev, labels)
+    assert rows[0] == session_bar, f"session bar missing: {rows[0]!r}"
+    assert rows[23] == "60", f"live row 23 {rows[23]!r} != '60'"
+    print(f"  PASS {cols}-col REU scrollback: seq 1 60 -> {cnt} lines captured "
+          f"in the REU ring (sb_last=63) ({time.time() - t0:.1f}s)")
+
+    # open: C= + SHIFT + CRSR down -> 24 lines above the live screen
+    sb_combo(dev, True)
+    wait_sb(dev, labels, "scrollback view to open",
+            lambda: dev.readmem(labels["sb_mode"], 1)[0] == 1)
+    assert _sb_reg16(dev, labels, "sb_q") == 24
+    assert dev.readmem(labels["t_col"], 1)[0] == 0xFF, \
+        "live cursor must be hidden in the view"
+    _, rows = screen(dev, labels)
+    assert rows[0] == scrollbar, f"view bar {rows[0]!r} != {scrollbar!r}"
+    view = _sb_nums(rows[1:25])
+    assert len(view) == 24, "view rows are not 24 numbers:\n" + "\n".join(rows)
+    assert view == list(range(view[0], view[0] + 24)), view
+    assert view[-1] == 37, f"newest page should end at 37: {view}"
+    print(f"  PASS {cols}-col scrollback view: C=+SHIFT+CRSR opens "
+          f"{view[0]}..{view[-1]}, bar {scrollbar!r} ({time.time() - t0:.1f}s)")
+
+    # page back: clamped at the oldest page (lines 1..22)
+    sb_combo(dev, True)
+    wait_sb(dev, labels, "oldest page (sb_q clamped to sb_cnt)",
+            lambda: _sb_reg16(dev, labels, "sb_q") == cnt)
+    _, rows = screen(dev, labels)
+    assert rows[0] == scrollbar, repr(rows[0])
+    old = _sb_nums(rows[1:25])
+    # the first page starts with the non-numbered rows (login notice, the
+    # command lines) followed by output lines 1..N
+    assert old and old[0] == 1 and old == list(range(1, len(old) + 1)) \
+        and 18 <= len(old) <= 22, "oldest page:\n" + "\n".join(rows)
+    assert any("seq 1 60" in r for r in rows), \
+        "oldest page lost the command line:\n" + "\n".join(rows)
+    print(f"  PASS {cols}-col scrollback: page back shows the oldest page "
+          f"(lines 1..{old[-1]}, clamped at sb_cnt={cnt})")
+
+    sb_combo(dev, True)
+    time.sleep(0.5)
+    assert screen(dev, labels)[1] == rows, "page back past the oldest line moved the view"
+    assert _sb_reg16(dev, labels, "sb_q") == cnt
+
+    # page forward: newest page again (14..37), then live
+    sb_combo(dev, False)
+    wait_sb(dev, labels, "page forward to the newest page",
+            lambda: _sb_reg16(dev, labels, "sb_q") == 24)
+    _, rows = screen(dev, labels)
+    assert rows[0] == scrollbar and rows[1] == "14" and rows[24] == "37", \
+        "\n".join(rows)
+    sb_combo(dev, False)
+    wait_sb(dev, labels, "page forward to live",
+            lambda: dev.readmem(labels["sb_mode"], 1)[0] == 0)
+    _, rows = screen(dev, labels)
+    assert rows[0] == session_bar, repr(rows[0])
+    assert rows[1] == "38" and rows[23] == "60", \
+        "live screen not restored:\n" + "\n".join(rows)
+    assert dev.readmem(labels["t_col"], 1)[0] == live_col, \
+        "live cursor not restored"
+    print(f"  PASS {cols}-col scrollback: page forward -> newest page -> live "
+          f"(14..37 then 38..60)")
+
+    # C= + CRSR (no shift) also opens the view from live; RUN/STOP leaves
+    sb_combo(dev, False)
+    wait_sb(dev, labels, "view opened by C=+CRSR",
+            lambda: dev.readmem(labels["sb_mode"], 1)[0] == 1)
+    assert _sb_reg16(dev, labels, "sb_q") == 24
+    dev.tap("run_stop")
+    wait_sb(dev, labels, "RUN/STOP to leave the view",
+            lambda: dev.readmem(labels["sb_mode"], 1)[0] == 0)
+    rows = screen(dev, labels)[1]
+    assert rows[0] == session_bar and rows[23] == "60", "\n".join(rows)
+    print(f"  PASS {cols}-col scrollback: C=+CRSR opens, RUN/STOP leaves "
+          f"({time.time() - t0:.1f}s)")
+
+
 def shell_echo(dev: C64U, labels: dict[str, int],
                t0: float, cols: int) -> None:
     """At the TOFU prompt: accept, wait for the shell, run `echo hello123`."""
@@ -470,6 +631,7 @@ def main() -> int:
         shell_echo(dev, labels, t0, 40)
         wait_log_count(server, "Accepted publickey", 0)
         print("  PASS 40-col build: sshd log Accepted publickey")
+        check_scrollback(dev, labels, 40, tc.SESSION_BAR, tc.SCROLLBAR, t0)
 
         # ---------------- 80x25 monochrome build ---------------------
         labels = dict(tc.parse_labels(lbl80))
@@ -530,6 +692,7 @@ def main() -> int:
         shell_echo(dev, labels, t1, 80)
         wait_log_count(server80, "Accepted publickey", 0)
         print("  PASS 80-col build: sshd log Accepted publickey")
+        check_scrollback(dev, labels, 80, tc.SESSION_BAR80, tc.SCROLLBAR80, t1)
 
         # ---------------- password login (the user-facing flow) --------
         # MockSshd sends the OpenSSH 10.6 hostkeys-00 GLOBAL_REQUEST (~2 KB)
@@ -633,6 +796,42 @@ def main() -> int:
             assert b"hi\r" in mock.shell_rx, mock.shell_rx
             print(f"  PASS password-authenticated channel data on the real "
                   f"C64U ({time.time() - t2:.1f}s)")
+            assert mock.error is None, f"mock server error: {mock.error!r}"
+
+            # REU scrollback with deterministic mock output: push 60 lines;
+            # the live screen's last 23 rows become L038..L060; C=+SHIFT+CRSR
+            # opens the 24 lines above (L014..L037); output pushed while the
+            # view is open (PUSHED) closes the view and lands on the live
+            # screen (sb_feed).
+            cnt0 = _sb_reg16(dev, labels, "sb_cnt")
+            mock.push(b"".join(b"L%03d\r\n" % i for i in range(1, 61)))
+            wait_for(dev, labels, "L060", timeout=60)
+            wait_sb(dev, labels, "60 pushed lines captured", lambda: (
+                _sb_reg16(dev, labels, "sb_cnt") >= cnt0 + 37
+                and dev.readmem(labels["sb_mode"], 1)[0] == 0))
+            _, rows = screen(dev, labels)
+            assert rows[0] == tc.SESSION_BAR, repr(rows[0])
+            assert rows[1] == "L038" and rows[23] == "L060" and rows[24] == "", \
+                "\n".join(rows)
+            cnt1 = _sb_reg16(dev, labels, "sb_cnt")
+            sb_combo(dev, True)
+            wait_sb(dev, labels, "view over the pushed lines",
+                    lambda: dev.readmem(labels["sb_mode"], 1)[0] == 1)
+            _, rows = screen(dev, labels)
+            assert rows[0] == tc.SCROLLBAR, repr(rows[0])
+            assert rows[1] == "L014" and rows[24] == "L037", "\n".join(rows)
+            mock.push(b"PUSHED\r\n")
+            wait_sb(dev, labels, "pushed output to close the view", lambda: (
+                dev.readmem(labels["sb_mode"], 1)[0] == 0
+                and screen(dev, labels)[1][23] == "PUSHED"))
+            _, rows = screen(dev, labels)
+            assert rows[0] == tc.SESSION_BAR, repr(rows[0])
+            assert rows[1] == "L039" and rows[22] == "L060", "\n".join(rows)
+            assert rows[24] == "", repr(rows[24])
+            assert _sb_reg16(dev, labels, "sb_cnt") == cnt1 + 1
+            print(f"  PASS REU scrollback on the real C64U: 60 pushed lines -> "
+                  f"{cnt1 - cnt0} captured, view L014..L037, output while "
+                  f"viewing closes the view ({time.time() - t2:.1f}s)")
             assert mock.error is None, f"mock server error: {mock.error!r}"
         finally:
             mock.stop()

@@ -87,7 +87,13 @@ UCI_CMD_SOCKET_READ  = $10
 UCI_CMD_SOCKET_WRITE = $11
 UCI_CMD_GET_RANDOM   = $20
 
-UCI_READ_CHUNK       = 512
+; Bytes requested per UCI SOCKET_READ and the size of resp_buf's data area
+; (resp_buf = 2-byte length prefix + 256 + slack).  The 80-column build needs
+; the 256 bytes of BSS more than the read chunk: at 64 MHz turbo one extra UCI
+; transaction per 256 bytes is free, while the freed BANK space is what lets
+; the scrollback code fit.
+UCI_READ_CHUNK       = 256
+RESP_BUF_SIZE        = UCI_READ_CHUNK + 8   ; 2-byte count + slack, mirrored in client_buffers.s
 UCI_TIMEOUT_TENTHS   = 250    ; 25 s wall clock (OPEN_TCP DNS can be slow)
 WRITE_CHUNK          = 128
 
@@ -553,7 +559,8 @@ net_write:
     rts
 
 ; ---------------------------------------------------------------------------
-; net_poll: one UCI READ_SOCKET transaction (512 bytes max) into resp_buf.
+; net_poll: one UCI READ_SOCKET transaction (UCI_READ_CHUNK = 256 bytes
+; max) into resp_buf.
 ;   out: A = NET_OK (net_len bytes at resp_buf+2, net_pos=0)
 ;             NET_NODATA / NET_EOF / NET_ERR
 ;   resp_buf is preserved across other UCI commands (they use uci_buf), so
@@ -579,9 +586,9 @@ net_poll:
     sta cz_p0
     lda #>resp_buf
     sta cz_p0+1
-    lda #<520
+    lda #<RESP_BUF_SIZE
     sta cz_p1
-    lda #>520
+    lda #>RESP_BUF_SIZE
     sta cz_p1+1
     jsr uci_xact_entry
     bcc @x1
@@ -638,9 +645,9 @@ net_poll:
     lda net_rtmp+1
     sta net_len+1
 @min_ok:
-    ; clamp to 512
+    ; clamp to UCI_READ_CHUNK (256)
     lda net_len+1
-    cmp #$02
+    cmp #>UCI_READ_CHUNK
     bcc @cap_ok
     bne @cap
     lda net_len
@@ -648,7 +655,7 @@ net_poll:
 @cap:
     lda #0
     sta net_len
-    lda #2
+    lda #>UCI_READ_CHUNK
     sta net_len+1
 @cap_ok:
     lda net_len

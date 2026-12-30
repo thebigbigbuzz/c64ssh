@@ -394,10 +394,17 @@ r_namelist_has:
     rts
 
 ; --- r_mpint32: parse SSH mpint into 32-byte big-endian at (mp_dst) ----------
-; Accepts canonical non-negative integers that fit in 32 bytes:
-;   len 33 with first byte 0x00 and next byte bit 7 set -> 32 bytes
-;   len 1..32 with first byte nonzero and bit 7 clear -> left-padded to 32
-; Rejects zero (len 0), negative, oversized and non-canonical encodings.
+; Accepts canonical non-negative integers that fit in 32 bytes.  RFC 4251
+; section 5: an mpint is the shortest big-endian two's-complement form, so
+;   len 1..32, first byte nonzero and bit 7 clear  -> the bytes are the
+;                                                     magnitude, left-padded
+;     (this includes a 31-byte magnitude whose top bit is clear)
+;   len 2..33, first byte 0x00 and second byte bit 7 set -> the 0x00 is the
+;     sign byte of a positive value; strip it and left-pad the magnitude
+;     (len 33 = 32-byte magnitude like a host-key r >= 2^255; len 32 = a
+;     31-byte magnitude with its top bit set: 00 a4 68 ... is canonical)
+; Rejects zero (len 0, or len 1 with 0x00), negative (bit 7 set without a
+; sign byte), oversized and non-canonical leading zeros.
 ; C=0 ok, C=1 rejected.
 r_mpint32:
     jsr r_str
@@ -409,18 +416,37 @@ r_mpint32:
 :   lda strl
     bne :+
     jmp @fail                ; zero value / empty
-:   cmp #33
-    beq @prefixed
+:   cmp #34
     bcc :+
-    jmp @fail                ; > 33
-:   ; len 1..32
-    ldy #0
+    jmp @fail                ; > 33 bytes: does not fit in 32
+:   ldy #0
     lda (strp),y
-    bpl :+
-    jmp @fail                ; negative
-:   cmp #0
+    beq @sign_byte
+    bmi @neg
+    jmp @have_mag             ; magnitude = the whole string (1..32)
+@neg:
+    jmp @fail                ; negative (bit 7 set, no 0x00 sign byte)
+@sign_byte:
+    ; leading 0x00: only canonical as the sign byte of a positive value
+    lda strl
+    cmp #2
+    bcs :+
+    jmp @fail                ; len 1 with 0x00 = value 0
+:   iny
+    lda (strp),y
+    bmi :+
+    jmp @fail                ; 0x00 before a byte with bit 7 clear: non-canonical
+:   ; strip the sign byte: magnitude = len-1 bytes (1..32), first byte bit 7 set
+    inc strp
     bne :+
-    jmp @fail                ; non-canonical leading zero (covers len 1 zero)
+    inc strp+1
+:   dec strl
+@have_mag:
+    ; magnitude length must be 1..32 (33 non-prefixed bytes never fit)
+    lda strl
+    cmp #33
+    bcc :+
+    jmp @fail
 :
     ; zero-fill mp_dst[0 .. 32-len)
     lda #32
@@ -458,34 +484,6 @@ r_mpint32:
     sta srcp
     lda strp+1
     sta srcp+1
-    jsr mem_copy
-    clc
-    rts
-@prefixed:
-    ldy #0
-    lda (strp),y
-    beq :+
-    jmp @fail
-:   iny
-    lda (strp),y
-    bmi @copy32
-    jmp @fail
-@copy32:
-    lda strp
-    clc
-    adc #1
-    sta srcp
-    lda strp+1
-    adc #0
-    sta srcp+1
-    lda mp_dst
-    sta dstp
-    lda mp_dst+1
-    sta dstp+1
-    lda #32
-    sta len16
-    lda #0
-    sta len16+1
     jsr mem_copy
     clc
     rts

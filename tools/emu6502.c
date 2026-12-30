@@ -53,6 +53,10 @@
  *   --uci                 enable the mock UCI device at $DF1C-$DF1F
  *   --no-reu              REU disabled, like a default C64U ($DF00-$DF0A read
  *                         $FF and ignore writes; the client must detect it)
+ *   --reu-banks N         REU size in 64 KB banks (1..256, default 256 =
+ *                         16 MB, the C64U maximum); addresses above the size
+ *                         alias modulo N*64 KB, like the C64U's REU Size
+ *                         setting (e.g. --reu-banks 32 = 2 MB)
  *   --no-turbo            Turbo Control Off/Manual, like a default C64U
  *                         ($D031 reads $FF and ignores writes)
  *   --charrom FILE        4 KB C64 character ROM image for char-mode frames
@@ -100,6 +104,7 @@ static uint8_t reu_regs[16];
 static uint8_t reu_shadow[16]; /* reload copies of $DF02-$DF08 (autoload) */
 static uint8_t reu_status;
 static int reu_on = 1;   /* --no-reu: emulate RAM Expansion Unit = Disabled */
+static int reu_banks = 256; /* --reu-banks: physical REU size in 64 KB banks */
 static int turbo_on = 1; /* --no-turbo: emulate Turbo Control = Off/Manual */
 static int halted;
 
@@ -148,9 +153,10 @@ static void reu_dma(int stash) {
     int fix_reu = (reu_regs[0x0A] & 0x40) != 0;
     if (reu_alloc() != 0)
         exit(3);
+    uint32_t rmask = (uint32_t)reu_banks * 65536u - 1u;
     for (uint32_t i = 0; i < len; i++) {
         uint16_t c = fix_c64 ? c64 : (uint16_t)(c64 + i);
-        uint32_t r = fix_reu ? (ra & 0xFFFFFF) : ((ra + i) & 0xFFFFFF);
+        uint32_t r = (fix_reu ? (ra & 0xFFFFFF) : ((ra + i) & 0xFFFFFF)) & rmask;
         if (stash)
             reu[r] = mem[c];
         else
@@ -1496,6 +1502,13 @@ int main(int argc, char **argv) {
             uci_on = 1;
         } else if (!strcmp(argv[i], "--no-reu")) {
             reu_on = 0;
+        } else if (!strcmp(argv[i], "--reu-banks") && i + 1 < argc) {
+            long nb = strtol(argv[++i], NULL, 0);
+            if (nb < 1 || nb > 256) {
+                fprintf(stderr, "bad --reu-banks (1..256)\n");
+                return 2;
+            }
+            reu_banks = (int)nb;
         } else if (!strcmp(argv[i], "--no-turbo")) {
             turbo_on = 0;
         } else if (!strcmp(argv[i], "--charrom") && i + 1 < argc) {

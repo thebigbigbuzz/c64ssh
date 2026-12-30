@@ -60,7 +60,7 @@ ATTR_REV   = 1
 ATTR_BOLD  = 2
 ATTR_UNDER = 4
 
-.segment "APP"
+.segment "BSS_APP"
 r_base:  .res 2
 r_row:   .res 1
 r_col:   .res 1

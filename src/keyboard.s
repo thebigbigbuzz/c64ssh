@@ -31,6 +31,7 @@
 .import kbd_cur, kbd_prev, kbd_repeat_idx, kbd_repeat_ticks, kbd_hold_idx
 .import kbd_last_tod, kbd_ctrl, kbd_shift, kbd_q, kbd_qlen
 .importzp cz_a, cz_b, cz_c, cz_d, cz_p0, cz_cur
+.importzp sb_key
 
 .export kbd_init, kbd_scan, kbd_get, kbd_wait_ascii, kbd_disc
 
@@ -57,8 +58,10 @@ K_ESC   = $8E
 K_INS   = $8F
 K_DISC  = $90
 K_CLS   = $91
+K_SBUP  = $92         ; C= + SHIFT + CRSR: scrollback page back
+K_SBDN  = $93         ; C= + CRSR: scrollback page forward / exit view
 
-.segment "APP"
+.segment "BSS_APP"
 kbd_disc: .res 1
 kbd_n:    .res 1
 
@@ -119,12 +122,19 @@ kbd_push_cstr:
 ; ---------------------------------------------------------------------------
 kbd_code_idx:
     tax
-    ; C= + RUN/STOP = disconnect from the session (index 63 = col7 bit7)
-    cpx #63
-    bne @normal
     lda kbd_ctrl
     and #$20              ; C= held?
     beq @normal
+    cpx #63               ; C= + RUN/STOP = disconnect (index 63 = col7 bit7)
+    beq @disc
+    cpx #7                ; C= + CRSR (index 7 = col0 bit7) = scrollback
+    bne @normal
+    lda #K_SBUP           ; SHIFT = page back (older), else page forward
+    ldy kbd_shift
+    bne @r
+    lda #K_SBDN
+@r: rts
+@disc:
     lda #K_DISC
     rts
 @normal:
@@ -178,6 +188,8 @@ kbd_emit_idx:
 @special:
     cmp #K_DISC
     beq @disc
+    cmp #K_SBUP
+    bcs @sbkey
     sec
     sbc #$80
     asl a
@@ -187,6 +199,11 @@ kbd_emit_idx:
     lda kbd_specials+1,x
     sta cz_p0+1
     jmp kbd_push_cstr
+@sbkey:
+    sec
+    sbc #$91              ; K_SBUP -> 1, K_SBDN -> 2
+    sta sb_key
+    rts
 @disc:
     lda #1
     sta kbd_disc

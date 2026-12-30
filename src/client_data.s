@@ -77,7 +77,12 @@
 ;   req_len       1600  2
 ; ===========================================================================
 
-.segment "APP"
+; Persistent buffers live in BSS_APP (RAM after the crypto union) instead of
+; in BANK: they are zero-initialised at boot either way, and the file-resident
+; BANK space they free is needed for the scrollback module - especially in
+; the 80-column build, whose BSS tail is 1200 bytes smaller.  tx_buf stays in
+; APP (BANK) in the 80-column build because its BSS tail has no room left.
+.segment "BSS_APP"
 
 ; rx_pkt (client_buffers.s) is the last BSS item and must sit immediately
 ; before BSS_UNION: after authentication the union is dead and transport_recv
@@ -86,8 +91,6 @@
 .assert union_base = rx_pkt + 1472, lderror, "rx_pkt must be contiguous with BSS_UNION"
 
 ; --- persistent across phases -----------------------------------------------
-; (no alignment padding: APP starts right after RODATA and the 6502 does not
-; need aligned operands; removing the .align 32 frees 25 bytes in BANK)
 session_id:      .res 32
 ; Production needs only KDF C (client->server) and D (server->client).
 ; The standalone crypto harness uses ssh_data.s and still checks all A..F.
@@ -98,6 +101,11 @@ pubkey_blob_len: .res 2
 ; per-boot state, and moving them out of APP freed 96 bytes in the full BANK.
 kex_flags:       .res 1
 kex_err:         .res 1
+.ifdef BUILD40
+.segment "BSS_APP"
+.else
+.segment "APP"            ; 80-column build: BSS tail too small for tx_buf
+.endif
 tx_buf:          .res 320
 
 ; uci_buf aliases tx_buf: every UCI command that reads a response into

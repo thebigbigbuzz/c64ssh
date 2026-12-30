@@ -60,7 +60,7 @@ RX_MAX_PLEN_BIG = 3040    ; post-auth limit: rx_pkt (1472) grows physically
                           ; hostkeys-00@openssh.com GLOBAL_REQUEST OpenSSH 10.6
                           ; sends right after USERAUTH_SUCCESS (~2 KB).
 
-.segment "APP"
+.segment "BSS_APP"
 ts_ptr:  .res 2
 ts_len:  .res 2
 

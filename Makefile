@@ -93,7 +93,7 @@ EMU        := $(BUILD)/emu6502
 CLIENT_SRCS_FULL := c64ssh ssh_transport terminal render keyboard client_data \
                     client_buffers client_zp chacha_zp ssh_net hwcheck \
                     reu_cache hostkeys amber ssh_cipher ssh_kex ssh_pubkey \
-                    ssh_wire ssh_strings login ssh_zp
+                    ssh_wire ssh_strings login ssh_zp scrollback
 CLIENT_SRCS_40   := $(filter-out amber,$(CLIENT_SRCS_FULL))
 # Link order matters: c64ssh.o first so BOOT lands at $0801 (BASIC SYS 2061).
 CLIENT40_OBJS := $(addprefix $(BUILD)/40/,$(addsuffix .o,$(CLIENT_SRCS_40)))
