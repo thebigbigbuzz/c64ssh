@@ -123,6 +123,11 @@
 > signatures with a nonce chosen per mpint width); the pre-fix parser fails
 > `r32z` and `s32z` with `kex_err = 7`.
 >
+> **Public, PII-free re-release (v0.4.11):** version string only; repository
+> history rewritten to drop LAN addresses / account name / host-key
+> fingerprint, history pushed, immutable-release tag names `v0.4.5` …
+> `v0.4.10` replaced by the fresh tag `v0.4.11`.
+
 > Real C64 Ultimate hardware validation of the display, login form, VIC bitmap,
 > REU cache reset behaviour, KEX/TOFU/auth/shell, password login, session
 > command bar and REU scrollback has been performed on the device at

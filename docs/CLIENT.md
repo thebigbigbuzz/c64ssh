@@ -637,6 +637,16 @@ Three changes fixed the "hanging on authentication" report:
   2 KB packet) can exceed the 60 s **emulated** receive idle timeout (~0.5 s
   wall in `build/emu6502`), which looks like a handshake failure but is the
   idle timer doing its job.
+- **Public re-release (0.4.11)**: no functional change — version string only
+  (`SSH-2.0-C64U_SSH_0.4.11`, title bar).  The repository history was
+  rewritten so the LAN addresses, the workstation account name, the unit
+  hostname and a host-key fingerprint no longer appear anywhere in the tree,
+  commit messages, tag messages or release notes (placeholders `c64u.local`,
+  `server.local`, `workstation.local`, `user`, `C64-Ultimate-XXXXXX`,
+  `SHA256:<redacted>`).  GitHub immutable releases permanently reserve the
+  tag names `v0.4.5` … `v0.4.10` once their releases are deleted, so those
+  six release pages were removed together with the old tags and the
+  confirmed-working v0.4.10 build is republished as **v0.4.11**.
 
 ## 4. Display profiles and the amber CRT option
 

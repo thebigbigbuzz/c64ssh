@@ -579,7 +579,7 @@ sf_blo:     .byte <srv_host, <srv_port, <auth_user, <lg_pass
 sf_bhi:     .byte >srv_host, >srv_port, >auth_user, >lg_pass
 sf_max:     .byte HOST_MAX, PORT_MAX, USER_MAX, PASS_MAX+$80
 
-s_lg_title: .byte $0D, $0A, "  C64SSH 0.4.10 - C64 Ultimate SSH", 0
+s_lg_title: .byte $0D, $0A, "  C64SSH 0.4.11 - C64 Ultimate SSH", 0
 s_lg_help:  .byte $0D, $0A, $0D, $0A
             .byte " UP/DN field  DEL erase", $0D, $0A
             .byte " RETURN connect", $0D, $0A, 0

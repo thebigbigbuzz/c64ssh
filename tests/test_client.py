@@ -1944,7 +1944,7 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.10 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.11 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
@@ -1957,7 +1957,7 @@ def test_login_ui() -> None:
         r_help = next(i for i, ln in enumerate(rows) if "UP/DN field" in ln)
         r_conn = next(i for i, ln in enumerate(rows) if "RETURN connect" in ln)
         r_host = next(i for i, ln in enumerate(rows) if ln.lstrip().startswith("Host:"))
-        r_title = next(i for i, ln in enumerate(rows) if "C64SSH 0.4.10" in ln)
+        r_title = next(i for i, ln in enumerate(rows) if "C64SSH 0.4.11" in ln)
         assert r_title < r_help < r_conn < r_host, \
             f"commands must be at the top of the login form:\n{raw}"
         for gone in ("Auth:", "5 = Connection settings", "Select display profile",

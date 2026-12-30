@@ -252,6 +252,13 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   nonce chosen so r / low-s has each canonical mpint width (31 bytes, the
   32-byte `0x00`-sign form, the 33-byte form); the pre-fix parser fails the
   two `*32z` cases with `kex_err = 7`.
+  v0.4.11 is a **public, PII-free re-release** of the v0.4.10 build: no
+  functional change (only the version string).  The repository history was
+  rewritten so LAN addresses, the workstation account name and a host-key
+  fingerprint no longer appear (placeholders `c64u.local`, `server.local`,
+  `workstation.local`, `user`); GitHub's immutable-release tag names
+  `v0.4.5` … `v0.4.10` are permanently reserved once deleted, so the
+  confirmed-working build is republished under the fresh tag `v0.4.11`.
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a
