@@ -33,10 +33,9 @@ licences:
   `vendor/crypto/nistcurves-p256-comb-onchip.a`, `nistcurves.inc`, and
   `nistcurves_sqtab_base.inc` (`make lib-p256-comb-onchip` with
   `LIB_NO_BARE_EXPORTS=1`). **Provenance note:** the upstream repository at
-  this commit contains no LICENSE file; no licence grant is asserted here.
-  The project is the work of JC-000 and was used on the same terms as its
-  sibling libraries; resolve licensing with the upstream author before
-  redistribution beyond this workspace.
+  this commit contains no LICENSE file. No licence grant is asserted or
+  inferred from its sibling libraries. Redistribution permission should be
+  confirmed with the upstream author.
 - **JC-000/c64-ChaCha20-Poly1305** (<https://github.com/JC-000/c64-ChaCha20-Poly1305>),
   pinned at commit `d99f832c310890370c5895ae79495e35c18f954c` (the compact
   profile) — **MIT License**. The licence text is in

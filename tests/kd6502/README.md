@@ -19,4 +19,6 @@ C64SSH client PRG.
 
 `tests/test_emu6502.py` runs the binary under `build/emu6502` with
 `--load 0 --trap 0x3469` and checks that execution stops at the success trap.
-If the `.bin` is ever removed, the test re-downloads the pinned file.
+If the `.bin` is removed, the test attempts to download the pinned file and
+fails if it cannot be obtained. A checksum mismatch also fails the test; a
+missing fixture is never treated as a successful skip.

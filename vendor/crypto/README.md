@@ -38,8 +38,9 @@ licence file at the pinned commit — see `THIRD-PARTY-NOTICES.md`.
   c64-lib-contract libraries are linked together.
 - **On-chip profile.** The archives use on-chip multiply generators, which
   avoid REU DMA for field multiplication and scale with C64U turbo speed.
-  The only REU use is the P-256 Lim-Lee comb table in REU bank 2, built by
-  `ec_precompute_256` at boot.
+  The P-256 Lim-Lee comb table occupies REU bank 2 and is built by
+  `ec_precompute_256` on a cache miss; the full client separately uses REU for
+  known-host records and scrollback.
 
 ## Rebuilding
 

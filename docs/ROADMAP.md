@@ -1,20 +1,46 @@
-# Roadmap and next steps
+# Roadmap
 
-1. **Hardware checks still open on `build/c64ssh40.prg` / `build/c64ssh80.prg`**:
-   enable Command Interface, the RAM Expansion Unit (RAM & ROMs) and Turbo
-   Control = C64U Turbo Registers (64 MHz), connect to an OpenSSH server,
-   confirm the TOFU fingerprint matches `ssh-keygen -lf`, public-key login,
-   interactive typing and 40-column colour / 80-column monochrome legibility
-   over HDMI, the amber palette override (`3`) and restore, and measure the
-   on-hardware timings (cold P-256 table build ≈ 32 s at 64 MHz, cached rebuild
-   avoidance, KEX, per-keystroke latency). Verify cache survival over a real
-   C64U reset and a full power cycle.
-2. Known-host table holds 16 `(host, port, key)` slots in REU bank 3
-   (accepted keys skip the TOFU prompt and a changed key warns). A
-   `known_hosts` import or more slots would be a natural extension.
-3. Optional protocol width: rekeying, Ed25519/RSA host and user keys,
-   `known_hosts` import, or keyboard-interactive auth (scrollback is done,
-   REU ring up to 3.75 MB, and IL/DL landed in v0.4.13).
-4. Run `m0_uci.prg` on hardware as well if a standalone UCI timing check is
-   wanted (real DNS/TCP timing, FPGA fence timing, READ_SOCKET 40 ms empty
-   read, `GET_RANDOM`, UCI DOS, REU DMA).
+C64SSH v0.4.13 is a working client, not a complete xterm or general-purpose
+OpenSSH replacement. The items below are options for future work, not release
+commitments. Current limitations are listed in
+[CLIENT.md](CLIENT.md#9-known-limitations).
+
+## Protocol and security
+
+1. **Rekeying:** preserve the session and channel across a later KEXINIT, with
+   strict sequence-number and packet-state handling.
+2. **Broader server compatibility:** evaluate Ed25519 and RSA-SHA2 host-key
+   verification, balanced against the nearly full memory map.
+3. **Authentication options:** keyboard-interactive prompts and, if desired,
+   a supported UI for the retained public-key implementation.
+4. **Persistent host memory:** optional `known_hosts` import or file-backed
+   storage. The current sixteen REU records are volatile and use slot 0 as the
+   final eviction policy when full.
+5. **Entropy review:** make weak-fallback use visible and evaluate stronger
+   entropy/session hygiene without implying side-channel resistance.
+
+## Terminal and UX
+
+- Add alternate-screen handling, scroll regions and other xterm features only
+  with regression tests and a memory plan.
+- Consider `window-change` and terminal reflow; the current pty is fixed at
+  40×24 or 80×24.
+- Improve UTF-8/glyph coverage where common shell applications need it.
+- Measure sustained output, typing latency and long-session stability before
+  claiming the original performance targets.
+- Keep both PRGs linkable: some memory areas have only a few bytes free.
+
+## Hardware validation
+
+- Repeat the real-hardware harness on current firmware and across Ethernet and
+  Wi-Fi, PAL and NTSC where available.
+- Review 4×8 glyph legibility on physical HDMI displays and the amber palette
+  restore path.
+- Exercise sustained typing/output, disconnects at each stage and longer soak
+  sessions.
+- Check UCI `GET_RANDOM` independently on supported Wi-Fi firmware.
+- Confirm expected recovery after power-off: the REU cache and known-host
+  records are volatile, so the client must rebuild/re-prompt cleanly.
+
+The standalone M0 UCI spike can still be used for low-level timing experiments,
+but it is not a prerequisite for the current client.

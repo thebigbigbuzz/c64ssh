@@ -34,11 +34,11 @@ address, not a real host.
 
 ## What you get
 
-- **A real SSH-2 client**: encrypted login and an interactive shell on any
-  stock OpenSSH server.
+- **A real SSH-2 client**: encrypted login and an interactive shell on
+  OpenSSH servers that offer the supported algorithms.
 - **Safety on first contact**: the server's SHA-256 fingerprint is shown once
-  (trust on first use); accepted keys are remembered, and a changed key
-  triggers a loud warning.
+  (trust on first use); accepted keys are remembered in REU until power-off,
+  and a changed key triggers a loud warning.
 - **A friendly login form**: Host, Port, User and Password editable on the
   64 itself — no recompiling to try another server.
 - **A usable terminal**: colours, bold/reverse/underline, insert/delete
@@ -53,10 +53,10 @@ address, not a real host.
 ## What you need
 
 - A **Commodore 64 Ultimate** with Ethernet or Wi-Fi connected.
-- Four settings in the Ultimate menu (all off by default), saved with `Y`:
+- These Ultimate menu settings, saved with `Y`:
   1. **Command Interface** = Enabled — *C64 and Cartridge Settings*
-  2. **RAM Expansion Unit** = Enabled, size **512 KB or more** — *Memory &
-     ROMs* (4 MB+ gives the full scrollback ring)
+  2. **RAM Expansion Unit** = Enabled, size **256 KB minimum** — *Memory &
+     ROMs* (512 KB+ enables scrollback; 4 MB+ gives the full ring)
   3. **Turbo Control** = **C64U Turbo Registers** — *U64 Specific Settings*
      (the client runs at 64 MHz)
   4. Network connected.
@@ -77,8 +77,9 @@ address, not a real host.
    **Y**. Next time the same server is remembered.
 6. You are at a shell. `C=`+`RUN/STOP` disconnects when you are done.
 
-The first-ever connection may take ~45 s (a one-time crypto table is built
-and cached in the REU); after that a login is ~15–20 s.
+The first connection after power-off can take about a minute (a one-time
+crypto table is built and cached in the REU); after that a login is typically
+~15–20 s.
 
 ## Keys
 
@@ -91,31 +92,35 @@ and cached in the REU); after that a login is ~15–20 s.
 | | `C=`+`SHIFT`+`CRSR ↓` | open scrollback / page back |
 | | `C=`+`CRSR ↓` | page forward / close at the newest page |
 | | `RUN/STOP` | back to the live screen |
-| | `SHIFT`+`HOME` (80-col) | clear the screen |
+| | `SHIFT`+`HOME` | clear the terminal (shown in the 80-col command bar) |
 
 ## Server compatibility
 
-Works with a stock OpenSSH server — the client negotiates
-`curve25519-sha256` key exchange, `ecdsa-sha2-nistp256` host keys and
-`chacha20-poly1305@openssh.com` encryption, all OpenSSH defaults (tested
-against OpenSSH 10.6).
+The client negotiates `curve25519-sha256` key exchange,
+`ecdsa-sha2-nistp256` host keys and `chacha20-poly1305@openssh.com`
+encryption (tested against OpenSSH 10.6). A stock server with an enabled
+ECDSA host key normally needs no changes; a server offering only Ed25519 or
+RSA host keys is not compatible.
 
-If your server sets a very short `LoginGraceTime`, raise it to `600`: the
-64's handshake takes ~15 s and slow networks add up.
+If your server sets a very short `LoginGraceTime`, use the normal 120 seconds
+or more: the 64's warm-cache handshake takes ~15–20 s, and the first-connect
+fingerprint prompt also needs time.
 
 **Current limits:** password login in the UI (public-key code exists but is
 hidden for now); interactive shell only — no `exec`, sftp/scp, port
 forwarding or rekeying yet; ecdsa-sha2-nistp256 host keys only; IPv4 and a
-numeric port; a 64 MHz C64 Ultimate, not a 1 MHz machine.
+numeric port; a 64 MHz C64 Ultimate, not a 1 MHz machine. The terminal is a
+practical subset, not full xterm: no alternate-screen buffer or scroll
+regions, and only selected UTF-8 punctuation/prompt glyphs are translated.
 
 ## Troubleshooting
 
 | What you see | What to do |
 |---|---|
 | A **C64U Turbo Registers** hint on the form | Enable *Turbo Control = C64U Turbo Registers* in U64 Specific Settings and save with `Y`. |
-| **REU setup instructions** instead of a connection | Enable the *RAM Expansion Unit* (512 KB or more) in Memory & ROMs, save, and press RETURN again. |
+| **REU setup instructions** instead of a connection | Enable the *RAM Expansion Unit* (256 KB minimum; 512 KB+ for scrollback) in Memory & ROMs, save, and press RETURN again. |
 | **Closed during handshake.** / **Protocol error / link lost.** | Just press RETURN again — every attempt starts from a clean state. If it persists, check that the server offers the three algorithms above and that `LoginGraceTime` is not tiny. |
-| **Authentication failed.** | Wrong password (or user). Nothing is stored; retype and RETURN. |
+| **Authentication failed.** | Check the user/password, retype and press RETURN. Passwords are never written to disk. |
 | **WARNING: host key changed!** | The server presents a different key than the one you accepted. Verify it on the server before accepting — this is the warning that protects you. |
 | Scrollback does nothing | The REU needs at least 512 KB; at 256 KB the ring stays off. |
 | Everything is slow | Turbo is off. The client is built for 64 MHz. |
@@ -144,7 +149,7 @@ Klaus Dormann 6502 functional test and the real-hardware harness) are in
 | [docs/ROADMAP.md](docs/ROADMAP.md) | Next steps and open items |
 | [docs/CRYPTO-KEX-AUTH.md](docs/CRYPTO-KEX-AUTH.md) | Crypto / KEX / authentication design and verification |
 | [docs/M0.md](docs/M0.md), [docs/M0-UCI.md](docs/M0-UCI.md) | The original video and UCI feasibility spikes |
-| [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md) | The agreed software plan |
+| [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md) | Original design decisions, scope and milestone record |
 
 ## Licence
 
