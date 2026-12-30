@@ -1,5 +1,13 @@
 # C64SSH client — architecture, usage, and verification
 
+![40-column colour session](screenshots/session-40.png)
+![80-column amber session](screenshots/session-80-amber.png)
+
+*(Screens captured from a real C64 Ultimate by
+[../tools/screenshots.py](../tools/screenshots.py): the VIC-II hires bitmap
+and colour matrix read straight out of device RAM over the Ultimate REST
+API.  More in [../README.md](../README.md#screenshots).)*
+
 The C64SSH client is a native 6502 SSH-2 client for the **Commodore 64
 Ultimate (C64U)**, built as **two separate PRGs** so each display mode carries
 only the renderer, font and terminal grid it needs and the freed memory is

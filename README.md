@@ -10,7 +10,138 @@ display profiles built on the VIC-II hires bitmap mode:
 
 The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
 
-## Status
+<p>
+  <img src="docs/screenshots/session-40.png" width="49%" alt="40-column colour SSH session on a C64 Ultimate">
+  <img src="docs/screenshots/session-80-amber.png" width="49%" alt="80-column amber SSH session on a C64 Ultimate">
+</p>
+
+No PC or Raspberry Pi bridge: the 64 itself does the curve25519 key
+exchange, verifies the server's ECDSA signature, runs
+ChaCha20-Poly1305 transport encryption, emulates the terminal and drives
+the login — at 64 MHz, in 6502 assembly.
+
+## Screenshots
+
+Captured from a real C64 Ultimate: [tools/screenshots.py](tools/screenshots.py)
+drives the client on the machine over the Ultimate REST API and renders the
+VIC-II hires bitmap (`$2000`) and colour matrix (`$0400`) straight out of
+device RAM — pixel-exact, no camera.  The fingerprint shown is a throwaway
+test-server key; `192.0.2.10` is the RFC 5737 documentation address.
+
+| 40-column colour | 80-column monochrome |
+|---|---|
+| ![Login form](docs/screenshots/login-40.png) **Login form** — editable Host / Port / User / Password, key commands on top | ![Profile chooser](docs/screenshots/chooser-80.png) **Boot profile chooser** — `2` green, `3` amber, `4` white |
+| ![TOFU prompt](docs/screenshots/tofu-40.png) **TOFU host-key prompt** — SHA-256 fingerprint, remembered in REU | ![Amber login form](docs/screenshots/login-80-amber.png) **Amber login form** — real amber RGB via the UCI palette |
+| ![Colour session](docs/screenshots/session-40.png) **Session** — SGR colours, 256-colour/truecolour mapping, command bar in row 0 | ![Amber session](docs/screenshots/session-80-amber.png) **Amber session** — 80×25 mono, UTF-8 `❯` shown as `>` |
+| ![Scrollback](docs/screenshots/scrollback-40.png) **REU scrollback view** — paged with `C=+CRSR`, colours kept | |
+
+## Features
+
+**Protocol and crypto** (all on the 64, all assembly)
+
+- SSH-2 transport: `curve25519-sha256` (+ `@libssh.org` alias), strict KEX
+  (`kex-strict-c-v00@openssh.com`), RFC 4253 §7.1 `first_kex_packet_follows`,
+  KEXINIT guess handling, NEWKEYS, RFC 4253 KDF A–F.
+- Host key `ecdsa-sha2-nistp256` — the ECDSA signature is verified on-device
+  over the exchange hash (canonical mpint widths 31/32/33 handled).
+- Cipher `chacha20-poly1305@openssh.com` (length key / payload key,
+  sequence-number nonce, per-packet Poly1305).
+- X25519, P-256 ECDSA, SHA-256 and ChaCha20-Poly1305 from the vendored
+  c64-x25519 / c64-nist-curves / c64-sha2 / c64-ChaCha20-Poly1305 libraries,
+  each verified against dependency-free Python oracles.
+
+**Security**
+
+- TOFU: SHA-256 fingerprint prompt on first connect; accepted keys live in a
+  16-slot known-host table in REU bank 3; a changed key warns loudly.
+- Password authentication (typed, masked, RAM-only); public-key auth code is
+  linked and tested but deliberately hidden from the UI for now.
+- Entropy from SID voice-3 noise, plus UCI `GET_RANDOM` when available.
+
+**Terminal**
+
+- 40×25 full colour (16 fg × 16 bg per cell, 8×8 font) or 80×25 monochrome
+  (4×8 font; green / amber / white theme, per-character reverse).
+- SGR: 16 colours, bold, reverse, underline; 256-colour and truecolour
+  sequences quantised through a 256-entry ANSI→C64 table (40-col build).
+- ICH / DCH / ECH / IL / DL, ED / EL, save/restore cursor, deferred wrap,
+  DEC Special Graphics + Latin-1 glyphs, UTF-8 prompt arrows (`❯ › → ➜` …)
+  rendered as `>`, OSC/DCS/private queries swallowed, DA1 answered
+  (`ESC[?1;2c`) so fish 4.x starts without its 10 s warning.
+
+**Session**
+
+- Reverse-video command bar in grid row 0 (outside the scrolling area):
+  `C=+RUN/STOP` disconnects, `C=+CRSR` scrolls, 80-col adds `SHIFT+HOME` clear.
+- **REU scrollback**: every line scrolled off the top is captured into an REU
+  ring — up to 3.75 MB (60 banks): ~32,760 lines 40-col / ~24,540 lines 80-col
+  on a 4 MB REU.  `C=+SHIFT+CRSR` opens the 24-line pager and pages back,
+  `C=+CRSR` pages forward, `RUN/STOP` returns to live; new output closes the
+  view so a prompt is never missed.
+
+**Hardware integration**
+
+- Networking through the Ultimate Command Interface (UCI) network target;
+  amber theme through the UCI Control target palette (`FF B0 00`).
+- REU: P-256 Lim-Lee comb table cache (16 KB + SHA-256-checked header, bank
+  2) — the ~32 s table build happens once, not per login.
+- Self-checks: missing 64 MHz turbo shows a hint; a disabled REU stops with
+  the exact menu steps instead of failing inside KEX.
+
+## Quick start
+
+1. Download `c64ssh40.prg` / `c64ssh80.prg` from
+   [Releases](https://github.com/thebigbigbuzz/c64ssh/releases) (or
+   [`make client`](#build)).
+2. On the C64 Ultimate (all off by default — see
+   [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md)):
+   **Command Interface** = Enabled (*C64 and Cartridge Settings*),
+   **RAM Expansion Unit** = Enabled, size ≥ 512 KB (*Memory & ROMs*;
+   4 MB+ for full scrollback),
+   **Turbo Control** = C64U Turbo Registers (*U64 Specific Settings*),
+   Ethernet or Wi-Fi connected.  Exit with `Y` to save.
+3. Run the PRG from the Ultimate file browser (or `SYS 2061`).
+4. The 40-col build boots straight into the login form; the 80-col build
+   asks for a display profile first (`2` green / `3` amber / `4` white).
+5. Check Host / Port / User (pre-filled from the compiled config), type the
+   password, `RETURN` connects, `Y` accepts the host-key fingerprint.
+
+| Where | Key | Action |
+|---|---|---|
+| Login form | `CRSR ↑/↓` | move between Host / Port / User / Password |
+| | `DEL` | erase in the active field |
+| | `RETURN` | validate (`! Bad IP` / `! Port 1-65535`) and connect |
+| Session | `C=`+`RUN/STOP` | disconnect |
+| | `C=`+`SHIFT`+`CRSR ↓` | open scrollback / page back |
+| | `C=`+`CRSR ↓` | page forward / close at the newest page |
+| | `RUN/STOP` | leave the scrollback view |
+| | `SHIFT`+`HOME` (80-col) | clear screen |
+
+## Server compatibility
+
+Any stock OpenSSH server works: the three negotiated algorithms
+(`curve25519-sha256`, `ecdsa-sha2-nistp256`, `chacha20-poly1305@openssh.com`)
+are OpenSSH defaults.  Tested against OpenSSH 10.6, including its post-auth
+`hostkeys-00@openssh.com` GLOBAL_REQUEST (~2 KB with a hybrid ML-DSA-44 key).
+The handshake takes ~15 s at 64 MHz and the ephemeral X25519 public key is
+computed *before* the TCP connect, so the default `LoginGraceTime 120` is
+comfortable; if your server sets a very short one, use `LoginGraceTime 600`.
+
+**Limits:** password auth in the UI; interactive shell only (no exec,
+sftp/scp, forwarding, or rekeying yet); ecdsa-sha2-nistp256 host keys only;
+IPv4 + numeric port; built for the C64 Ultimate's 64 MHz turbo.
+
+## Documentation
+
+- [docs/CLIENT.md](docs/CLIENT.md) — architecture, memory map, protocol
+  details, keyboard map, emulator and hardware test harnesses
+- [docs/C64U-HARDWARE.md](docs/C64U-HARDWARE.md) — required C64U settings,
+  what the hardware does (and does not) do for 80-column mode
+- [docs/CRYPTO-KEX-AUTH.md](docs/CRYPTO-KEX-AUTH.md) — crypto/KEX design and
+  verification
+- [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md) — the agreed software plan
+
+## Development status
 
 - **Plan:** written and agreed in substance.
 - **M0 video feasibility spike:** complete and emulator-verified.
@@ -611,6 +742,9 @@ tools/
                        --no-reu / --no-turbo simulate a default C64U;
                        --reu-banks N sets the REU size (scrollback probe tests);
                        --reu-load / --reu-save preload and save REU ranges
+  screenshots.py       docs screenshots: drives the client on a real C64U over
+                       its REST API (against the mock SSH server) and renders
+                       the VIC-II bitmap + colour matrix from device RAM
   c64u_find.py         find Ultimate devices on the LAN (UDP ident on port 64,
                        broadcast + ARP sweep + /v1/info fallback)
   fonts/               pinned font sources + licences (see tools/fonts/README.md)
@@ -630,6 +764,7 @@ tests/
   kd6502/              Klaus Dormann 6502 functional test fixture (GPL-3.0)
 
 docs/
+  screenshots/         README screenshots, captured from a real C64 Ultimate
   CLIENT.md            client architecture, memory map, usage, limitations
   C64U-HARDWARE.md     C64U specs, required settings, what helps 80-column
   M0.md                M0 video results, memory map, timing, next steps
