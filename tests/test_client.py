@@ -1156,8 +1156,9 @@ def test_profiles() -> None:
         assert "User:     " in menu, menu
         assert "Password: (none)" in menu, menu
         assert " RETURN connect" in menu, menu
-        assert _reverse_rows(emu)[2], "Host field must be active on boot"
-        assert not any(_reverse_rows(emu)[r] for r in (3, 4, 5)), \
+        fr = _field_rows(emu)
+        assert _reverse_rows(emu)[fr[0]], "Host field must be active on boot"
+        assert not any(_reverse_rows(emu)[r] for r in fr[1:]), \
             f"only the Host field may be highlighted on boot: {_reverse_rows(emu)}"
         pal = emu.palette()
         assert palette_entry(pal, PALETTE_INDEX_YELLOW) == PALETTE_YELLOW_DEFAULT, \
@@ -1359,6 +1360,17 @@ def _reverse_rows(emu: EmuRun) -> list[bool]:
     attrs = emu.dump(emu.labels["term_attr"], cols * 25)
     return [any(b & 1 for b in attrs[r * cols:(r + 1) * cols])
             for r in range(25)]
+
+
+def _field_rows(emu: EmuRun) -> list[int]:
+    """Row index of the login-form fields Host, Port, User, Password,
+    looked up from the on-screen labels (independent of the form layout)."""
+    rows = emu.screen_text().split("\n")
+    out = []
+    for lbl in ("Host:", "Port:", "User:", "Password:"):
+        out.append(next(i for i, r in enumerate(rows)
+                        if r.lstrip().startswith(lbl)))
+    return out
 
 
 def _cell_colors(emu: EmuRun, needle: str) -> list[int] | None:
@@ -1818,13 +1830,22 @@ def test_login_ui() -> None:
         emu = EmuRun(prg, lbl)
         emu.wait_for(LOGIN_FORM, timeout=60)
         raw = emu.screen_text()
-        assert "C64SSH 0.4.7 - C64 Ultimate SSH" in raw, raw
+        assert "C64SSH 0.4.8 - C64 Ultimate SSH" in raw, raw
         assert "Host:     127.0.0.1" in raw, raw
         assert f"Port:     {dead_port}" in raw, raw
         assert "User:     cfguser" in raw, raw
         assert "Password: (none)" in raw, raw
         assert " UP/DN field  DEL erase" in raw, raw
         assert " RETURN connect" in raw, raw
+        # 0.4.8: the key commands are listed at the TOP of the screen,
+        # under the title and above the Host/Port/User/Password fields
+        rows = [ln for ln in raw.split("\n")]
+        r_help = next(i for i, ln in enumerate(rows) if "UP/DN field" in ln)
+        r_conn = next(i for i, ln in enumerate(rows) if "RETURN connect" in ln)
+        r_host = next(i for i, ln in enumerate(rows) if ln.lstrip().startswith("Host:"))
+        r_title = next(i for i, ln in enumerate(rows) if "C64SSH 0.4.8" in ln)
+        assert r_title < r_help < r_conn < r_host, \
+            f"commands must be at the top of the login form:\n{raw}"
         for gone in ("Auth:", "5 = Connection settings", "Select display profile",
                      "RUN/STOP back", "Settings"):
             assert gone not in raw, \
@@ -1837,9 +1858,10 @@ def test_login_ui() -> None:
         # Regression test: the SGR parser used to treat the unused zero-filled
         # parameter slots as explicit 0 (reset) values, so ESC[7m was undone
         # immediately and the form had no visible cursor/active field.
-        _ui_wait(emu, lambda: _reverse_rows(emu)[2], "Host field reverse video")
+        fr = _field_rows(emu)
+        _ui_wait(emu, lambda: _reverse_rows(emu)[fr[0]], "Host field reverse video")
         rev = _reverse_rows(emu)
-        assert not any(rev[r] for r in (3, 4, 5)), \
+        assert not any(rev[r] for r in fr[1:]), \
             f"inactive fields must not be highlighted: {rev}"
         flat = flatten(emu.screen_text())
         for leak in ("[7m", "[0m", "[", "]"):
@@ -1850,11 +1872,11 @@ def test_login_ui() -> None:
         plen = lambda: _cstr_len(emu, "lg_pass", 33)
         # --- move down to User (Host, Port, User) --------------------------
         _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Port")
-        _ui_wait(emu, lambda: _reverse_rows(emu)[3], "Port field reverse video")
+        _ui_wait(emu, lambda: _reverse_rows(emu)[fr[1]], "Port field reverse video")
         _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 2, "down to User")
-        _ui_wait(emu, lambda: _reverse_rows(emu)[4], "User field reverse video")
+        _ui_wait(emu, lambda: _reverse_rows(emu)[fr[2]], "User field reverse video")
         rev = _reverse_rows(emu)
-        assert not rev[2] and not rev[3] and not rev[5], \
+        assert not rev[fr[0]] and not rev[fr[1]] and not rev[fr[3]], \
             f"highlight did not follow the cursor to User: {rev}"
 
         # --- edit the user name: DEL, DEL, 'x' ---------------------------
@@ -1869,8 +1891,8 @@ def test_login_ui() -> None:
 
         # --- Password field (User -> Password; there is no Auth row) ------
         _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 3, "down to Password")
-        _ui_wait(emu, lambda: _reverse_rows(emu)[5], "Password field reverse video")
-        assert not _reverse_rows(emu)[4], "User field still highlighted"
+        _ui_wait(emu, lambda: _reverse_rows(emu)[fr[3]], "Password field reverse video")
+        assert not _reverse_rows(emu)[fr[2]], "User field still highlighted"
         print("  PASS highlight follows the cursor to the Password field")
         for i, ch in enumerate("s3cret!"):
             _ui_type_char(emu, ch, lambda i=i: plen() == i + 1,
@@ -2072,14 +2094,16 @@ def test_server_ui() -> None:
               f"(srv_port_num={dead_port})")
 
         _ui_open_login(emu)
-        _ui_wait(emu, lambda: _reverse_rows(emu)[2], "Host field reverse video")
-        assert not any(_reverse_rows(emu)[r] for r in (3, 4, 5, 6)), \
+        fr = _field_rows(emu)
+        _ui_wait(emu, lambda: _reverse_rows(emu)[fr[0]], "Host field reverse video")
+        assert not any(_reverse_rows(emu)[r]
+                       for r in range(25) if r != fr[0]), \
             "only the Host field may be highlighted on entry"
         print("  PASS form opens with Host highlighted as the first field")
 
         # --- Port field: digits only, range checked on RETURN -------------
         _ui_tap(emu, "down", lambda: emu.byte("lg_field") == 1, "down to Port")
-        _ui_wait(emu, lambda: _reverse_rows(emu)[3], "Port field reverse video")
+        _ui_wait(emu, lambda: _reverse_rows(emu)[fr[1]], "Port field reverse video")
         _ui_set_field(emu, "srv_port", 6, "99999")
         assert emu.dump(emu.labels["srv_port"], 6) == b"99999\x00"
         emu.tap("return")

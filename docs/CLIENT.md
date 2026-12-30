@@ -99,7 +99,7 @@ End of each area and bytes left free (from `build/c64ssh40.map` /
 |---|---|---|---|
 | LOW (`CIPHER_CODE`) | `$0801`–`$1FFF` | `$1FEE` / 17 B | `$1FD1` / 46 B |
 | HIGH (`CLIENT_HIGH2`) | `$4000`–`$9BFF` | `$9BED` / 18 B (`font8` 1 KB linked; `font4` absent) | `$99ED` / 530 B (`font4` 512 B linked; `font8` absent) |
-| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CEC0` / 319 B | `$CFDD` / 34 B |
+| BANK (`CLIENT_BANK`) | `$A000`–`$CFFF` | `$CEC2` / 317 B | `$CFDF` / 32 B |
 | BSS (`BSS_UNION`) | `$E000`–`$FFF9` | `$FB41` / 1208 B | `$FF29` / 208 B |
 
 BSS highlights (`src/client_buffers.s`, `src/client_data.s`):
@@ -518,6 +518,15 @@ Three changes fixed the "hanging on authentication" report:
   the two real-sshd end-to-end layers, whose server latency is wall time
   while the default emulated TOD runs ~120x faster (60 s of TOD in
   ~0.5 s).
+- **Login-form commands at the top of the screen (0.4.8)**: the key hints
+  (`UP/DN field  DEL erase` / `RETURN connect`) were printed after the
+  fields at the bottom of the form; `lg_render` (`src/login.s`) now prints
+  the title, the command block, then the Host/Port/User/Password rows
+  (blank line between them), so the commands sit at the top of the screen
+  in both builds.  Validation errors (`! Bad IP`, `! Port 1-65535`), the
+  turbo hint and the cursor now follow the Password row instead of the
+  old bottom lines.  `test_login_ui` asserts the row order
+  `title < UP/DN < RETURN connect < Host`.
 
 ## 4. Display profiles and the amber CRT option
 
@@ -561,6 +570,9 @@ auto-repeat after a 0.4 s delay (`CIA1` TOD tenths). C64 key → ANSI/VT:
   disconnect from the session.
 
 Pending bytes are queued in a 32-entry FIFO (`kbd_q`).
+
+The login form lists its key commands at the top of the screen (under the
+title, above the fields): `UP/DN field  DEL erase` and `RETURN connect`.
 
 ## 6. Configuration (`tools/sshconfig.py`)
 

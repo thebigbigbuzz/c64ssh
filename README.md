@@ -198,6 +198,10 @@ The authoritative software plan is [SSH-CLIENT-PLAN.md](SSH-CLIENT-PLAN.md).
   end-to-end layers. Press `Y` at the TOFU prompt within two minutes; the
   accepted key is remembered in REU bank 3 and the next connect prints
   ` (known host)` without asking again.
+  v0.4.8 moves the login form's key commands (`UP/DN field  DEL erase` /
+  `RETURN connect`) from the bottom of the form to the top, directly under
+  the title and above the Host/Port/User/Password fields (`lg_render`,
+  `src/login.s`; `test_login_ui` checks the row order).
 - **Still open on hardware**: display legibility on HDMI, UCI timing under
   sustained typing, the UCI DOS path, `GET_RANDOM`, and REU cache persistence
   across a power cycle. The client targets 64 MHz turbo (`$D031 = $8F`); a

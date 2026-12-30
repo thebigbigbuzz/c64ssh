@@ -176,10 +176,10 @@ lg_rows:
 lg_render:
     ldx #LG_TITLE
     jsr lg_put
+    ldx #LG_HELP          ; key commands at the top, under the title
+    jsr lg_put
     lda lg_field
     jsr lg_rows
-    ldx #LG_HELP
-    jsr lg_put
     jmp print_turbo_hint
 
 ; ---------------------------------------------------------------------------
@@ -579,10 +579,10 @@ sf_blo:     .byte <srv_host, <srv_port, <auth_user, <lg_pass
 sf_bhi:     .byte >srv_host, >srv_port, >auth_user, >lg_pass
 sf_max:     .byte HOST_MAX, PORT_MAX, USER_MAX, PASS_MAX+$80
 
-s_lg_title: .byte $0D, $0A, "  C64SSH 0.4.7 - C64 Ultimate SSH", 0
+s_lg_title: .byte $0D, $0A, "  C64SSH 0.4.8 - C64 Ultimate SSH", 0
 s_lg_help:  .byte $0D, $0A, $0D, $0A
             .byte " UP/DN field  DEL erase", $0D, $0A
-            .byte " RETURN connect", 0
+            .byte " RETURN connect", $0D, $0A, 0
 s_lg_none:  .byte "(none)", 0
 s_revon:    .byte $1B, "[7m", 0
 s_revoff:   .byte $1B, "[0m", 0
